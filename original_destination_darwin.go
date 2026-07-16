@@ -3,8 +3,10 @@ package tproxy
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -15,20 +17,38 @@ const (
 	_PF_OUT = 2
 	// https://github.com/apple/darwin-xnu/blob/master/bsd/net/pfvar.h#L2096
 	_DIOCNATLOOK = 3226747927
+
+	// proxyMarkTOS marks the traffic of the proxy itself so pf can let it pass.
+	proxyMarkTOS = 0x2e
 )
 
-func Control(network, address string, c syscall.RawConn) error {
-	return nil
+// control marks the traffic of the proxy itself, the pf rules installed by
+// TProxy let marked traffic out instead of redirecting it to the proxy again.
+func control(network, address string, c syscall.RawConn) error {
+	level, name := syscall.IPPROTO_IP, syscall.IP_TOS
+	if strings.HasSuffix(network, "6") {
+		level, name = syscall.IPPROTO_IPV6, syscall.IPV6_TCLASS
+	}
+	var err error
+	if cerr := c.Control(func(fd uintptr) {
+		err = syscall.SetsockoptInt(int(fd), level, name, proxyMarkTOS)
+	}); cerr != nil {
+		return cerr
+	}
+	return err
 }
 
-func OriginalDestnation(conn *net.TCPConn) (net.Addr, error) {
+// originalDestination returns the address the client wanted to reach before the
+// connection was redirected to the proxy, it is read back from the state pf
+// keeps for the translated connection.
+func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 	ra, ok := conn.RemoteAddr().(*net.TCPAddr)
 	if !ok {
 		return nil, errors.New("failed to get client address")
 	}
 	la, ok := conn.LocalAddr().(*net.TCPAddr)
 	if !ok {
-		return nil, errors.New("failed to get bind address")
+		return nil, errors.New("failed to get local address")
 	}
 
 	f, err := getDevFd()
@@ -49,6 +69,8 @@ func OriginalDestnation(conn *net.TCPConn) (net.Addr, error) {
 		copy(pnl.saddr[:], ra.IP)
 		copy(pnl.daddr[:], la.IP)
 		pnl.af = syscall.AF_INET6
+	} else {
+		return nil, fmt.Errorf("the connection from %s has no known address family", ra)
 	}
 
 	// Set ports

@@ -6,189 +6,162 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
-	sentName       = "SNET"
-	bypassSentName = "BYPASS_SNET"
+	chainName     = "SNET"
+	bypassSetName = "BYPASS_SNET"
+	ruleComment   = "tproxy"
 )
 
-type ipSet struct {
-	name        string
-	bypassCidrs []string
-}
-
-func (s *ipSet) Add(ip string) error {
-	s.bypassCidrs = append(s.bypassCidrs, ip)
-	cmd := exec.Command("ipset", "add", s.name, ip)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-	return nil
-}
-
-func (s *ipSet) init() error {
-	_ = s.Close()
-	result := make([]string, 0, len(s.bypassCidrs)+1)
-	result = append(result, "create "+s.name+" hash:net family inet hashsize 1024 maxelem 65536")
-	for _, route := range s.bypassCidrs {
-		result = append(result, "add "+s.name+" "+route+" -exist")
-	}
-	cmd := exec.Command("ipset", "restore")
-	cmd.Stdin = bytes.NewBufferString(strings.Join(result, "\n"))
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-	return nil
-}
-
-func (s *ipSet) Close() error {
-	_ = exec.Command("ipset", "destroy", s.name).Run()
-	return nil
-}
-
+// ipTables drives iptables(8).
+//
+// All the work happens in a chain of its own that is hooked into the nat
+// OUTPUT chain, and every rule carries a comment so the rules of this package
+// can be told apart from the rules of the system.
 type ipTables struct {
-	ipset *ipSet
-}
-
-func (r *ipTables) Router(snetPort int, dnsPort int) error {
-	r.cleanupRouter(dnsPort)
-	port := strconv.Itoa(snetPort)
-
-	cmd := exec.Command("iptables", "-t", "nat", "-N", sentName)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-	// by pass all tcp traffic for ips in BYPASS_SNET set
-	cmd = exec.Command("iptables", "-t", "nat", "-A", sentName, "-p", "tcp", "-m", "set", "--match-set", r.ipset.name, "dst", "-j", "RETURN")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-	// redirect all tcp traffic in SNET chain to local proxy port
-	cmd = exec.Command("iptables", "-t", "nat", "-A", sentName, "-p", "tcp", "-j", "REDIRECT", "--to-ports", port)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-	// send all output tcp traffic to SNET chain
-	cmd = exec.Command("iptables", "-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-j", sentName)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-
-	cmd = exec.Command("iptables", "-t", "nat", "-I", "PREROUTING", "-p", "tcp", "-j", sentName)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-
-	if dnsPort != 0 {
-		dport := strconv.Itoa(dnsPort)
-		cmd = exec.Command("iptables", "-t", "nat", "-I", "PREROUTING", "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-port", dport)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("%s: %v", string(out), err)
-		}
-	}
-	return nil
-}
-
-func (r *ipTables) Local(snetPort int, dnsPort int, dnsHost string) error {
-	r.cleanupLocal()
-	var snetHost = "127.0.0.1"
-	port := strconv.Itoa(snetPort)
-	dport := strconv.Itoa(dnsPort)
-	cmd := exec.Command("iptables", "-t", "nat", "-N", sentName)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-	// by pass all tcp traffic for ips in BYPASS_SNET set
-	cmd = exec.Command("iptables", "-t", "nat", "-A", sentName, "-p", "tcp", "-m", "set", "--match-set", r.ipset.name, "dst", "-j", "RETURN")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-	// redirect all tcp traffic in SNET chain to local proxy port
-	cmd = exec.Command("iptables", "-t", "nat", "-A", sentName, "-p", "tcp", "-j", "REDIRECT", "--to-ports", port)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-	// send all output tcp traffic to SNET chain
-	cmd = exec.Command("iptables", "-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-j", sentName)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-
-	if dnsHost != "" {
-		// avoid outgoing cn dns query be redirected to snet, it's a loop!
-		cmd = exec.Command("iptables", "-t", "nat", "-A", sentName, "-d", dnsHost, "-j", "RETURN")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("%s: %v", string(out), err)
-		}
-		// redirect dns query in SNET chain to snet listen address
-		cmd = exec.Command("iptables", "-t", "nat", "-A", sentName, "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", snetHost+":"+dport)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("%s: %v", string(out), err)
-		}
-
-		// redirect all outgoing dns query to SNET chain (except cn dns)
-		cmd = exec.Command("iptables", "-t", "nat", "-A", "OUTPUT", "-p", "udp", "--dport", "53", "-j", sentName)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("%s: %v", string(out), err)
-		}
-	}
-	return nil
-}
-
-func (r *ipTables) cleanupRouter(dnsPort int) error {
-	cmd := exec.Command("iptables", "-t", "nat", "-D", "OUTPUT", "-p", "tcp", "-j", sentName)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-
-	cmd = exec.Command("iptables", "-t", "nat", "-D", "PREROUTING", "-p", "tcp", "-j", sentName)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-
-	if dnsPort != 0 {
-		dport := strconv.Itoa(dnsPort)
-		cmd = exec.Command("iptables", "-t", "nat", "-D", "PREROUTING", "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-port", dport)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("%s: %v", string(out), err)
-		}
-	}
-	return nil
-}
-
-func (r *ipTables) cleanupLocal() error {
-	cmd := exec.Command("iptables", "-t", "nat", "-D", "OUTPUT", "-p", "tcp", "-j", sentName)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-
-	cmd = exec.Command("iptables", "-t", "nat", "-D", "OUTPUT", "-p", "udp", "--dport", "53", "-j", sentName)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-	cmd = exec.Command("iptables", "-t", "nat", "-F", sentName)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-	cmd = exec.Command("iptables", "-t", "nat", "-X", sentName)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %v", string(out), err)
-	}
-	return nil
-}
-
-func (r *ipTables) Close() error {
-	return r.ipset.Close()
+	mut         sync.Mutex
+	bypassCidrs []string
+	// ipset keeps the bypassed networks in a single rule, it is optional
+	// because the ipset command is not installed everywhere.
+	ipset bool
 }
 
 func newTProxy(byPassRoutes []string) (TProxy, error) {
-	ipset := &ipSet{name: bypassSentName, bypassCidrs: byPassRoutes}
-	err := ipset.init()
-	if err != nil {
-		return nil, err
+	if _, err := exec.LookPath("iptables"); err != nil {
+		return nil, fmt.Errorf("iptables is required: %w", err)
 	}
-	return &ipTables{ipset}, nil
+	_, err := exec.LookPath("ipset")
+	return &ipTables{bypassCidrs: byPassRoutes, ipset: err == nil}, nil
+}
+
+func (r *ipTables) Redirect(snetPort int, dnsPort int, dnsHost string) error {
+	if err := checkRedirect(snetPort, dnsPort, dnsHost); err != nil {
+		return err
+	}
+
+	r.mut.Lock()
+	defer r.mut.Unlock()
+
+	r.cleanup()
+
+	if r.ipset {
+		if err := r.restoreIPSet(); err != nil {
+			return err
+		}
+	}
+
+	if err := iptables("-t", "nat", "-N", chainName); err != nil {
+		return err
+	}
+
+	rules := [][]string{}
+	// Traffic that must reach its destination untouched, the rules are
+	// evaluated in order so they all come before the redirections below.
+	if r.ipset {
+		rules = append(rules, []string{"-m", "set", "--match-set", bypassSetName, "dst", "-j", "RETURN"})
+	} else {
+		for _, cidr := range ipv4Only(r.bypassCidrs) {
+			rules = append(rules, []string{"-d", cidr, "-j", "RETURN"})
+		}
+	}
+	// The proxy marks its own traffic, without this rule its upstream
+	// connections would be redirected to the proxy again.
+	rules = append(rules, []string{"-m", "mark", "--mark", fmt.Sprintf("0x%x", proxyMark), "-j", "RETURN"})
+	if dnsHost != "" {
+		rules = append(rules, []string{"-d", dnsHost, "-j", "RETURN"})
+	}
+	if dnsPort != 0 {
+		rules = append(rules, []string{"-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", strconv.Itoa(dnsPort)})
+	}
+	rules = append(rules, []string{"-p", "tcp", "-j", "REDIRECT", "--to-ports", strconv.Itoa(snetPort)})
+
+	for _, spec := range rules {
+		if err := iptables(rule([]string{"-t", "nat", "-A", chainName}, spec)...); err != nil {
+			return err
+		}
+	}
+
+	for _, spec := range jumpRules(dnsPort != 0) {
+		if err := iptables(rule([]string{"-t", "nat", "-A", "OUTPUT"}, spec)...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Close removes the rules on a best effort basis, whatever is left over from
+// an earlier run is removed as well.
+func (r *ipTables) Close() error {
+	r.mut.Lock()
+	defer r.mut.Unlock()
+
+	r.cleanup()
+	return nil
+}
+
+func (r *ipTables) cleanup() {
+	for _, spec := range jumpRules(true) {
+		args := rule([]string{"-t", "nat", "-D", "OUTPUT"}, spec)
+		// The same rule may have been installed more than once by an earlier
+		// run that did not shut down cleanly.
+		for i := 0; i < 16; i++ {
+			if err := iptables(args...); err != nil {
+				break
+			}
+		}
+	}
+	_ = iptables("-t", "nat", "-F", chainName)
+	_ = iptables("-t", "nat", "-X", chainName)
+	if r.ipset {
+		_ = exec.Command("ipset", "destroy", bypassSetName).Run()
+	}
+}
+
+// restoreIPSet fills the set of the networks that are never redirected.
+func (r *ipTables) restoreIPSet() error {
+	lines := []string{
+		"create " + bypassSetName + " hash:net family inet hashsize 1024 maxelem 65536 -exist",
+		"flush " + bypassSetName,
+	}
+	for _, cidr := range ipv4Only(r.bypassCidrs) {
+		lines = append(lines, "add "+bypassSetName+" "+cidr+" -exist")
+	}
+
+	cmd := exec.Command("ipset", "restore")
+	cmd.Stdin = strings.NewReader(strings.Join(lines, "\n") + "\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("ipset restore: %s: %w", bytes.TrimSpace(out), err)
+	}
+	return nil
+}
+
+// jumpRules are the rules that send the traffic of the nat OUTPUT chain into
+// the chain of this package.
+func jumpRules(dns bool) [][]string {
+	rules := [][]string{
+		{"-p", "tcp", "-j", chainName},
+	}
+	if dns {
+		rules = append(rules, []string{"-p", "udp", "--dport", "53", "-j", chainName})
+	}
+	return rules
+}
+
+// rule tags an iptables rule with the comment of this package so that it can
+// be found and removed again.
+func rule(prefix []string, spec []string) []string {
+	args := make([]string, 0, len(prefix)+len(spec)+4)
+	args = append(args, prefix...)
+	args = append(args, spec...)
+	return append(args, "-m", "comment", "--comment", ruleComment)
+}
+
+func iptables(args ...string) error {
+	out, err := exec.Command("iptables", args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("iptables %s: %s: %w", strings.Join(args, " "), bytes.TrimSpace(out), err)
+	}
+	return nil
 }

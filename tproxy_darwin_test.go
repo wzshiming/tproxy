@@ -1,0 +1,149 @@
+package tproxy
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// checkRuleset asks pfctl to parse a ruleset without loading it, this needs
+// neither root privileges nor changes to the running configuration.
+func checkRuleset(t *testing.T, ruleset string, args ...string) {
+	t.Helper()
+	if _, err := exec.LookPath("pfctl"); err != nil {
+		t.Skip("pfctl is not available")
+	}
+	cmd := exec.Command("pfctl", append(args, "-n", "-f", "-")...)
+	cmd.Stdin = strings.NewReader(ruleset)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("pfctl rejected the ruleset:\n%s\n%s\n%v", ruleset, out, err)
+	}
+}
+
+func TestAnchorRuleset(t *testing.T) {
+	pf := &packetFilter{bypassCidrs: append(whitelistCIDR, "fd00::/8"), eni: "en0"}
+
+	for _, test := range []struct {
+		name    string
+		ruleset string
+	}{
+		{"tcp only", pf.anchorRuleset(1080, 0, "")},
+		{"with dns", pf.anchorRuleset(1080, 1053, "8.8.8.8")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			checkRuleset(t, test.ruleset, "-a", anchorName)
+		})
+	}
+
+	tcpOnly := pf.anchorRuleset(1080, 0, "")
+	for _, want := range []string{
+		"table <BYPASS_SNET>",
+		"rdr on $lo inet proto tcp from any to any port 1:65535 -> 127.0.0.1 port 1080",
+		"pass out quick on $dev inet proto { tcp, udp } from any to any tos 0x2e",
+		"pass out on $dev route-to $lo inet proto tcp from any to any port 1:65535 keep state",
+	} {
+		if !strings.Contains(tcpOnly, want) {
+			t.Errorf("the TCP ruleset is missing %q:\n%s", want, tcpOnly)
+		}
+	}
+	if strings.Contains(tcpOnly, "route-to $lo inet proto udp") {
+		t.Fatalf("the TCP-only ruleset redirects UDP:\n%s", tcpOnly)
+	}
+	if strings.Contains(tcpOnly, "fd00::") {
+		t.Fatalf("the IPv4 ruleset contains an IPv6 network:\n%s", tcpOnly)
+	}
+
+	withDNS := pf.anchorRuleset(1080, 1053, "8.8.8.8")
+	for _, want := range []string{
+		"no rdr on $lo inet proto { tcp, udp } from any to 8.8.8.8",
+		"rdr on $lo inet proto udp from any to any port 53 -> 127.0.0.1 port 1053",
+		"pass out quick on $dev inet proto { tcp, udp } from any to 8.8.8.8\n",
+		"pass out on $dev route-to $lo inet proto udp from any to any port 53 keep state",
+	} {
+		if !strings.Contains(withDNS, want) {
+			t.Errorf("the DNS ruleset is missing %q:\n%s", want, withDNS)
+		}
+	}
+}
+
+func TestPacketFilterLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "pfctl.log")
+	pfctlPath := filepath.Join(dir, "pfctl")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" >> \"$TPROXY_PFCTL_LOG\"\n" +
+		"cat >/dev/null\n" +
+		"if [ \"$1\" = \"-E\" ]; then printf 'Token : 42\\n'; fi\n"
+	if err := os.WriteFile(pfctlPath, []byte(script), 0o700); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("TPROXY_PFCTL_LOG", logPath)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	pf := &packetFilter{bypassCidrs: whitelistCIDR, eni: "en0"}
+	if err := pf.Redirect(1080, 1053, "8.8.8.8"); err != nil {
+		t.Fatalf("first Redirect: %v", err)
+	}
+	if err := pf.Redirect(1081, 0, ""); err != nil {
+		t.Fatalf("second Redirect: %v", err)
+	}
+	if err := pf.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := pf.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if pf.token != "" {
+		t.Fatalf("Close left token %q behind", pf.token)
+	}
+
+	logData, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	commands := strings.Split(strings.TrimSpace(string(logData)), "\n")
+	if got := countLine(commands, "-E"); got != 1 {
+		t.Fatalf("pfctl -E was called %d times, want 1:\n%s", got, logData)
+	}
+	if got := countLine(commands, "-X 42"); got != 1 {
+		t.Fatalf("pfctl -X 42 was called %d times, want 1:\n%s", got, logData)
+	}
+	if got := countLine(commands, "-a tproxy -F all"); got != 2 {
+		t.Fatalf("the anchor was flushed %d times, want 2:\n%s", got, logData)
+	}
+}
+
+func TestMainRuleset(t *testing.T) {
+	ruleset, err := mainRuleset()
+	if err != nil {
+		t.Fatalf("mainRuleset: %v", err)
+	}
+	for _, want := range []string{`rdr-anchor "tproxy"`, `anchor "tproxy"`} {
+		if !strings.Contains(ruleset, want) {
+			t.Fatalf("the main ruleset is missing %s:\n%s", want, ruleset)
+		}
+	}
+	checkRuleset(t, ruleset)
+}
+
+func TestInsertAnchorsIsIdempotent(t *testing.T) {
+	base, err := mainRuleset()
+	if err != nil {
+		t.Fatalf("mainRuleset: %v", err)
+	}
+	if again := insertAnchors(base); again != base {
+		t.Fatalf("the anchors were added twice:\n%s", again)
+	}
+}
+
+func countLine(lines []string, want string) int {
+	count := 0
+	for _, line := range lines {
+		if line == want {
+			count++
+		}
+	}
+	return count
+}
