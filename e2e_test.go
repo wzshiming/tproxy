@@ -240,7 +240,7 @@ func TestE2EClean(t *testing.T) {
 	}
 	defer ln.Close()
 
-	r, err := redirect.New(bypassAllExcept(t, testDestination))
+	r, err := redirect.New("", bypassAllExcept(t, testDestination))
 	if err != nil {
 		t.Fatalf("redirect.New: %v", err)
 	}

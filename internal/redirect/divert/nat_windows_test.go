@@ -58,12 +58,12 @@ func TestOriginalDestinationFromRedirectTable(t *testing.T) {
 	defer conn.Close()
 	tcpConn := conn.(*net.TCPConn)
 
-	if _, err := OriginalDestination(tcpConn); err == nil {
+	if _, err := originalDestination(tcpConn); err == nil {
 		t.Fatal("OriginalDestination should reject a connection that was not redirected")
 	}
 	remote := tcpConn.RemoteAddr().(*net.TCPAddr)
 	redirected.add(syscall.IPPROTO_TCP, remote.IP.To4(), uint16(remote.Port), 443)
-	destination, err := OriginalDestination(tcpConn)
+	destination, err := originalDestination(tcpConn)
 	if err != nil {
 		t.Fatalf("OriginalDestination: %v", err)
 	}

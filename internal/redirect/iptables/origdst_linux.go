@@ -15,9 +15,14 @@ const (
 	sizeofSockaddrInet6 = 0x1c
 )
 
-// OriginalDestination reads the address the connection was meant to reach
+// OriginalDestination implements the backend interface of the redirect package.
+func (r *Redirector) OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
+	return originalDestination(conn)
+}
+
+// originalDestination reads the address the connection was meant to reach
 // back with the SO_ORIGINAL_DST socket option.
-func OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
+func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 	la, ok := conn.LocalAddr().(*net.TCPAddr)
 	if !ok {
 		return nil, errors.New("failed to get local address")

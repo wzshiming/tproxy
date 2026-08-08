@@ -2,15 +2,5 @@
 
 package redirect
 
-import (
-	"fmt"
-	"net"
-)
-
-func newRedirector(bypassRoutes []string) (Redirector, error) {
-	return nil, fmt.Errorf("unsupported yet")
-}
-
-func originalDestination(conn *net.TCPConn) (net.Addr, error) {
-	return nil, fmt.Errorf("unsupported yet")
-}
+// No backend exists for this platform yet.
+var backends []backend

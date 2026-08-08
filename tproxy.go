@@ -38,6 +38,11 @@ type Options struct {
 	// are added to the reserved ranges that are always bypassed.
 	Bypass []string
 
+	// RedirectBackend picks the mechanism that redirects the traffic, e.g.
+	// "iptables", empty auto-detects the first available one, see
+	// redirect.Backends.
+	RedirectBackend string
+
 	// Verbose logs every connection.
 	Verbose bool
 
@@ -64,11 +69,7 @@ func Clean(opts Options) error {
 	if err := redirect.CheckPrivileges(); err != nil {
 		return err
 	}
-	r, err := redirect.New(opts.Bypass)
-	if err != nil {
-		return err
-	}
-	if err := r.Close(); err != nil {
+	if err := redirect.Clean(opts.RedirectBackend, opts.Bypass); err != nil {
 		return err
 	}
 	opts.logf("the rules have been removed")
@@ -82,10 +83,11 @@ func Run(ctx context.Context, opts Options) error {
 		return err
 	}
 
-	r, err := redirect.New(opts.Bypass)
+	r, err := redirect.New(opts.RedirectBackend, opts.Bypass)
 	if err != nil {
 		return err
 	}
+	opts.logf("using the %s redirect backend", r.Name())
 
 	// The traffic the proxy makes on behalf of a client is marked so the rules
 	// do not send it back to the proxy.
@@ -103,7 +105,7 @@ func Run(ctx context.Context, opts Options) error {
 
 	tcp := &relay.Server{
 		Dialer:              forward,
-		OriginalDestination: redirect.OriginalDestination,
+		OriginalDestination: r.OriginalDestination,
 		Logger:              opts.Logger,
 		Verbose:             opts.Verbose,
 	}

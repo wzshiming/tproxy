@@ -42,6 +42,7 @@ sudo tproxy -clean
 | `-d`     | Upstream DNS server, e.g. `8.8.8.8` or `8.8.8.8:53`, enables the DNS relay |
 | `-b`     | Extra IP or CIDR that is never redirected, may be repeated or comma separated |
 | `-l`     | Address the transparent proxy listens on, `127.0.0.1:0` by default      |
+| `-redirect` | Redirect backend that installs the rules, empty picks the first available one of the platform |
 | `-clean` | Remove the rules left over by an earlier run and exit                   |
 | `-v`     | Log every connection                                                    |
 

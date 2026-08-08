@@ -18,6 +18,11 @@ const (
 	_DIOCNATLOOK = 3226747927
 )
 
+// OriginalDestination implements the backend interface of the redirect package.
+func (pf *Redirector) OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
+	return OriginalDestination(conn)
+}
+
 // OriginalDestination reads the address back from the state pf keeps for the
 // translated connection.
 func OriginalDestination(conn *net.TCPConn) (net.Addr, error) {

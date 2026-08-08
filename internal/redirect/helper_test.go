@@ -111,7 +111,7 @@ func startEchoServer(t *testing.T, addr string) net.Listener {
 // startRedirectedProxy starts a proxy that reports the address every accepted
 // connection was originally meant for and echoes the payload back, so no
 // upstream connection is needed to run the test.
-func startRedirectedProxy(t *testing.T, destinations chan<- string) net.Listener {
+func startRedirectedProxy(t *testing.T, r Redirector, destinations chan<- string) net.Listener {
 	t.Helper()
 	ln, err := net.Listen("tcp", ListenAddr)
 	if err != nil {
@@ -128,7 +128,7 @@ func startRedirectedProxy(t *testing.T, destinations chan<- string) net.Listener
 			go func() {
 				defer conn.Close()
 
-				dst, err := OriginalDestination(conn.(*net.TCPConn))
+				dst, err := r.OriginalDestination(conn.(*net.TCPConn))
 				if err != nil {
 					t.Logf("failed to get the original destination: %v", err)
 					return

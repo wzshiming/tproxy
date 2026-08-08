@@ -5,7 +5,10 @@
 package redirect
 
 import (
+	"errors"
+	"fmt"
 	"net"
+	"strings"
 
 	"github.com/wzshiming/tproxy/internal/cidr"
 )
@@ -13,6 +16,9 @@ import (
 // Redirector manages the platform specific rules that redirect the traffic of
 // the machine to a local transparent proxy.
 type Redirector interface {
+	// Name reports the backend that manages the rules, e.g. "iptables".
+	Name() string
+
 	// Redirect starts redirecting all outgoing IPv4 TCP traffic to snetPort on
 	// the loopback interface, IPv6 traffic keeps its normal path.
 	// When dnsPort is not 0, outgoing UDP traffic to port 53 is redirected to
@@ -22,16 +28,131 @@ type Redirector interface {
 	// Redirect may be called again, previously installed rules are replaced.
 	Redirect(snetPort int, dnsPort int, dnsHost string) error
 
+	// OriginalDestination returns the address the client wanted to reach before
+	// the connection was redirected to the proxy.
+	OriginalDestination(conn *net.TCPConn) (net.Addr, error)
+
 	// Close removes every rule installed by Redirect and restores the state the
 	// system was in before. It is idempotent.
 	Close() error
 }
 
-// New returns a Redirector for the current platform.
+// redirector is what a backend implements, New wraps it into the exported
+// Redirector.
+type redirector interface {
+	Redirect(snetPort int, dnsPort int, dnsHost string) error
+	OriginalDestination(conn *net.TCPConn) (net.Addr, error)
+	Close() error
+}
+
+// backend is one of the mechanisms that can install the redirection, open
+// fails when the mechanism is not available on the system. The backends of the
+// platform are declared in its platform file, in the order they are tried.
+type backend struct {
+	name string
+	open func(bypassRoutes []string) (redirector, error)
+}
+
+// Backends reports the names of the backends of the platform, in the order New
+// tries them.
+func Backends() []string {
+	names := make([]string, 0, len(backends))
+	for _, b := range backends {
+		names = append(names, b.name)
+	}
+	return names
+}
+
+// New returns a Redirector for the current platform. backendName picks a
+// specific backend, empty tries every backend of the platform in order and
+// returns the first one that is available.
 // bypassRoutes are extra IP addresses or CIDRs that must never be redirected,
 // they are added to the reserved ranges that are always bypassed. An IPv6 route
 // is accepted but does nothing, only IPv4 is redirected.
-func New(bypassRoutes []string) (Redirector, error) {
+func New(backendName string, bypassRoutes []string) (Redirector, error) {
+	routes, err := normalizeRoutes(bypassRoutes)
+	if err != nil {
+		return nil, err
+	}
+
+	if backendName != "" {
+		b, err := backendByName(backendName)
+		if err != nil {
+			return nil, err
+		}
+		r, err := b.open(routes)
+		if err != nil {
+			return nil, fmt.Errorf("the %s backend is not available: %w", b.name, err)
+		}
+		return checked{name: b.name, redirector: r}, nil
+	}
+
+	var errs []error
+	for _, b := range backends {
+		r, err := b.open(routes)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", b.name, err))
+			continue
+		}
+		return checked{name: b.name, redirector: r}, nil
+	}
+	if len(errs) == 0 {
+		return nil, errors.New("the platform is not supported yet")
+	}
+	return nil, fmt.Errorf("no redirect backend is available: %w", errors.Join(errs...))
+}
+
+// Clean removes the rules left over by an earlier run that did not shut down
+// cleanly. backendName cleans that backend only, empty cleans every available
+// backend because the rules may have been left by another backend than the one
+// New would pick today.
+func Clean(backendName string, bypassRoutes []string) error {
+	if backendName != "" {
+		r, err := New(backendName, bypassRoutes)
+		if err != nil {
+			return err
+		}
+		return r.Close()
+	}
+
+	routes, err := normalizeRoutes(bypassRoutes)
+	if err != nil {
+		return err
+	}
+	opened := false
+	var errs []error
+	for _, b := range backends {
+		r, err := b.open(routes)
+		if err != nil {
+			// The backend is not available, its rules cannot be installed.
+			continue
+		}
+		opened = true
+		if err := r.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", b.name, err))
+		}
+	}
+	if !opened && len(errs) == 0 {
+		return errors.New("no redirect backend is available")
+	}
+	return errors.Join(errs...)
+}
+
+func backendByName(name string) (backend, error) {
+	for _, b := range backends {
+		if b.name == name {
+			return b, nil
+		}
+	}
+	if len(backends) == 0 {
+		return backend{}, fmt.Errorf("unknown redirect backend %q, the platform has none", name)
+	}
+	return backend{}, fmt.Errorf("unknown redirect backend %q, the platform supports %s", name, strings.Join(Backends(), ", "))
+}
+
+// normalizeRoutes prepends the reserved ranges that are always bypassed and
+// validates the routes of the user.
+func normalizeRoutes(bypassRoutes []string) ([]string, error) {
 	routes := cidr.Whitelist()
 	for _, route := range bypassRoutes {
 		route, err := cidr.Normalize(route)
@@ -40,28 +161,22 @@ func New(bypassRoutes []string) (Redirector, error) {
 		}
 		routes = append(routes, route)
 	}
-	r, err := newRedirector(routes)
-	if err != nil {
-		return nil, err
-	}
-	return checked{Redirector: r}, nil
+	return routes, nil
 }
 
 // checked validates the arguments before they reach the platform, they end up
-// in firewall rules so they are never taken on trust. Close is promoted.
+// in firewall rules so they are never taken on trust. It also carries the name
+// of the backend New picked, Close and OriginalDestination are promoted.
 type checked struct {
-	Redirector
+	name string
+	redirector
 }
+
+func (c checked) Name() string { return c.name }
 
 func (c checked) Redirect(snetPort int, dnsPort int, dnsHost string) error {
 	if err := checkRedirect(snetPort, dnsPort, dnsHost); err != nil {
 		return err
 	}
-	return c.Redirector.Redirect(snetPort, dnsPort, dnsHost)
-}
-
-// OriginalDestination returns the address the client wanted to reach before the
-// connection was redirected to the proxy.
-func OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
-	return originalDestination(conn)
+	return c.redirector.Redirect(snetPort, dnsPort, dnsHost)
 }

@@ -23,7 +23,8 @@ type Server struct {
 	Dialer Dialer
 
 	// OriginalDestination reports the address a redirected connection was
-	// meant to reach, redirect.OriginalDestination does it for the platform.
+	// meant to reach, the Redirector of the redirect package does it for the
+	// platform.
 	OriginalDestination func(conn *net.TCPConn) (net.Addr, error)
 
 	// Logger reports the connections that could not be forwarded, it may be nil.

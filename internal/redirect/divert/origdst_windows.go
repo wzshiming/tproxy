@@ -7,9 +7,14 @@ import (
 	"syscall"
 )
 
-// OriginalDestination looks the port up in the table the reflection fills, the
+// OriginalDestination implements the backend interface of the redirect package.
+func (w *Redirector) OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
+	return originalDestination(conn)
+}
+
+// originalDestination looks the port up in the table the reflection fills, the
 // redirection keeps the address of the destination as the address of the client.
-func OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
+func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 	ra, ok := conn.RemoteAddr().(*net.TCPAddr)
 	if !ok {
 		return nil, errors.New("failed to get client address")
