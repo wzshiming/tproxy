@@ -1,4 +1,4 @@
-package tproxy
+package redirect
 
 import (
 	"encoding/binary"
@@ -8,8 +8,6 @@ import (
 	"strconv"
 	"testing"
 	"time"
-
-	"github.com/wzshiming/tproxy/internal/redirect"
 )
 
 const (
@@ -25,7 +23,7 @@ const (
 // support is not installed.
 func requirePrivileges(t *testing.T) {
 	t.Helper()
-	if err := redirect.CheckPrivileges(); err != nil {
+	if err := CheckPrivileges(); err != nil {
 		t.Skipf("skipping, %v", err)
 	}
 }
@@ -115,7 +113,7 @@ func startEchoServer(t *testing.T, addr string) net.Listener {
 // upstream connection is needed to run the test.
 func startRedirectedProxy(t *testing.T, destinations chan<- string) net.Listener {
 	t.Helper()
-	ln, err := net.Listen("tcp", redirect.ListenAddr)
+	ln, err := net.Listen("tcp", ListenAddr)
 	if err != nil {
 		t.Fatalf("failed to start the proxy: %v", err)
 	}
@@ -130,7 +128,7 @@ func startRedirectedProxy(t *testing.T, destinations chan<- string) net.Listener
 			go func() {
 				defer conn.Close()
 
-				dst, err := redirect.OriginalDestination(conn.(*net.TCPConn))
+				dst, err := OriginalDestination(conn.(*net.TCPConn))
 				if err != nil {
 					t.Logf("failed to get the original destination: %v", err)
 					return

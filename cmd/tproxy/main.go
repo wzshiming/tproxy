@@ -12,7 +12,6 @@ import (
 	"syscall"
 
 	"github.com/wzshiming/tproxy"
-	"github.com/wzshiming/tproxy/internal/redirect"
 )
 
 var (
@@ -22,7 +21,7 @@ var (
 )
 
 func init() {
-	flag.StringVar(&opts.Listen, "l", redirect.ListenAddr, "address the transparent proxy listens on")
+	flag.StringVar(&opts.Listen, "l", "", "address the transparent proxy listens on")
 	flag.StringVar(&opts.Upstream, "p", "", "upstream proxy, socks5://host:port or http://host:port, empty connects directly")
 	flag.StringVar(&opts.DNS, "d", "", "upstream DNS server, enables the DNS relay, e.g. 8.8.8.8")
 	flag.Var(&bypass, "b", "extra IP or CIDR that is never redirected, may be repeated")
@@ -61,7 +60,7 @@ func (f *multiFlag) String() string {
 }
 
 func (f *multiFlag) Set(value string) error {
-	for _, item := range strings.Split(value, ",") {
+	for item := range strings.SplitSeq(value, ",") {
 		if item = strings.TrimSpace(item); item != "" {
 			*f = append(*f, item)
 		}
