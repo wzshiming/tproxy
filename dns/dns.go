@@ -60,15 +60,15 @@ func (r *Server) Serve(ctx context.Context, pc net.PacketConn) {
 			return
 		}
 
-		query := make([]byte, n)
-		copy(query, buf[:n])
-
 		select {
 		case tokens <- struct{}{}:
 		default:
 			// Too many queries in flight, the client retries on its own.
 			continue
 		}
+
+		query := make([]byte, n)
+		copy(query, buf[:n])
 
 		go func() {
 			defer func() { <-tokens }()

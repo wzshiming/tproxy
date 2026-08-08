@@ -99,7 +99,7 @@ func (r *Redirector) cleanup() {
 		args := rule([]string{"-t", "nat", "-D", "OUTPUT"}, spec)
 		// The same rule may have been installed more than once by an earlier
 		// run that did not shut down cleanly.
-		for i := 0; i < 16; i++ {
+		for range 16 {
 			if err := iptables(args...); err != nil {
 				break
 			}

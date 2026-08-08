@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/wzshiming/tproxy/cidr"
@@ -107,16 +108,9 @@ func insertAnchors(base string) string {
 		rdrPos = min(filterAt, anchorPos)
 	}
 
-	lines = insertAt(lines, anchorPos, anchorLine)
-	lines = insertAt(lines, rdrPos, rdrLine)
+	lines = slices.Insert(lines, anchorPos, anchorLine)
+	lines = slices.Insert(lines, rdrPos, rdrLine)
 	return strings.Join(lines, "\n")
-}
-
-func insertAt(lines []string, i int, line string) []string {
-	out := make([]string, 0, len(lines)+1)
-	out = append(out, lines[:i]...)
-	out = append(out, line)
-	return append(out, lines[i:]...)
 }
 
 func hasAnyPrefix(s string, prefixes ...string) bool {

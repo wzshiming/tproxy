@@ -8,16 +8,19 @@ import (
 	"io"
 	"log"
 	"net"
-
-	"github.com/wzshiming/tproxy/dialer"
 )
+
+// Dialer opens the connection to the original destination.
+type Dialer interface {
+	DialContext(ctx context.Context, network, address string) (net.Conn, error)
+}
 
 // Server forwards the connections that were redirected to it to the address
 // the client originally asked for.
 type Server struct {
 	// Dialer opens the connection to the original destination, it has to keep
 	// the traffic of the proxy out of the redirection, as *dialer.Dialer does.
-	Dialer dialer.ContextDialer
+	Dialer Dialer
 
 	// OriginalDestination reports the address a redirected connection was
 	// meant to reach, redirect.OriginalDestination does it for the platform.

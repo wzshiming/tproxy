@@ -109,31 +109,11 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	go tcp.Serve(ctx, ln)
 
-	var dnsPort int
-	var dnsHost string
-	if opts.DNS != "" {
-		host, addr, err := dns.ParseAddr(opts.DNS)
-		if err != nil {
-			return err
-		}
-		pc, err := net.ListenPacket("udp", redirect.ListenAddr)
-		if err != nil {
-			return fmt.Errorf("failed to listen for DNS: %w", err)
-		}
-		defer pc.Close()
-
-		udp := &dns.Server{
-			Upstream: addr,
-			Dialer:   forward,
-			OverTCP:  opts.Upstream != "",
-			Logger:   opts.Logger,
-		}
-		go udp.Serve(ctx, pc)
-
-		dnsHost = host
-		dnsPort = portOf(pc.LocalAddr())
-		opts.logf("relaying DNS to %s", addr)
+	dnsHost, dnsPort, stopDNS, err := startDNS(ctx, opts, forward)
+	if err != nil {
+		return err
 	}
+	defer stopDNS()
 
 	if err := r.Redirect(portOf(ln.Addr()), dnsPort, dnsHost); err != nil {
 		// Rules may have been installed before the failure.
@@ -158,6 +138,35 @@ func Run(ctx context.Context, opts Options) error {
 	<-ctx.Done()
 	opts.logf("shutting down")
 	return nil
+}
+
+// startDNS starts the DNS relay when opts.DNS is set. It reports the IP of the
+// upstream server and the local port of the relay, both zero values when the
+// relay is off, they parameterize the redirection rules.
+func startDNS(ctx context.Context, opts Options, forward proxy.Dialer) (host string, port int, stop func(), err error) {
+	if opts.DNS == "" {
+		return "", 0, func() {}, nil
+	}
+
+	host, addr, err := dns.ParseAddr(opts.DNS)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	pc, err := net.ListenPacket("udp", redirect.ListenAddr)
+	if err != nil {
+		return "", 0, nil, fmt.Errorf("failed to listen for DNS: %w", err)
+	}
+
+	udp := &dns.Server{
+		Upstream: addr,
+		Dialer:   forward,
+		OverTCP:  opts.Upstream != "",
+		Logger:   opts.Logger,
+	}
+	go udp.Serve(ctx, pc)
+
+	opts.logf("relaying DNS to %s", addr)
+	return host, portOf(pc.LocalAddr()), func() { pc.Close() }, nil
 }
 
 func portOf(addr net.Addr) int {

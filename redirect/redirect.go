@@ -44,24 +44,20 @@ func New(bypassRoutes []string) (Redirector, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &checked{redirector: r}, nil
+	return checked{Redirector: r}, nil
 }
 
 // checked validates the arguments before they reach the platform, they end up
-// in firewall rules so they are never taken on trust.
+// in firewall rules so they are never taken on trust. Close is promoted.
 type checked struct {
-	redirector Redirector
+	Redirector
 }
 
-func (c *checked) Redirect(snetPort int, dnsPort int, dnsHost string) error {
+func (c checked) Redirect(snetPort int, dnsPort int, dnsHost string) error {
 	if err := checkRedirect(snetPort, dnsPort, dnsHost); err != nil {
 		return err
 	}
-	return c.redirector.Redirect(snetPort, dnsPort, dnsHost)
-}
-
-func (c *checked) Close() error {
-	return c.redirector.Close()
+	return c.Redirector.Redirect(snetPort, dnsPort, dnsHost)
 }
 
 // OriginalDestination returns the address the client wanted to reach before the

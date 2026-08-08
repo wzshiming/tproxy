@@ -9,11 +9,6 @@ import (
 	"time"
 )
 
-// ContextDialer opens the connection to the destination a client asked for.
-type ContextDialer interface {
-	DialContext(ctx context.Context, network, address string) (net.Conn, error)
-}
-
 // Dialer opens the connections the proxy makes on behalf of a client.
 type Dialer struct {
 	// Timeout is the longest a connection may take to be established, zero

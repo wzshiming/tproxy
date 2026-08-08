@@ -52,28 +52,14 @@ func OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
 		return nil, fmt.Errorf("the connection from %s has no known address family", ra)
 	}
 
-	// Set ports
-	cport := make([]byte, 2)
-	binary.BigEndian.PutUint16(cport, uint16(ra.Port))
-	copy(pnl.sxport[:], cport)
+	binary.BigEndian.PutUint16(pnl.sxport[:2], uint16(ra.Port))
+	binary.BigEndian.PutUint16(pnl.dxport[:2], uint16(la.Port))
 
-	lport := make([]byte, 2)
-	binary.BigEndian.PutUint16(lport, uint16(la.Port))
-	copy(pnl.dxport[:], lport)
-
-	// Do lookup
-	err = ioctl(fd, _DIOCNATLOOK, unsafe.Pointer(pnl))
-	if err != nil {
+	if err := ioctl(fd, _DIOCNATLOOK, unsafe.Pointer(pnl)); err != nil {
 		return nil, err
 	}
 
-	// Get redirected address
-	rport := make([]byte, 2)
-	copy(rport, pnl.rdxport[:2])
-	port := int(binary.BigEndian.Uint16(rport))
-
-	od := new(net.TCPAddr)
-	od.Port = port
+	od := &net.TCPAddr{Port: int(binary.BigEndian.Uint16(pnl.rdxport[:2]))}
 	if pnl.af == syscall.AF_INET {
 		od.IP = make(net.IP, net.IPv4len)
 		copy(od.IP, pnl.rdaddr[:4])
@@ -85,14 +71,17 @@ func OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
 	return od, nil
 }
 
-// opened /dev/pf
-var pfDev *os.File
-var pfDevLock *sync.Mutex = new(sync.Mutex)
+// pfDev is the opened /dev/pf, it is shared by every lookup and stays open
+// for the life of the process.
+var (
+	pfDev   *os.File
+	pfDevMu sync.Mutex
+)
 
 func getDevFd() (*os.File, error) {
 	const pfDevPath = "/dev/pf"
-	pfDevLock.Lock()
-	defer pfDevLock.Unlock()
+	pfDevMu.Lock()
+	defer pfDevMu.Unlock()
 	if pfDev == nil {
 		f, err := os.OpenFile(pfDevPath, os.O_RDWR, 0644)
 		if err != nil {
