@@ -50,14 +50,16 @@ jobs:
         shell: pwsh
         run: Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled False
 
+      # The tests change the rules of the system, which are global, the test
+      # binaries must not run in parallel.
       - name: E2E tests
         if: runner.os != 'Windows'
         run: |
-          sudo go test -v ./...
-        timeout-minutes: 2
+          sudo go test -v -p 1 ./...
+        timeout-minutes: 5
 
       - name: E2E tests
         if: runner.os == 'Windows'
         run: |
-          go test -v ./...
-        timeout-minutes: 2
+          go test -v -p 1 ./...
+        timeout-minutes: 5
