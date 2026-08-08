@@ -3,7 +3,7 @@ package redirect
 import (
 	"net"
 
-	"github.com/wzshiming/tproxy/redirect/internal/divert"
+	"github.com/wzshiming/tproxy/internal/redirect/divert"
 )
 
 // The traffic is reflected with the WinDivert library on Windows.

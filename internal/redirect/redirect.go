@@ -7,7 +7,7 @@ package redirect
 import (
 	"net"
 
-	"github.com/wzshiming/tproxy/cidr"
+	"github.com/wzshiming/tproxy/internal/cidr"
 )
 
 // Redirector manages the platform specific rules that redirect the traffic of

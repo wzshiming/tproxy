@@ -3,7 +3,7 @@ package redirect
 import (
 	"net"
 
-	"github.com/wzshiming/tproxy/redirect/internal/iptables"
+	"github.com/wzshiming/tproxy/internal/redirect/iptables"
 )
 
 // The rules are managed with iptables(8) on Linux.

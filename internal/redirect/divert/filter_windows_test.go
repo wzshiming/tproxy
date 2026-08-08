@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wzshiming/tproxy/cidr"
+	"github.com/wzshiming/tproxy/internal/cidr"
 )
 
 // testDestination is the only address the filter tests redirect.

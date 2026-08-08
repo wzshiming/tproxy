@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wzshiming/tproxy/cidr"
+	"github.com/wzshiming/tproxy/internal/cidr"
 )
 
 // checkRuleset asks pfctl to parse a ruleset without loading it, this needs

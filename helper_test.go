@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wzshiming/tproxy/redirect"
+	"github.com/wzshiming/tproxy/internal/redirect"
 )
 
 const (

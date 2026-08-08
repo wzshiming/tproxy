@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/wzshiming/tproxy/cidr"
+	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/mark"
 )
 

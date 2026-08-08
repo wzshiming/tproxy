@@ -3,7 +3,7 @@ package redirect
 import (
 	"net"
 
-	"github.com/wzshiming/tproxy/redirect/internal/pf"
+	"github.com/wzshiming/tproxy/internal/redirect/pf"
 )
 
 // The rules are managed with the pf(4) packet filter on macOS.

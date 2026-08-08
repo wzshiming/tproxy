@@ -9,11 +9,11 @@ import (
 	"net"
 	"time"
 
-	"github.com/wzshiming/tproxy/dialer"
-	"github.com/wzshiming/tproxy/dns"
-	"github.com/wzshiming/tproxy/proxy"
-	"github.com/wzshiming/tproxy/redirect"
-	"github.com/wzshiming/tproxy/relay"
+	"github.com/wzshiming/tproxy/internal/dialer"
+	"github.com/wzshiming/tproxy/internal/dns"
+	"github.com/wzshiming/tproxy/internal/proxy"
+	"github.com/wzshiming/tproxy/internal/redirect"
+	"github.com/wzshiming/tproxy/internal/relay"
 )
 
 // dialTimeout is the longest a connection to the original destination, or to

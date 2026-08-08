@@ -6,7 +6,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/wzshiming/tproxy/cidr"
+	"github.com/wzshiming/tproxy/internal/cidr"
 )
 
 // restoreIPSet fills the set of the networks that are never redirected.

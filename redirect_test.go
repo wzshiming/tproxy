@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wzshiming/tproxy/dialer"
-	"github.com/wzshiming/tproxy/redirect"
+	"github.com/wzshiming/tproxy/internal/dialer"
+	"github.com/wzshiming/tproxy/internal/redirect"
 )
 
 // TestRedirect checks that a connection to an address that is not bypassed

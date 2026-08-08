@@ -12,7 +12,7 @@ import (
 	"syscall"
 
 	"github.com/wzshiming/tproxy"
-	"github.com/wzshiming/tproxy/redirect"
+	"github.com/wzshiming/tproxy/internal/redirect"
 )
 
 var (
