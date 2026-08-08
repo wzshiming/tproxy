@@ -16,7 +16,18 @@ const (
 	_PF_OUT = 2
 	// https://github.com/apple/darwin-xnu/blob/master/bsd/net/pfvar.h#L2096
 	_DIOCNATLOOK = 3226747927
+
+	// The UDP states of pf are keyed by how strictly they filter the external
+	// address, see pf_state_compare_lan_ext.
+	_PF_EXTFILTER_APD = 1
+	_PF_EXTFILTER_AD  = 2
+	_PF_EXTFILTER_EI  = 3
 )
+
+// udpExtFilters are the variants a UDP lookup has to try, the rule that created
+// the state picked one and it cannot be read back, pf_test_state_udp tries them
+// all the same way.
+var udpExtFilters = [...]uint8{_PF_EXTFILTER_APD, _PF_EXTFILTER_AD, _PF_EXTFILTER_EI}
 
 // OriginalDestination implements the backend interface of the redirect package.
 func (pf *Redirector) OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
@@ -26,11 +37,20 @@ func (pf *Redirector) OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
 // OriginalPacketDestination implements the backend interface of the redirect
 // package, pf keeps the state of a translated UDP flow just like a TCP one.
 func (pf *Redirector) OriginalPacketDestination(local, remote *net.UDPAddr) (*net.UDPAddr, error) {
-	ip, port, err := natLook(syscall.IPPROTO_UDP, remote.IP, remote.Port, local.IP, local.Port)
-	if err != nil {
-		return nil, err
+	// The rdr rules translate to localHost whatever address the relay is bound
+	// to, the address of a wildcard socket would find no state.
+	dst := net.ParseIP(localHost)
+
+	var err error
+	for _, variant := range udpExtFilters {
+		var ip net.IP
+		var port int
+		ip, port, err = natLook(syscall.IPPROTO_UDP, variant, remote.IP, remote.Port, dst, local.Port)
+		if err == nil {
+			return &net.UDPAddr{IP: ip, Port: port}, nil
+		}
 	}
-	return &net.UDPAddr{IP: ip, Port: port}, nil
+	return nil, fmt.Errorf("pf has no state for the datagram from %s: %w", remote, err)
 }
 
 // originalDestination reads the address back from the state pf keeps for the
@@ -45,7 +65,7 @@ func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 		return nil, errors.New("failed to get local address")
 	}
 
-	ip, port, err := natLook(syscall.IPPROTO_TCP, ra.IP, ra.Port, la.IP, la.Port)
+	ip, port, err := natLook(syscall.IPPROTO_TCP, 0, ra.IP, ra.Port, la.IP, la.Port)
 	if err != nil {
 		return nil, err
 	}
@@ -53,8 +73,8 @@ func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 }
 
 // natLook asks pf which address the flow from src to dst was translated away
-// from.
-func natLook(proto uint8, srcIP net.IP, srcPort int, dstIP net.IP, dstPort int) (net.IP, int, error) {
+// from. variant only matters for UDP, it selects the state to look for.
+func natLook(proto, variant uint8, srcIP net.IP, srcPort int, dstIP net.IP, dstPort int) (net.IP, int, error) {
 	f, err := getDevFd()
 	if err != nil {
 		return nil, 0, err
@@ -64,6 +84,7 @@ func natLook(proto uint8, srcIP net.IP, srcPort int, dstIP net.IP, dstPort int) 
 	pnl := new(pfioc_natlook)
 	pnl.direction = _PF_OUT
 	pnl.proto = proto
+	pnl.proto_variant = variant
 
 	if srcIP.To4() != nil {
 		copy(pnl.saddr[:4], srcIP.To4())
