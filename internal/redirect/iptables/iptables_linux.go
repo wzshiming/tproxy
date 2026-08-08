@@ -1,6 +1,7 @@
 package iptables
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/mark"
+	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
 // Redirector drives iptables(8).
@@ -24,7 +26,9 @@ type Redirector struct {
 }
 
 // New returns the redirector, it needs iptables and uses ipset when installed.
-func New(bypassRoutes []string) (*Redirector, error) {
+// bypassPorts is accepted for the other backends, this one never redirects the
+// UDP traffic those ports carry.
+func New(bypassRoutes []string, bypassPorts []int) (*Redirector, error) {
 	if _, err := exec.LookPath("iptables"); err != nil {
 		return nil, fmt.Errorf("iptables is required: %w", err)
 	}
@@ -33,7 +37,14 @@ func New(bypassRoutes []string) (*Redirector, error) {
 }
 
 // Redirect installs the rules that send the traffic of the machine to the proxy.
-func (r *Redirector) Redirect(snetPort int, dnsPort int, dnsHost string) error {
+func (r *Redirector) Redirect(ports spec.Ports) error {
+	if ports.UDP != 0 {
+		// A REDIRECT rule can send the datagrams to the relay, but the address
+		// they were meant to reach cannot be read back from an unconnected UDP
+		// socket, that needs the mangle table and TPROXY.
+		return errors.New("the iptables backend does not redirect UDP yet, it needs TPROXY")
+	}
+
 	r.mut.Lock()
 	defer r.mut.Unlock()
 
@@ -62,22 +73,22 @@ func (r *Redirector) Redirect(snetPort int, dnsPort int, dnsHost string) error {
 	// The proxy marks its own traffic, without this rule its upstream
 	// connections would be redirected to the proxy again.
 	rules = append(rules, []string{"-m", "mark", "--mark", fmt.Sprintf("0x%x", mark.SocketMark), "-j", "RETURN"})
-	if dnsHost != "" {
-		rules = append(rules, []string{"-d", dnsHost, "-j", "RETURN"})
+	if ports.DNSHost != "" {
+		rules = append(rules, []string{"-d", ports.DNSHost, "-j", "RETURN"})
 	}
-	if dnsPort != 0 {
-		rules = append(rules, []string{"-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", strconv.Itoa(dnsPort)})
+	if ports.DNS != 0 {
+		rules = append(rules, []string{"-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.DNS)})
 	}
-	rules = append(rules, []string{"-p", "tcp", "-j", "REDIRECT", "--to-ports", strconv.Itoa(snetPort)})
+	rules = append(rules, []string{"-p", "tcp", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.TCP)})
 
-	for _, spec := range rules {
-		if err := iptables(rule([]string{"-t", "nat", "-A", chainName}, spec)...); err != nil {
+	for _, args := range rules {
+		if err := iptables(rule([]string{"-t", "nat", "-A", chainName}, args)...); err != nil {
 			return err
 		}
 	}
 
-	for _, spec := range jumpRules(dnsPort != 0) {
-		if err := iptables(rule([]string{"-t", "nat", "-A", "OUTPUT"}, spec)...); err != nil {
+	for _, args := range jumpRules(ports.DNS != 0) {
+		if err := iptables(rule([]string{"-t", "nat", "-A", "OUTPUT"}, args)...); err != nil {
 			return err
 		}
 	}
@@ -95,8 +106,8 @@ func (r *Redirector) Close() error {
 }
 
 func (r *Redirector) cleanup() {
-	for _, spec := range jumpRules(true) {
-		args := rule([]string{"-t", "nat", "-D", "OUTPUT"}, spec)
+	for _, jump := range jumpRules(true) {
+		args := rule([]string{"-t", "nat", "-D", "OUTPUT"}, jump)
 		// The same rule may have been installed more than once by an earlier
 		// run that did not shut down cleanly.
 		for range 16 {

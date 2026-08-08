@@ -76,6 +76,52 @@ func TestRewriteUDP(t *testing.T) {
 	}
 }
 
+// TestRewriteUDPRelay checks that the DNS relay keeps port 53 while everything
+// else goes to the UDP relay.
+func TestRewriteUDPRelay(t *testing.T) {
+	defer redirected.reset()
+
+	session := &divertSession{snetPort: 1080, udpPort: 1081, dnsPort: 1053}
+	client, server := [4]byte{192, 168, 1, 2}, [4]byte{93, 184, 216, 34}
+	addr := new(windivert.Address)
+	addr.SetOutbound(true)
+
+	packet := udpPacket(client, server, 40000, 443)
+	if got := session.rewrite(packet, addr); got != actionReflect {
+		t.Fatalf("rewrite of a client datagram = %v, want %v", got, actionReflect)
+	}
+	if want := udpPacket(server, client, 40000, 1081); !bytes.Equal(packet, want) {
+		t.Fatalf("the datagram was not reflected to the UDP relay:\n%v\n%v", packet, want)
+	}
+
+	answer := udpPacket(client, server, 1081, 40000)
+	if got := session.rewrite(answer, addr); got != actionReflect {
+		t.Fatalf("rewrite of an answer of the UDP relay = %v, want %v", got, actionReflect)
+	}
+	if want := udpPacket(server, client, 443, 40000); !bytes.Equal(answer, want) {
+		t.Fatalf("the answer was not reflected to the client:\n%v\n%v", answer, want)
+	}
+
+	// The DNS relay still takes port 53 over the UDP relay.
+	query := udpPacket(client, server, 40001, 53)
+	if got := session.rewrite(query, addr); got != actionReflect {
+		t.Fatalf("rewrite of a DNS query = %v, want %v", got, actionReflect)
+	}
+	if want := udpPacket(server, client, 40001, 1053); !bytes.Equal(query, want) {
+		t.Fatalf("the DNS query was not reflected to the DNS relay:\n%v\n%v", query, want)
+	}
+
+	// Without a DNS relay port 53 belongs to the UDP relay.
+	noDNS := &divertSession{snetPort: 1080, udpPort: 1081}
+	plain := udpPacket(client, server, 40002, 53)
+	if got := noDNS.rewrite(plain, addr); got != actionReflect {
+		t.Fatalf("rewrite of a DNS query without a DNS relay = %v, want %v", got, actionReflect)
+	}
+	if want := udpPacket(server, client, 40002, 1081); !bytes.Equal(plain, want) {
+		t.Fatalf("the DNS query was not reflected to the UDP relay:\n%v\n%v", plain, want)
+	}
+}
+
 func TestRewritePassesMalformedAndUnsupportedPackets(t *testing.T) {
 	session := &divertSession{snetPort: 1080, dnsPort: 1053}
 	tcp := tcpPacket([4]byte{1, 2, 3, 4}, [4]byte{5, 6, 7, 8}, 1234, 80)

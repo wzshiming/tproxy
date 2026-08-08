@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
 func TestIPTablesLifecycleWithIPSet(t *testing.T) {
@@ -14,7 +16,7 @@ func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 		ipset:       true,
 	}
 
-	if err := rules.Redirect(1080, 1053, "1.1.1.1"); err != nil {
+	if err := rules.Redirect(spec.Ports{TCP: 1080, DNS: 1053, DNSHost: "1.1.1.1"}); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	if err := rules.Close(); err != nil {
@@ -64,7 +66,7 @@ func TestIPTablesRulesWithoutIPSet(t *testing.T) {
 	rules := &Redirector{
 		bypassCidrs: []string{"10.0.0.0/8", "2001:db8::/32"},
 	}
-	if err := rules.Redirect(1080, 0, ""); err != nil {
+	if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 
@@ -77,6 +79,25 @@ func TestIPTablesRulesWithoutIPSet(t *testing.T) {
 	}
 	if strings.Contains(iptables, "-A OUTPUT -p udp") || strings.Contains(iptables, "--to-ports 0") {
 		t.Fatalf("the TCP-only rules redirect UDP:\n%s", iptables)
+	}
+}
+
+// TestIPTablesRejectsUDP checks that the backend says so instead of installing
+// rules that cannot work, the address a datagram was meant to reach cannot be
+// read back from a REDIRECT rule.
+func TestIPTablesRejectsUDP(t *testing.T) {
+	iptablesLog, _, _ := installFakeNetfilter(t)
+	rules := &Redirector{}
+
+	err := rules.Redirect(spec.Ports{TCP: 1080, UDP: 1081})
+	if err == nil {
+		t.Fatal("Redirect should fail when the UDP relay is on")
+	}
+	if !strings.Contains(err.Error(), "TPROXY") {
+		t.Fatalf("Redirect error = %q", err)
+	}
+	if _, err := os.Stat(iptablesLog); err == nil {
+		t.Fatalf("the rejected Redirect changed the rules:\n%s", readTestLog(t, iptablesLog))
 	}
 }
 

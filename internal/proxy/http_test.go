@@ -14,7 +14,7 @@ import (
 
 type dialFunc func(network, address string) (net.Conn, error)
 
-func (f dialFunc) Dial(network, address string) (net.Conn, error) {
+func (f dialFunc) DialContext(_ context.Context, network, address string) (net.Conn, error) {
 	return f(network, address)
 }
 
@@ -108,12 +108,12 @@ func TestHTTPDialerRefused(t *testing.T) {
 			return client, nil
 		}),
 	}
-	conn, err := dialer.Dial("tcp", "example.com:443")
+	conn, err := dialer.DialContext(context.Background(), "tcp", "example.com:443")
 	if err == nil {
 		conn.Close()
-		t.Fatal("Dial should fail when the proxy refuses CONNECT")
+		t.Fatal("DialContext should fail when the proxy refuses CONNECT")
 	}
 	if !strings.Contains(err.Error(), "407 Proxy Authentication Required") {
-		t.Fatalf("Dial error = %q", err)
+		t.Fatalf("DialContext error = %q", err)
 	}
 }

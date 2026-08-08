@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/wzshiming/tproxy/internal/cidr"
+	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
 // checkRuleset asks pfctl to parse a ruleset without loading it, this needs
@@ -25,21 +26,27 @@ func checkRuleset(t *testing.T, ruleset string, args ...string) {
 }
 
 func TestAnchorRuleset(t *testing.T) {
-	pf := &Redirector{bypassCidrs: append(cidr.Whitelist(), "fd00::/8"), eni: "en0"}
+	pf := &Redirector{
+		bypassCidrs: append(cidr.Whitelist(), "fd00::/8"),
+		bypassPorts: []int{67, 68, 5353},
+		eni:         "en0",
+	}
 
 	for _, test := range []struct {
 		name    string
 		ruleset string
 	}{
-		{"tcp only", pf.anchorRuleset(1080, 0, "")},
-		{"with dns", pf.anchorRuleset(1080, 1053, "8.8.8.8")},
+		{"tcp only", pf.anchorRuleset(spec.Ports{TCP: 1080})},
+		{"with dns", pf.anchorRuleset(spec.Ports{TCP: 1080, DNS: 1053, DNSHost: "8.8.8.8"})},
+		{"with udp", pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081})},
+		{"with udp and dns", pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053, DNSHost: "8.8.8.8"})},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			checkRuleset(t, test.ruleset, "-a", anchorName)
 		})
 	}
 
-	tcpOnly := pf.anchorRuleset(1080, 0, "")
+	tcpOnly := pf.anchorRuleset(spec.Ports{TCP: 1080})
 	for _, want := range []string{
 		"table <BYPASS_SNET>",
 		"rdr on $lo inet proto tcp from any to any port 1:65535 -> 127.0.0.1 port 1080",
@@ -57,7 +64,7 @@ func TestAnchorRuleset(t *testing.T) {
 		t.Fatalf("the IPv4 ruleset contains an IPv6 network:\n%s", tcpOnly)
 	}
 
-	withDNS := pf.anchorRuleset(1080, 1053, "8.8.8.8")
+	withDNS := pf.anchorRuleset(spec.Ports{TCP: 1080, DNS: 1053, DNSHost: "8.8.8.8"})
 	for _, want := range []string{
 		"no rdr on $lo inet proto { tcp, udp } from any to 8.8.8.8",
 		"rdr on $lo inet proto udp from any to any port 53 -> 127.0.0.1 port 1053",
@@ -67,6 +74,29 @@ func TestAnchorRuleset(t *testing.T) {
 		if !strings.Contains(withDNS, want) {
 			t.Errorf("the DNS ruleset is missing %q:\n%s", want, withDNS)
 		}
+	}
+
+	withUDP := pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053, DNSHost: "8.8.8.8"})
+	for _, want := range []string{
+		"no rdr on $lo inet proto udp from any to any port { 67, 68, 5353 }",
+		"rdr on $lo inet proto udp from any to any port 1:65535 -> 127.0.0.1 port 1081",
+		"pass out quick on $dev inet proto udp from any to any port { 67, 68, 5353 }",
+		"pass out on $dev route-to $lo inet proto udp from any to any port 1:65535 keep state",
+	} {
+		if !strings.Contains(withUDP, want) {
+			t.Errorf("the UDP ruleset is missing %q:\n%s", want, withUDP)
+		}
+	}
+	// A translation rule is picked by the first match, the exceptions and the
+	// DNS relay have to come before the whole range.
+	bypassAt := strings.Index(withUDP, "no rdr on $lo inet proto udp")
+	dnsAt := strings.Index(withUDP, "rdr on $lo inet proto udp from any to any port 53")
+	rangeAt := strings.Index(withUDP, "rdr on $lo inet proto udp from any to any port 1:65535")
+	if !(bypassAt < dnsAt && dnsAt < rangeAt) {
+		t.Fatalf("the UDP translation rules are out of order:\n%s", withUDP)
+	}
+	if strings.Contains(withUDP, "route-to $lo inet proto udp from any to any port 53 keep state") {
+		t.Fatalf("the UDP ruleset routes DNS to lo0 twice:\n%s", withUDP)
 	}
 }
 
@@ -85,10 +115,10 @@ func TestPacketFilterLifecycle(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	pf := &Redirector{bypassCidrs: cidr.Whitelist(), eni: "en0"}
-	if err := pf.Redirect(1080, 1053, "8.8.8.8"); err != nil {
+	if err := pf.Redirect(spec.Ports{TCP: 1080, DNS: 1053, DNSHost: "8.8.8.8"}); err != nil {
 		t.Fatalf("first Redirect: %v", err)
 	}
-	if err := pf.Redirect(1081, 0, ""); err != nil {
+	if err := pf.Redirect(spec.Ports{TCP: 1081}); err != nil {
 		t.Fatalf("second Redirect: %v", err)
 	}
 	if err := pf.Close(); err != nil {

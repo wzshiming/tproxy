@@ -44,6 +44,10 @@ const (
 	testDestination     = "1.2.3.4"
 	testDestinationAddr = "1.2.3.4:8080"
 	testDestinationDNS  = "1.2.3.4:53"
+	testDestinationUDP  = "1.2.3.4:9053"
+
+	socks5Connect   = 1
+	socks5Associate = 3
 )
 
 // TestE2ESOCKS5 sends a redirected connection through a SOCKS5 upstream and
@@ -148,6 +152,88 @@ func TestE2EConcurrent(t *testing.T) {
 	}
 }
 
+// TestE2EUDP sends a redirected datagram through the UDP association of a
+// SOCKS5 upstream and checks that the address the client asked for arrives at
+// the proxy and that the answer finds its way back.
+func TestE2EUDP(t *testing.T) {
+	requirePrivileges(t)
+	requireUDPSupport(t)
+
+	up := startUpstream(t, "socks5", "", "")
+	runTProxy(t, tproxy.Options{Upstream: up.URL(), UDP: true, Verbose: true})
+
+	answer := roundTripUDP(t, testDestinationUDP, []byte("hello-udp"))
+	if !bytes.Equal(answer, []byte("hello-udp")) {
+		t.Fatalf("the answer is %q, want the echoed datagram", answer)
+	}
+	expectDestination(t, up.destinations, testDestinationUDP)
+}
+
+// TestE2EUDPBypassPort checks that the ports the machine needs to find its way
+// around the local network are left alone, nothing answers the datagram
+// because it is not redirected.
+func TestE2EUDPBypassPort(t *testing.T) {
+	requirePrivileges(t)
+	requireUDPSupport(t)
+
+	up := startUpstream(t, "socks5", "", "")
+	runTProxy(t, tproxy.Options{Upstream: up.URL(), UDP: true})
+
+	conn, err := net.Dial("udp", net.JoinHostPort(testDestination, "5353"))
+	if err != nil {
+		t.Fatalf("failed to dial the bypassed mDNS port: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("hello-mdns")); err != nil {
+		t.Fatalf("failed to send the datagram: %v", err)
+	}
+
+	select {
+	case dst := <-up.destinations:
+		t.Fatalf("the bypassed datagram to %s was redirected", dst)
+	case <-time.After(2 * time.Second):
+	}
+}
+
+// requireUDPSupport skips the test on the platforms whose redirect backend
+// cannot redirect UDP yet.
+func requireUDPSupport(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "linux" {
+		t.Skip("skipping, the iptables backend does not redirect UDP yet")
+	}
+}
+
+// roundTripUDP sends a datagram to an address that only answers when the
+// redirection is active and returns the answer. A datagram may be lost, it is
+// retried like a client would.
+func roundTripUDP(t *testing.T, address string, payload []byte) []byte {
+	t.Helper()
+	conn, err := net.Dial("udp", address)
+	if err != nil {
+		t.Fatalf("failed to dial the redirected %s: %v", address, err)
+	}
+	defer conn.Close()
+
+	buf := make([]byte, 65535)
+	for range 3 {
+		if _, err := conn.Write(payload); err != nil {
+			t.Fatalf("failed to send the datagram: %v", err)
+		}
+		conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+		n, err := conn.Read(buf)
+		if err == nil {
+			return buf[:n]
+		}
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("failed to read the answer: %v", err)
+		}
+	}
+	t.Fatalf("no answer to the datagram sent to %s", address)
+	return nil
+}
+
 // TestE2EDNSDirect runs the DNS relay without an upstream proxy, a redirected
 // UDP query is forwarded over UDP to the upstream DNS server, a fake on the
 // loopback interface. It also covers the direct mode of the proxy, the relay
@@ -240,11 +326,11 @@ func TestE2EClean(t *testing.T) {
 	}
 	defer ln.Close()
 
-	r, err := redirect.New("", bypassAllExcept(t, testDestination))
+	r, err := redirect.New("", bypassAllExcept(t, testDestination), nil)
 	if err != nil {
 		t.Fatalf("redirect.New: %v", err)
 	}
-	if err := r.Redirect(portOf(t, ln.Addr()), 0, ""); err != nil {
+	if err := r.Redirect(redirect.Ports{TCP: portOf(t, ln.Addr())}); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	// Clean cannot give back the reference on pf another process took, the
@@ -461,7 +547,12 @@ func (u *upstream) handle(conn net.Conn) {
 	var buffered io.Reader = conn
 	switch u.scheme {
 	case "socks5":
-		dst, err = u.handshakeSOCKS5(conn)
+		var command byte
+		command, dst, err = u.handshakeSOCKS5(conn)
+		if err == nil && command == socks5Associate {
+			u.associate(conn)
+			return
+		}
 	case "http":
 		dst, buffered, err = u.handshakeHTTP(conn)
 	}
@@ -473,47 +564,127 @@ func (u *upstream) handle(conn net.Conn) {
 	io.Copy(conn, buffered)
 }
 
+// associate answers the datagrams of a UDP association by echoing them, the
+// destination of every datagram is recorded like the one of a connection. The
+// association lives as long as the connection that opened it.
+func (u *upstream) associate(conn net.Conn) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		u.t.Errorf("the socks5 upstream failed to open an association: %v", err)
+		return
+	}
+	defer pc.Close()
+
+	bind := pc.LocalAddr().(*net.UDPAddr)
+	reply := []byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0}
+	binary.BigEndian.PutUint16(reply[8:], uint16(bind.Port))
+	if _, err := conn.Write(reply); err != nil {
+		u.t.Errorf("the socks5 upstream failed to answer an association: %v", err)
+		return
+	}
+	// The client closes the connection when it is done with the association.
+	go func() {
+		io.Copy(io.Discard, conn)
+		pc.Close()
+	}()
+
+	buf := make([]byte, 65535)
+	for {
+		n, from, err := pc.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		dst, err := parseUDPRequest(buf[:n])
+		if err != nil {
+			u.t.Errorf("the socks5 upstream received a bad datagram: %v", err)
+			return
+		}
+		u.destinations <- dst
+		// The datagram is echoed with its header, the client reads the payload
+		// back as if the destination had answered.
+		if _, err := pc.WriteTo(buf[:n], from); err != nil {
+			return
+		}
+	}
+}
+
+// parseUDPRequest returns the destination of a datagram of a UDP association,
+// RFC 1928 section 7.
+func parseUDPRequest(datagram []byte) (string, error) {
+	if len(datagram) < 4 {
+		return "", errors.New("the datagram is too short")
+	}
+	if datagram[2] != 0 {
+		return "", errors.New("the datagram is a fragment")
+	}
+	rest := datagram[4:]
+	var host string
+	switch datagram[3] {
+	case 1:
+		if len(rest) < net.IPv4len+2 {
+			return "", errors.New("the datagram is too short")
+		}
+		host = net.IP(rest[:net.IPv4len]).String()
+		rest = rest[net.IPv4len:]
+	case 4:
+		if len(rest) < net.IPv6len+2 {
+			return "", errors.New("the datagram is too short")
+		}
+		host = net.IP(rest[:net.IPv6len]).String()
+		rest = rest[net.IPv6len:]
+	case 3:
+		if len(rest) < 1 || len(rest) < 1+int(rest[0])+2 {
+			return "", errors.New("the datagram is too short")
+		}
+		host = string(rest[1 : 1+rest[0]])
+		rest = rest[1+rest[0]:]
+	default:
+		return "", fmt.Errorf("unexpected address type %d", datagram[3])
+	}
+	return net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(rest[:2])))), nil
+}
+
 // handshakeSOCKS5 runs the server side of RFC 1928, with the username and
-// password of RFC 1929 when they are configured, and returns the destination
-// of the CONNECT request.
-func (u *upstream) handshakeSOCKS5(conn net.Conn) (string, error) {
+// password of RFC 1929 when they are configured, and returns the command and
+// the destination of the request.
+func (u *upstream) handshakeSOCKS5(conn net.Conn) (byte, string, error) {
 	head := make([]byte, 2)
 	if _, err := io.ReadFull(conn, head); err != nil {
-		return "", err
+		return 0, "", err
 	}
 	if head[0] != 5 {
-		return "", fmt.Errorf("unexpected version %d", head[0])
+		return 0, "", fmt.Errorf("unexpected version %d", head[0])
 	}
 	methods := make([]byte, head[1])
 	if _, err := io.ReadFull(conn, methods); err != nil {
-		return "", err
+		return 0, "", err
 	}
 
 	if u.user != "" {
 		if !bytes.Contains(methods, []byte{2}) {
-			return "", errors.New("the client does not offer username/password authentication")
+			return 0, "", errors.New("the client does not offer username/password authentication")
 		}
 		if _, err := conn.Write([]byte{5, 2}); err != nil {
-			return "", err
+			return 0, "", err
 		}
 		if err := u.checkCredentials(conn); err != nil {
-			return "", err
+			return 0, "", err
 		}
 	} else {
 		if !bytes.Contains(methods, []byte{0}) {
-			return "", errors.New("the client does not offer the no-authentication method")
+			return 0, "", errors.New("the client does not offer the no-authentication method")
 		}
 		if _, err := conn.Write([]byte{5, 0}); err != nil {
-			return "", err
+			return 0, "", err
 		}
 	}
 
 	request := make([]byte, 4)
 	if _, err := io.ReadFull(conn, request); err != nil {
-		return "", err
+		return 0, "", err
 	}
-	if request[0] != 5 || request[1] != 1 { // only CONNECT
-		return "", fmt.Errorf("unexpected request %v", request[:2])
+	if request[0] != 5 || (request[1] != socks5Connect && request[1] != socks5Associate) {
+		return 0, "", fmt.Errorf("unexpected request %v", request[:2])
 	}
 	var addr []byte
 	switch request[3] {
@@ -524,14 +695,14 @@ func (u *upstream) handshakeSOCKS5(conn net.Conn) (string, error) {
 	case 3:
 		length := make([]byte, 1)
 		if _, err := io.ReadFull(conn, length); err != nil {
-			return "", err
+			return 0, "", err
 		}
 		addr = make([]byte, length[0])
 	default:
-		return "", fmt.Errorf("unexpected address type %d", request[3])
+		return 0, "", fmt.Errorf("unexpected address type %d", request[3])
 	}
 	if _, err := io.ReadFull(conn, addr); err != nil {
-		return "", err
+		return 0, "", err
 	}
 	host := string(addr)
 	if request[3] != 3 {
@@ -539,13 +710,18 @@ func (u *upstream) handshakeSOCKS5(conn net.Conn) (string, error) {
 	}
 	port := make([]byte, 2)
 	if _, err := io.ReadFull(conn, port); err != nil {
-		return "", err
+		return 0, "", err
 	}
 
-	if _, err := conn.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
-		return "", err
+	dst := net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(port))))
+	if request[1] == socks5Associate {
+		// The association answers with the address of its relay, see associate.
+		return socks5Associate, dst, nil
 	}
-	return net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(port)))), nil
+	if _, err := conn.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		return 0, "", err
+	}
+	return socks5Connect, dst, nil
 }
 
 func (u *upstream) checkCredentials(conn net.Conn) error {

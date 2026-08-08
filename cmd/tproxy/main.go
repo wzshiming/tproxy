@@ -5,9 +5,11 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -16,15 +18,18 @@ import (
 )
 
 var (
-	opts   tproxy.Options
-	bypass multiFlag
-	clean  bool
+	opts       tproxy.Options
+	bypass     multiFlag
+	bypassPort portFlag
+	clean      bool
 )
 
 func init() {
 	flag.StringVar(&opts.Listen, "l", "", "address the transparent proxy listens on")
 	flag.StringVar(&opts.Upstream, "p", "", "upstream proxy, socks5://host:port or http://host:port, empty connects directly")
 	flag.StringVar(&opts.DNS, "d", "", "upstream DNS server, enables the DNS relay, e.g. 8.8.8.8")
+	flag.BoolVar(&opts.UDP, "udp", false, "relay the UDP traffic as well, it needs a SOCKS5 upstream or none at all")
+	flag.Var(&bypassPort, "udp-bypass-port", "extra UDP port that is never redirected, may be repeated")
 	flag.Var(&bypass, "b", "extra IP or CIDR that is never redirected, may be repeated")
 	usage := "redirect backend, empty picks the first available one"
 	if names := redirect.Backends(); len(names) > 0 {
@@ -40,6 +45,7 @@ func main() {
 
 	logger := log.New(os.Stderr, "[tproxy] ", log.LstdFlags)
 	opts.Bypass = bypass
+	opts.UDPBypassPorts = bypassPort
 	opts.Logger = logger
 
 	if err := run(logger); err != nil {
@@ -70,6 +76,31 @@ func (f *multiFlag) Set(value string) error {
 		if item = strings.TrimSpace(item); item != "" {
 			*f = append(*f, item)
 		}
+	}
+	return nil
+}
+
+type portFlag []int
+
+func (f *portFlag) String() string {
+	ports := make([]string, 0, len(*f))
+	for _, port := range *f {
+		ports = append(ports, strconv.Itoa(port))
+	}
+	return strings.Join(ports, ",")
+}
+
+func (f *portFlag) Set(value string) error {
+	for item := range strings.SplitSeq(value, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		port, err := strconv.Atoi(item)
+		if err != nil {
+			return fmt.Errorf("invalid port %q", item)
+		}
+		*f = append(*f, port)
 	}
 	return nil
 }

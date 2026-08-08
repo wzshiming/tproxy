@@ -6,7 +6,7 @@ import (
 
 // The rules are managed with iptables(8) on Linux.
 var backends = []backend{
-	{"iptables", func(bypassRoutes []string) (redirector, error) {
-		return iptables.New(bypassRoutes)
+	{"iptables", func(bypassRoutes []string, bypassPorts []int) (redirector, error) {
+		return iptables.New(bypassRoutes, bypassPorts)
 	}},
 }

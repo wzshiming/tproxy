@@ -15,6 +15,7 @@ import (
 type divertSession struct {
 	handle   syscall.Handle
 	snetPort uint16
+	udpPort  uint16
 	dnsPort  uint16
 
 	wg     sync.WaitGroup
@@ -102,20 +103,7 @@ func (s *divertSession) rewrite(packet []byte, addr *windivert.Address) action {
 	srcPort := binary.BigEndian.Uint16(header[0:2])
 	dstPort := binary.BigEndian.Uint16(header[2:4])
 
-	var localPort uint16
-	switch proto {
-	case syscall.IPPROTO_TCP:
-		localPort = s.snetPort
-	case syscall.IPPROTO_UDP:
-		localPort = s.dnsPort
-	default:
-		return actionPass
-	}
-	if localPort == 0 {
-		return actionPass
-	}
-
-	if srcPort == localPort {
+	if s.isAnswer(proto, srcPort) {
 		// An answer of the proxy, the client is waiting for it on the address
 		// it asked for in the first place.
 		port, ok := redirected.lookup(proto, dst, dstPort)
@@ -129,12 +117,43 @@ func (s *divertSession) rewrite(packet []byte, addr *windivert.Address) action {
 		return actionReflect
 	}
 
+	localPort := s.localPort(proto, dstPort)
+	if localPort == 0 {
+		return actionPass
+	}
+
 	// A packet of a client, the destination it asked for is kept so the proxy
 	// can read it back, only the port has to be remembered.
 	redirected.add(proto, dst, srcPort, dstPort)
 	reflect(src, dst, addr)
 	binary.BigEndian.PutUint16(header[2:4], localPort)
 	return actionReflect
+}
+
+// isAnswer reports whether the packet was sent by one of the local relays.
+func (s *divertSession) isAnswer(proto uint8, srcPort uint16) bool {
+	switch proto {
+	case syscall.IPPROTO_TCP:
+		return srcPort != 0 && srcPort == s.snetPort
+	case syscall.IPPROTO_UDP:
+		return srcPort != 0 && (srcPort == s.udpPort || srcPort == s.dnsPort)
+	}
+	return false
+}
+
+// localPort is the relay a packet of a client has to be reflected to, 0 when
+// the protocol is not redirected.
+func (s *divertSession) localPort(proto uint8, dstPort uint16) uint16 {
+	switch proto {
+	case syscall.IPPROTO_TCP:
+		return s.snetPort
+	case syscall.IPPROTO_UDP:
+		if dstPort == dnsPortNumber && s.dnsPort != 0 {
+			return s.dnsPort
+		}
+		return s.udpPort
+	}
+	return 0
 }
 
 // reflect swaps the addresses of a packet and turns it into an inbound one, so

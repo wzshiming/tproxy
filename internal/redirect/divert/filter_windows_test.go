@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/wzshiming/tproxy/internal/cidr"
+	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
 // testDestination is the only address the filter tests redirect.
@@ -54,9 +55,9 @@ func TestBypassExpr(t *testing.T) {
 }
 
 func TestFilter(t *testing.T) {
-	w := &Redirector{bypassCidrs: cidr.Whitelist()}
+	w := &Redirector{bypassCidrs: cidr.Whitelist(), bypassPorts: []int{67, 68, 5353}}
 
-	tcpOnly, err := w.filter(1080, 0, "")
+	tcpOnly, err := w.filter(spec.Ports{TCP: 1080})
 	if err != nil {
 		t.Fatalf("filter: %v", err)
 	}
@@ -64,7 +65,7 @@ func TestFilter(t *testing.T) {
 		t.Fatalf("the filter should not mention udp without a dns relay:\n%s", tcpOnly)
 	}
 
-	withDNS, err := w.filter(1080, 1053, "8.8.8.8")
+	withDNS, err := w.filter(spec.Ports{TCP: 1080, DNS: 1053, DNSHost: "8.8.8.8"})
 	if err != nil {
 		t.Fatalf("filter: %v", err)
 	}
@@ -77,6 +78,24 @@ func TestFilter(t *testing.T) {
 	// queries of the relay.
 	if got := strings.Count(withDNS, "ip.DstAddr != 8.8.8.8"); got != 2 {
 		t.Fatalf("the filter excludes the dns host %d times, want 2:\n%s", got, withDNS)
+	}
+
+	withUDP, err := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053, DNSHost: "8.8.8.8"})
+	if err != nil {
+		t.Fatalf("filter: %v", err)
+	}
+	for _, want := range []string{
+		"udp.SrcPort == 1053",
+		"udp.SrcPort == 1081",
+		"udp.DstPort != 67 and udp.DstPort != 68 and udp.DstPort != 5353",
+	} {
+		if !strings.Contains(withUDP, want) {
+			t.Fatalf("the filter is missing %s:\n%s", want, withUDP)
+		}
+	}
+	// The whole UDP range covers the queries to port 53 as well.
+	if strings.Contains(withUDP, "udp.DstPort == 53") {
+		t.Fatalf("the filter still captures DNS on its own:\n%s", withUDP)
 	}
 }
 

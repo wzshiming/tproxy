@@ -3,6 +3,7 @@ package divert
 import (
 	"sync"
 
+	"github.com/wzshiming/tproxy/internal/redirect/spec"
 	"github.com/wzshiming/tproxy/internal/windivert"
 )
 
@@ -20,23 +21,24 @@ import (
 type Redirector struct {
 	mut         sync.Mutex
 	bypassCidrs []string
+	bypassPorts []int
 	session     *divertSession
 }
 
 // New returns the redirector, the WinDivert handle is only opened by Redirect.
-func New(bypassRoutes []string) (*Redirector, error) {
-	return &Redirector{bypassCidrs: bypassRoutes}, nil
+func New(bypassRoutes []string, bypassPorts []int) (*Redirector, error) {
+	return &Redirector{bypassCidrs: bypassRoutes, bypassPorts: bypassPorts}, nil
 }
 
 // Redirect starts the reflection loop that sends the traffic of the machine
 // to the proxy.
-func (w *Redirector) Redirect(snetPort int, dnsPort int, dnsHost string) error {
+func (w *Redirector) Redirect(ports spec.Ports) error {
 	w.mut.Lock()
 	defer w.mut.Unlock()
 
 	w.stop()
 
-	filter, err := w.filter(snetPort, dnsPort, dnsHost)
+	filter, err := w.filter(ports)
 	if err != nil {
 		return err
 	}
@@ -47,8 +49,9 @@ func (w *Redirector) Redirect(snetPort int, dnsPort int, dnsHost string) error {
 
 	session := &divertSession{
 		handle:   handle,
-		snetPort: uint16(snetPort),
-		dnsPort:  uint16(dnsPort),
+		snetPort: uint16(ports.TCP),
+		udpPort:  uint16(ports.UDP),
+		dnsPort:  uint16(ports.DNS),
 	}
 	session.wg.Add(1)
 	go session.serve()

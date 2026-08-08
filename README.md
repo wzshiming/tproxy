@@ -1,8 +1,8 @@
 # tproxy
 
 Transparent proxy for the whole machine. One command sends every TCP connection
-(and optionally every DNS query) of the host through a proxy, stopping it puts
-the system back the way it was.
+(and optionally every UDP datagram and DNS query) of the host through a proxy,
+stopping it puts the system back the way it was.
 
 Supports macOS (pf), Linux (iptables) and Windows (WinDivert).
 
@@ -29,6 +29,9 @@ sudo tproxy -p socks5://127.0.0.1:1080
 # The same with a HTTP proxy and a DNS relay
 sudo tproxy -p http://127.0.0.1:8080 -d 8.8.8.8
 
+# Send the UDP traffic through the proxy as well, macOS and Windows only
+sudo tproxy -p socks5://127.0.0.1:1080 -udp
+
 # Keep some destinations out of the proxy
 sudo tproxy -p socks5://127.0.0.1:1080 -b 1.2.3.0/24 -b 5.6.7.8
 
@@ -40,6 +43,8 @@ sudo tproxy -clean
 | -------- | ----------------------------------------------------------------------- |
 | `-p`     | Upstream proxy, `socks5://host:port` or `http://host:port`, credentials may be given as `socks5://user:password@host:port`. Empty connects directly |
 | `-d`     | Upstream DNS server, e.g. `8.8.8.8` or `8.8.8.8:53`, enables the DNS relay |
+| `-udp`   | Relay the UDP traffic as well, it needs a SOCKS5 upstream or none at all |
+| `-udp-bypass-port` | Extra UDP port that is never redirected, may be repeated or comma separated |
 | `-b`     | Extra IP or CIDR that is never redirected, may be repeated or comma separated |
 | `-l`     | Address the transparent proxy listens on, `127.0.0.1:0` by default      |
 | `-redirect` | Redirect backend that installs the rules, empty picks the first available one of the platform |
@@ -52,6 +57,27 @@ never redirected.
 When a DNS server is given, UDP queries to port 53 are answered by a local
 relay. The relay forwards them over TCP through the upstream proxy, or over UDP
 when no proxy is used. Nothing is ever redirected to the DNS server itself.
+
+## UDP
+
+`-udp` sends the UDP traffic of the machine through the proxy too, it is off by
+default. A SOCKS5 proxy carries the datagrams in a UDP association, RFC 1928,
+and a HTTP proxy cannot carry them at all, so `-udp` is refused together with a
+HTTP upstream. Without an upstream the datagrams leave the machine directly.
+
+| Platform | UDP |
+| -------- | --- |
+| macOS    | Yes, `rdr` translates the datagrams like the connections |
+| Windows  | Yes, the datagrams are reflected like the packets of a connection |
+| Linux    | Not yet, the address a datagram was meant to reach cannot be read back from a `REDIRECT` rule, it needs `TPROXY` |
+
+The ports a machine needs to find its way around the local network are never
+redirected, `67` and `68` (DHCP), `137` and `138` (NetBIOS), `1900` (SSDP) and
+`5353` (mDNS). Add more with `-udp-bypass-port`.
+
+On Windows this also captures QUIC, the UDP traffic to port `443`, so browsers
+send their QUIC connections through the proxy as well. Bypass port `443` when
+that is not wanted.
 
 ## How it works
 
@@ -87,6 +113,7 @@ to a local port of a reserved range instead.
 ## Limitations
 
 - Needs root privileges.
+- UDP is not redirected on Linux yet.
 
 ## License
 

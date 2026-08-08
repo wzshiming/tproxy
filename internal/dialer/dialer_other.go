@@ -16,3 +16,10 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 	dialer := net.Dialer{Timeout: d.Timeout, Control: mark.Control}
 	return dialer.DialContext(ctx, network, address)
 }
+
+// ListenPacket opens a packet connection on the named network, its traffic is
+// marked like the one of DialContext.
+func (d *Dialer) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	config := net.ListenConfig{Control: mark.Control}
+	return config.ListenPacket(ctx, network, address)
+}

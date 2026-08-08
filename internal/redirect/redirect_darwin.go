@@ -6,7 +6,7 @@ import (
 
 // The rules are managed with the pf(4) packet filter on macOS.
 var backends = []backend{
-	{"pf", func(bypassRoutes []string) (redirector, error) {
-		return pf.New(bypassRoutes)
+	{"pf", func(bypassRoutes []string, bypassPorts []int) (redirector, error) {
+		return pf.New(bypassRoutes, bypassPorts)
 	}},
 }

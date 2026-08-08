@@ -5,13 +5,15 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/mark"
+	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
-func (pf *Redirector) anchorRuleset(snetPort int, dnsPort int, dnsHost string) string {
+func (pf *Redirector) anchorRuleset(ports spec.Ports) string {
 	buf := &strings.Builder{}
 	fmt.Fprintf(buf, "table <%s> { %s }\n", bypassTableName, strings.Join(cidr.IPv4Only(pf.bypassCidrs), " "))
 	fmt.Fprintf(buf, "lo = %q\n", loopbackDev)
@@ -26,32 +28,61 @@ func (pf *Redirector) anchorRuleset(snetPort int, dnsPort int, dnsHost string) s
 	// Traffic between local addresses reaches lo0 without ever passing through
 	// the physical interface, without these rules it would be redirected too.
 	fmt.Fprintf(buf, "no rdr on $lo inet proto { tcp, udp } from any to <%s>\n", bypassTableName)
-	if dnsHost != "" {
-		fmt.Fprintf(buf, "no rdr on $lo inet proto { tcp, udp } from any to %s\n", dnsHost)
+	if ports.DNSHost != "" {
+		fmt.Fprintf(buf, "no rdr on $lo inet proto { tcp, udp } from any to %s\n", ports.DNSHost)
 	}
-	fmt.Fprintf(buf, "rdr on $lo inet proto tcp from any to any port 1:65535 -> %s port %d\n", localHost, snetPort)
-	if dnsPort != 0 {
-		fmt.Fprintf(buf, "rdr on $lo inet proto udp from any to any port 53 -> %s port %d\n", localHost, dnsPort)
+	bypassPorts := pf.bypassPortList()
+	if ports.UDP != 0 && bypassPorts != "" {
+		fmt.Fprintf(buf, "no rdr on $lo inet proto udp from any to any port %s\n", bypassPorts)
+	}
+	fmt.Fprintf(buf, "rdr on $lo inet proto tcp from any to any port 1:65535 -> %s port %d\n", localHost, ports.TCP)
+	if ports.DNS != 0 {
+		fmt.Fprintf(buf, "rdr on $lo inet proto udp from any to any port 53 -> %s port %d\n", localHost, ports.DNS)
+	}
+	if ports.UDP != 0 {
+		fmt.Fprintf(buf, "rdr on $lo inet proto udp from any to any port 1:65535 -> %s port %d\n", localHost, ports.UDP)
 	}
 
 	// The proxy marks its own traffic with a TOS value, that traffic has to
 	// leave the machine directly or it would be redirected to the proxy again.
 	fmt.Fprintf(buf, "pass out quick on $dev inet proto { tcp, udp } from any to any tos 0x%02x\n", mark.TOS)
 	fmt.Fprintf(buf, "pass out quick on $dev inet proto { tcp, udp } from any to <%s>\n", bypassTableName)
-	if dnsHost != "" {
+	if ports.DNSHost != "" {
 		// The upstream DNS server is left alone entirely, the rule above kept
 		// its own translation away and anything that is not passed here would
 		// end up on lo0 with nothing to answer it.
-		fmt.Fprintf(buf, "pass out quick on $dev inet proto { tcp, udp } from any to %s\n", dnsHost)
+		fmt.Fprintf(buf, "pass out quick on $dev inet proto { tcp, udp } from any to %s\n", ports.DNSHost)
+	}
+	if ports.UDP != 0 && bypassPorts != "" {
+		// The bypassed ports carry the traffic the machine needs to find its
+		// way around the local network, it has to leave directly.
+		fmt.Fprintf(buf, "pass out quick on $dev inet proto udp from any to any port %s\n", bypassPorts)
 	}
 
 	// Everything else is sent to the loopback interface where the rdr rules
 	// above pick it up.
 	fmt.Fprintf(buf, "pass out on $dev route-to $lo inet proto tcp from any to any port 1:65535 keep state\n")
-	if dnsPort != 0 {
+	switch {
+	case ports.UDP != 0:
+		// The whole UDP range covers the DNS relay as well.
+		fmt.Fprintf(buf, "pass out on $dev route-to $lo inet proto udp from any to any port 1:65535 keep state\n")
+	case ports.DNS != 0:
 		fmt.Fprintf(buf, "pass out on $dev route-to $lo inet proto udp from any to any port 53 keep state\n")
 	}
 	return buf.String()
+}
+
+// bypassPortList formats the bypassed ports as a pf port list, it is empty when
+// there is nothing to bypass.
+func (pf *Redirector) bypassPortList() string {
+	if len(pf.bypassPorts) == 0 {
+		return ""
+	}
+	ports := make([]string, 0, len(pf.bypassPorts))
+	for _, port := range pf.bypassPorts {
+		ports = append(ports, strconv.Itoa(port))
+	}
+	return "{ " + strings.Join(ports, ", ") + " }"
 }
 
 // mainRuleset returns the ruleset shipped by the system with the hooks of the

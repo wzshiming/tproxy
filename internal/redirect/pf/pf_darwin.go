@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+
+	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
 const (
@@ -27,12 +29,13 @@ const (
 type Redirector struct {
 	mut         sync.Mutex
 	bypassCidrs []string
+	bypassPorts []int
 	eni         string
 	token       string
 }
 
 // New returns the redirector, it needs pfctl and a default route.
-func New(bypassRoutes []string) (*Redirector, error) {
+func New(bypassRoutes []string, bypassPorts []int) (*Redirector, error) {
 	if _, err := exec.LookPath("pfctl"); err != nil {
 		return nil, fmt.Errorf("pfctl is required: %w", err)
 	}
@@ -40,11 +43,11 @@ func New(bypassRoutes []string) (*Redirector, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Redirector{bypassCidrs: bypassRoutes, eni: eni}, nil
+	return &Redirector{bypassCidrs: bypassRoutes, bypassPorts: bypassPorts, eni: eni}, nil
 }
 
 // Redirect loads the rules that send the traffic of the machine to the proxy.
-func (pf *Redirector) Redirect(snetPort int, dnsPort int, dnsHost string) error {
+func (pf *Redirector) Redirect(ports spec.Ports) error {
 	pf.mut.Lock()
 	defer pf.mut.Unlock()
 
@@ -55,7 +58,7 @@ func (pf *Redirector) Redirect(snetPort int, dnsPort int, dnsHost string) error 
 	if err := pfctl(mainRuleset, "-f", "-"); err != nil {
 		return fmt.Errorf("failed to load the main ruleset: %w", err)
 	}
-	if err := pfctl(pf.anchorRuleset(snetPort, dnsPort, dnsHost), "-a", anchorName, "-f", "-"); err != nil {
+	if err := pfctl(pf.anchorRuleset(ports), "-a", anchorName, "-f", "-"); err != nil {
 		return fmt.Errorf("failed to load the %q anchor: %w", anchorName, err)
 	}
 	if pf.token == "" {

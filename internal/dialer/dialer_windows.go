@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"syscall"
 
 	"github.com/wzshiming/tproxy/internal/mark"
@@ -48,4 +49,44 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 		}
 	}
 	return nil, fmt.Errorf("failed to bind a local port between %d and %d: %w", mark.ReservedPortLow, mark.ReservedPortHigh, err)
+}
+
+// ListenPacket opens a packet connection on a port of the reserved range, the
+// caller asks for any port and gets one the redirection rules leave alone.
+func (d *Dialer) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if port != "" && port != "0" {
+		// The caller wants a port of its own, it is not the proxy asking for one
+		// of the reserved range.
+		var config net.ListenConfig
+		return config.ListenPacket(ctx, network, address)
+	}
+
+	var config net.ListenConfig
+	for range bindAttempts {
+		local := mark.LocalAddr(network)
+		if local == nil {
+			return config.ListenPacket(ctx, network, address)
+		}
+
+		var conn net.PacketConn
+		conn, err = config.ListenPacket(ctx, network, net.JoinHostPort(host, strconv.Itoa(portOf(local))))
+		if err == nil {
+			return conn, nil
+		}
+		if !errors.Is(err, wsaeAddrInUse) && !errors.Is(err, syscall.WSAEACCES) {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("failed to bind a local port between %d and %d: %w", mark.ReservedPortLow, mark.ReservedPortHigh, err)
+}
+
+func portOf(addr net.Addr) int {
+	if udp, ok := addr.(*net.UDPAddr); ok {
+		return udp.Port
+	}
+	return 0
 }

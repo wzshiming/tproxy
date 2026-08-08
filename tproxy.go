@@ -34,6 +34,15 @@ type Options struct {
 	// Empty leaves the DNS traffic of the machine alone.
 	DNS string
 
+	// UDP relays the UDP traffic of the machine as well, it needs a SOCKS5
+	// upstream, or none at all, a HTTP proxy cannot carry UDP.
+	UDP bool
+
+	// UDPBypassPorts are extra UDP ports that are never redirected, they are
+	// added to the ports that are always bypassed, see
+	// redirect.DefaultBypassPorts.
+	UDPBypassPorts []int
+
 	// Bypass are extra IP addresses or CIDRs that are never redirected, they
 	// are added to the reserved ranges that are always bypassed.
 	Bypass []string
@@ -82,8 +91,11 @@ func Run(ctx context.Context, opts Options) error {
 	if err := redirect.CheckPrivileges(); err != nil {
 		return err
 	}
+	if opts.UDP && !proxy.SupportsUDP(opts.Upstream) {
+		return fmt.Errorf("the UDP relay needs a SOCKS5 upstream, %s cannot carry UDP", opts.Upstream)
+	}
 
-	r, err := redirect.New(opts.RedirectBackend, opts.Bypass)
+	r, err := redirect.New(opts.RedirectBackend, opts.Bypass, opts.UDPBypassPorts)
 	if err != nil {
 		return err
 	}
@@ -111,13 +123,25 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	go tcp.Serve(ctx, ln)
 
+	udpPort, stopUDP, err := startUDP(ctx, opts, forward, r)
+	if err != nil {
+		return err
+	}
+	defer stopUDP()
+
 	dnsHost, dnsPort, stopDNS, err := startDNS(ctx, opts, forward)
 	if err != nil {
 		return err
 	}
 	defer stopDNS()
 
-	if err := r.Redirect(portOf(ln.Addr()), dnsPort, dnsHost); err != nil {
+	ports := redirect.Ports{
+		TCP:     portOf(ln.Addr()),
+		UDP:     udpPort,
+		DNS:     dnsPort,
+		DNSHost: dnsHost,
+	}
+	if err := r.Redirect(ports); err != nil {
 		// Rules may have been installed before the failure.
 		_ = r.Close()
 		return err
@@ -140,6 +164,36 @@ func Run(ctx context.Context, opts Options) error {
 	<-ctx.Done()
 	opts.logf("shutting down")
 	return nil
+}
+
+// startUDP starts the UDP relay when opts.UDP is set. It reports the local port
+// of the relay, zero when it is off, it parameterizes the redirection rules.
+func startUDP(ctx context.Context, opts Options, forward proxy.Dialer, r redirect.Redirector) (port int, stop func(), err error) {
+	if !opts.UDP {
+		return 0, func() {}, nil
+	}
+
+	listen := opts.listenAddr()
+	pc, err := net.ListenPacket("udp", listen)
+	if err != nil {
+		return 0, nil, fmt.Errorf("failed to listen for UDP on %s: %w", listen, err)
+	}
+	conn, ok := pc.(*net.UDPConn)
+	if !ok {
+		pc.Close()
+		return 0, nil, fmt.Errorf("the UDP relay cannot listen on %s", listen)
+	}
+
+	udp := &relay.PacketServer{
+		Dialer:              forward,
+		OriginalDestination: r.OriginalPacketDestination,
+		Logger:              opts.Logger,
+		Verbose:             opts.Verbose,
+	}
+	go udp.Serve(ctx, conn)
+
+	opts.logf("relaying UDP to %s", conn.LocalAddr())
+	return portOf(conn.LocalAddr()), func() { conn.Close() }, nil
 }
 
 // startDNS starts the DNS relay when opts.DNS is set. It reports the IP of the

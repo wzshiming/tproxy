@@ -15,7 +15,7 @@ import (
 func TestRedirect(t *testing.T) {
 	requirePrivileges(t)
 
-	r, err := New("", bypassAllExcept(t, testDestination))
+	r, err := New("", bypassAllExcept(t, testDestination), nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -24,7 +24,7 @@ func TestRedirect(t *testing.T) {
 	destinations := make(chan string, 1)
 	proxy := startRedirectedProxy(t, r, destinations)
 
-	if err := r.Redirect(testPortOf(t, proxy.Addr()), 0, ""); err != nil {
+	if err := r.Redirect(Ports{TCP: testPortOf(t, proxy.Addr())}); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 
@@ -55,7 +55,7 @@ func TestRedirect(t *testing.T) {
 func TestBypass(t *testing.T) {
 	requirePrivileges(t)
 
-	r, err := New("", bypassAllExcept(t, testDestination))
+	r, err := New("", bypassAllExcept(t, testDestination), nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestBypass(t *testing.T) {
 	proxy := startRedirectedProxy(t, r, destinations)
 	server := startEchoServer(t, "127.0.0.1:0")
 
-	if err := r.Redirect(testPortOf(t, proxy.Addr()), 0, ""); err != nil {
+	if err := r.Redirect(Ports{TCP: testPortOf(t, proxy.Addr())}); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 
@@ -91,7 +91,7 @@ func TestBypass(t *testing.T) {
 func TestDialerBypass(t *testing.T) {
 	requirePrivileges(t)
 
-	r, err := New("", bypassAllExcept(t, testDestination))
+	r, err := New("", bypassAllExcept(t, testDestination), nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestDialerBypass(t *testing.T) {
 	destinations := make(chan string, 1)
 	proxy := startRedirectedProxy(t, r, destinations)
 
-	if err := r.Redirect(testPortOf(t, proxy.Addr()), 0, ""); err != nil {
+	if err := r.Redirect(Ports{TCP: testPortOf(t, proxy.Addr())}); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 
@@ -124,7 +124,7 @@ func TestDialerBypass(t *testing.T) {
 func TestLifecycle(t *testing.T) {
 	requirePrivileges(t)
 
-	r, err := New("", bypassAllExcept(t, testDestination))
+	r, err := New("", bypassAllExcept(t, testDestination), nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -135,7 +135,7 @@ func TestLifecycle(t *testing.T) {
 	}
 	defer ln.Close()
 
-	if err := r.Redirect(testPortOf(t, ln.Addr()), 0, ""); err != nil {
+	if err := r.Redirect(Ports{TCP: testPortOf(t, ln.Addr())}); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	if err := r.Close(); err != nil {
@@ -149,7 +149,7 @@ func TestLifecycle(t *testing.T) {
 // TestUnknownBackend checks that a backend name that does not exist is
 // rejected without touching the system.
 func TestUnknownBackend(t *testing.T) {
-	if _, err := New("no-such-backend", nil); err == nil {
+	if _, err := New("no-such-backend", nil, nil); err == nil {
 		t.Fatal("New should reject an unknown backend")
 	}
 	if err := Clean("no-such-backend", nil); err == nil {
@@ -162,13 +162,13 @@ func TestUnknownBackend(t *testing.T) {
 func TestBackendByName(t *testing.T) {
 	requirePrivileges(t)
 
-	auto, err := New("", nil)
+	auto, err := New("", nil, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	name := auto.Name()
 
-	named, err := New(name, nil)
+	named, err := New(name, nil, nil)
 	if err != nil {
 		t.Fatalf("New(%q): %v", name, err)
 	}

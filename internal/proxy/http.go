@@ -11,36 +11,30 @@ import (
 	"net/url"
 	"strings"
 	"time"
-
-	xproxy "golang.org/x/net/proxy"
 )
 
-func init() {
-	xproxy.RegisterDialerType("http", newHTTPDialer)
-}
-
-// httpDialer connects through a HTTP proxy with the CONNECT method, it is
-// registered so that proxy.FromURL understands http:// as well.
+// httpDialer connects through a HTTP proxy with the CONNECT method, which
+// carries TCP only.
 type httpDialer struct {
 	proxy   string
 	auth    string
-	forward xproxy.Dialer
+	forward Dialer
 }
 
-func newHTTPDialer(u *url.URL, forward xproxy.Dialer) (xproxy.Dialer, error) {
+func newHTTPDialer(u *url.URL, forward Dialer) *httpDialer {
 	d := &httpDialer{proxy: u.Host, forward: forward}
 	if u.User != nil {
 		password, _ := u.User.Password()
 		d.auth = base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + password))
 	}
-	return d, nil
-}
-
-func (d *httpDialer) Dial(network, address string) (net.Conn, error) {
-	return d.DialContext(context.Background(), network, address)
+	return d
 }
 
 func (d *httpDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if network != "tcp" && network != "tcp4" && network != "tcp6" {
+		return nil, fmt.Errorf("a HTTP proxy cannot carry %s", network)
+	}
+
 	conn, err := d.dialProxy(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to reach the proxy %s: %w", d.proxy, err)
@@ -84,10 +78,7 @@ func (d *httpDialer) DialContext(ctx context.Context, network, address string) (
 }
 
 func (d *httpDialer) dialProxy(ctx context.Context) (net.Conn, error) {
-	if forward, ok := d.forward.(xproxy.ContextDialer); ok {
-		return forward.DialContext(ctx, "tcp", d.proxy)
-	}
-	return d.forward.Dial("tcp", d.proxy)
+	return d.forward.DialContext(ctx, "tcp", d.proxy)
 }
 
 // bufferedConn keeps the bytes that were read ahead of the payload.

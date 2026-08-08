@@ -11,7 +11,11 @@ import (
 	"strings"
 
 	"github.com/wzshiming/tproxy/internal/cidr"
+	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
+
+// Ports are the local ports the traffic of the machine is redirected to.
+type Ports = spec.Ports
 
 // Redirector manages the platform specific rules that redirect the traffic of
 // the machine to a local transparent proxy.
@@ -19,18 +23,19 @@ type Redirector interface {
 	// Name reports the backend that manages the rules, e.g. "iptables".
 	Name() string
 
-	// Redirect starts redirecting all outgoing IPv4 TCP traffic to snetPort on
-	// the loopback interface, IPv6 traffic keeps its normal path.
-	// When dnsPort is not 0, outgoing UDP traffic to port 53 is redirected to
-	// dnsPort as well. Nothing at all is redirected to dnsHost, the upstream DNS
-	// server, so the DNS relay does not redirect its own queries, it has to be
-	// an IPv4 address.
+	// Redirect starts redirecting all outgoing IPv4 traffic to the local ports
+	// of ports, IPv6 traffic keeps its normal path.
 	// Redirect may be called again, previously installed rules are replaced.
-	Redirect(snetPort int, dnsPort int, dnsHost string) error
+	Redirect(ports Ports) error
 
 	// OriginalDestination returns the address the client wanted to reach before
 	// the connection was redirected to the proxy.
 	OriginalDestination(conn *net.TCPConn) (net.Addr, error)
+
+	// OriginalPacketDestination returns the address the client wanted to reach
+	// before the datagram it sent was redirected to the relay listening on
+	// local, remote is the address the datagram was received from.
+	OriginalPacketDestination(local, remote *net.UDPAddr) (*net.UDPAddr, error)
 
 	// Close removes every rule installed by Redirect and restores the state the
 	// system was in before. It is idempotent.
@@ -40,8 +45,9 @@ type Redirector interface {
 // redirector is what a backend implements, New wraps it into the exported
 // Redirector.
 type redirector interface {
-	Redirect(snetPort int, dnsPort int, dnsHost string) error
+	Redirect(ports spec.Ports) error
 	OriginalDestination(conn *net.TCPConn) (net.Addr, error)
+	OriginalPacketDestination(local, remote *net.UDPAddr) (*net.UDPAddr, error)
 	Close() error
 }
 
@@ -50,7 +56,7 @@ type redirector interface {
 // platform are declared in its platform file, in the order they are tried.
 type backend struct {
 	name string
-	open func(bypassRoutes []string) (redirector, error)
+	open func(bypassRoutes []string, bypassPorts []int) (redirector, error)
 }
 
 // Backends reports the names of the backends of the platform, in the order New
@@ -69,8 +75,14 @@ func Backends() []string {
 // bypassRoutes are extra IP addresses or CIDRs that must never be redirected,
 // they are added to the reserved ranges that are always bypassed. An IPv6 route
 // is accepted but does nothing, only IPv4 is redirected.
-func New(backendName string, bypassRoutes []string) (Redirector, error) {
+// bypassPorts are extra UDP ports that must never be redirected, they are added
+// to DefaultBypassPorts.
+func New(backendName string, bypassRoutes []string, bypassPorts []int) (Redirector, error) {
 	routes, err := normalizeRoutes(bypassRoutes)
+	if err != nil {
+		return nil, err
+	}
+	ports, err := normalizePorts(bypassPorts)
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +92,7 @@ func New(backendName string, bypassRoutes []string) (Redirector, error) {
 		if err != nil {
 			return nil, err
 		}
-		r, err := b.open(routes)
+		r, err := b.open(routes, ports)
 		if err != nil {
 			return nil, fmt.Errorf("the %s backend is not available: %w", b.name, err)
 		}
@@ -89,7 +101,7 @@ func New(backendName string, bypassRoutes []string) (Redirector, error) {
 
 	var errs []error
 	for _, b := range backends {
-		r, err := b.open(routes)
+		r, err := b.open(routes, ports)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", b.name, err))
 			continue
@@ -108,7 +120,7 @@ func New(backendName string, bypassRoutes []string) (Redirector, error) {
 // New would pick today.
 func Clean(backendName string, bypassRoutes []string) error {
 	if backendName != "" {
-		r, err := New(backendName, bypassRoutes)
+		r, err := New(backendName, bypassRoutes, nil)
 		if err != nil {
 			return err
 		}
@@ -119,10 +131,14 @@ func Clean(backendName string, bypassRoutes []string) error {
 	if err != nil {
 		return err
 	}
+	ports, err := normalizePorts(nil)
+	if err != nil {
+		return err
+	}
 	opened := false
 	var errs []error
 	for _, b := range backends {
-		r, err := b.open(routes)
+		r, err := b.open(routes, ports)
 		if err != nil {
 			// The backend is not available, its rules cannot be installed.
 			continue
@@ -166,7 +182,7 @@ func normalizeRoutes(bypassRoutes []string) ([]string, error) {
 
 // checked validates the arguments before they reach the platform, they end up
 // in firewall rules so they are never taken on trust. It also carries the name
-// of the backend New picked, Close and OriginalDestination are promoted.
+// of the backend New picked, Close and the lookups are promoted.
 type checked struct {
 	name string
 	redirector
@@ -174,9 +190,9 @@ type checked struct {
 
 func (c checked) Name() string { return c.name }
 
-func (c checked) Redirect(snetPort int, dnsPort int, dnsHost string) error {
-	if err := checkRedirect(snetPort, dnsPort, dnsHost); err != nil {
+func (c checked) Redirect(ports Ports) error {
+	if err := checkRedirect(ports); err != nil {
 		return err
 	}
-	return c.redirector.Redirect(snetPort, dnsPort, dnsHost)
+	return c.redirector.Redirect(ports)
 }
