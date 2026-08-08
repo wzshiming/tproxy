@@ -1,4 +1,4 @@
-package redirect
+package iptables
 
 import (
 	"fmt"
@@ -10,12 +10,12 @@ import (
 	"github.com/wzshiming/tproxy/internal/mark"
 )
 
-// ipTables drives iptables(8).
+// Redirector drives iptables(8).
 //
 // All the work happens in a chain of its own that is hooked into the nat
 // OUTPUT chain, and every rule carries a comment so the rules of this package
 // can be told apart from the rules of the system.
-type ipTables struct {
+type Redirector struct {
 	mut         sync.Mutex
 	bypassCidrs []string
 	// ipset keeps the bypassed networks in a single rule, it is optional
@@ -23,19 +23,17 @@ type ipTables struct {
 	ipset bool
 }
 
-func newRedirector(bypassRoutes []string) (Redirector, error) {
+// New returns the redirector, it needs iptables and uses ipset when installed.
+func New(bypassRoutes []string) (*Redirector, error) {
 	if _, err := exec.LookPath("iptables"); err != nil {
 		return nil, fmt.Errorf("iptables is required: %w", err)
 	}
 	_, err := exec.LookPath("ipset")
-	return &ipTables{bypassCidrs: bypassRoutes, ipset: err == nil}, nil
+	return &Redirector{bypassCidrs: bypassRoutes, ipset: err == nil}, nil
 }
 
-func (r *ipTables) Redirect(snetPort int, dnsPort int, dnsHost string) error {
-	if err := checkRedirect(snetPort, dnsPort, dnsHost); err != nil {
-		return err
-	}
-
+// Redirect installs the rules that send the traffic of the machine to the proxy.
+func (r *Redirector) Redirect(snetPort int, dnsPort int, dnsHost string) error {
 	r.mut.Lock()
 	defer r.mut.Unlock()
 
@@ -88,7 +86,7 @@ func (r *ipTables) Redirect(snetPort int, dnsPort int, dnsHost string) error {
 
 // Close removes the rules on a best effort basis, whatever is left over from
 // an earlier run is removed as well.
-func (r *ipTables) Close() error {
+func (r *Redirector) Close() error {
 	r.mut.Lock()
 	defer r.mut.Unlock()
 
@@ -96,7 +94,7 @@ func (r *ipTables) Close() error {
 	return nil
 }
 
-func (r *ipTables) cleanup() {
+func (r *Redirector) cleanup() {
 	for _, spec := range jumpRules(true) {
 		args := rule([]string{"-t", "nat", "-D", "OUTPUT"}, spec)
 		// The same rule may have been installed more than once by an earlier

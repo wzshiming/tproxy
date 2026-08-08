@@ -1,4 +1,4 @@
-package redirect
+package divert
 
 import (
 	"net"

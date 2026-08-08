@@ -1,4 +1,4 @@
-package redirect
+package pf
 
 import (
 	"errors"
@@ -10,7 +10,7 @@ import (
 	"github.com/wzshiming/tproxy/internal/mark"
 )
 
-func (pf *packetFilter) anchorRuleset(snetPort int, dnsPort int, dnsHost string) string {
+func (pf *Redirector) anchorRuleset(snetPort int, dnsPort int, dnsHost string) string {
 	buf := &strings.Builder{}
 	fmt.Fprintf(buf, "table <%s> { %s }\n", bypassTableName, strings.Join(cidr.IPv4Only(pf.bypassCidrs), " "))
 	fmt.Fprintf(buf, "lo = %q\n", loopbackDev)

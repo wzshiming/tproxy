@@ -1,4 +1,4 @@
-package redirect
+package iptables
 
 import (
 	"os"
@@ -9,7 +9,7 @@ import (
 
 func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 	iptablesLog, ipsetLog, restoreLog := installFakeNetfilter(t)
-	rules := &ipTables{
+	rules := &Redirector{
 		bypassCidrs: []string{"10.0.0.0/8", "8.8.8.8/32", "2001:db8::/32"},
 		ipset:       true,
 	}
@@ -61,7 +61,7 @@ func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 
 func TestIPTablesRulesWithoutIPSet(t *testing.T) {
 	iptablesLog, _, _ := installFakeNetfilter(t)
-	rules := &ipTables{
+	rules := &Redirector{
 		bypassCidrs: []string{"10.0.0.0/8", "2001:db8::/32"},
 	}
 	if err := rules.Redirect(1080, 0, ""); err != nil {

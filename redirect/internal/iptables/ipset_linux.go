@@ -1,4 +1,4 @@
-package redirect
+package iptables
 
 import (
 	"bytes"
@@ -10,7 +10,7 @@ import (
 )
 
 // restoreIPSet fills the set of the networks that are never redirected.
-func (r *ipTables) restoreIPSet() error {
+func (r *Redirector) restoreIPSet() error {
 	lines := []string{
 		"create " + bypassSetName + " hash:net family inet hashsize 1024 maxelem 65536 -exist",
 		"flush " + bypassSetName,

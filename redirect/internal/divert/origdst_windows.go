@@ -1,4 +1,4 @@
-package redirect
+package divert
 
 import (
 	"errors"
@@ -7,9 +7,9 @@ import (
 	"syscall"
 )
 
-// originalDestination looks the port up in the table the reflection fills, the
+// OriginalDestination looks the port up in the table the reflection fills, the
 // redirection keeps the address of the destination as the address of the client.
-func originalDestination(conn *net.TCPConn) (net.Addr, error) {
+func OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
 	ra, ok := conn.RemoteAddr().(*net.TCPAddr)
 	if !ok {
 		return nil, errors.New("failed to get client address")

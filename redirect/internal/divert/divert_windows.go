@@ -1,4 +1,4 @@
-package redirect
+package divert
 
 import (
 	"sync"
@@ -6,32 +6,31 @@ import (
 	"github.com/wzshiming/tproxy/internal/windivert"
 )
 
-// winDivert redirects the traffic with WinDivert.
+// Redirector redirects the traffic with WinDivert.
 //
 // Windows has no packet filter that can translate addresses, so the packets
 // are reflected instead: the source and the destination of an outgoing packet
 // are swapped and the packet is injected back into the inbound path of the
 // machine, where the proxy picks it up. The reflection keeps the address of
 // the original destination as the source of the connection, only the port has
-// to be looked up again, see originalDestination.
+// to be looked up again, see OriginalDestination.
 //
 // Nothing is written to the configuration of the system, closing the handle
 // puts the traffic back on its normal path.
-type winDivert struct {
+type Redirector struct {
 	mut         sync.Mutex
 	bypassCidrs []string
 	session     *divertSession
 }
 
-func newRedirector(bypassRoutes []string) (Redirector, error) {
-	return &winDivert{bypassCidrs: bypassRoutes}, nil
+// New returns the redirector, the WinDivert handle is only opened by Redirect.
+func New(bypassRoutes []string) (*Redirector, error) {
+	return &Redirector{bypassCidrs: bypassRoutes}, nil
 }
 
-func (w *winDivert) Redirect(snetPort int, dnsPort int, dnsHost string) error {
-	if err := checkRedirect(snetPort, dnsPort, dnsHost); err != nil {
-		return err
-	}
-
+// Redirect starts the reflection loop that sends the traffic of the machine
+// to the proxy.
+func (w *Redirector) Redirect(snetPort int, dnsPort int, dnsHost string) error {
 	w.mut.Lock()
 	defer w.mut.Unlock()
 
@@ -57,7 +56,8 @@ func (w *winDivert) Redirect(snetPort int, dnsPort int, dnsHost string) error {
 	return nil
 }
 
-func (w *winDivert) Close() error {
+// Close stops the reflection, the traffic flows on its normal path again.
+func (w *Redirector) Close() error {
 	w.mut.Lock()
 	defer w.mut.Unlock()
 
@@ -65,7 +65,7 @@ func (w *winDivert) Close() error {
 	return nil
 }
 
-func (w *winDivert) stop() {
+func (w *Redirector) stop() {
 	if w.session == nil {
 		return
 	}

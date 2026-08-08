@@ -1,4 +1,4 @@
-package redirect
+package pf
 
 import (
 	"errors"
@@ -16,7 +16,7 @@ const (
 	localHost       = "127.0.0.1"
 )
 
-// packetFilter drives pfctl(8).
+// Redirector drives pfctl(8).
 //
 // pf can only translate traffic that comes in on an interface, so outgoing
 // traffic is first sent to the loopback interface with route-to and is then
@@ -24,14 +24,15 @@ const (
 //
 // All rules live in their own anchor, the main ruleset only gets the two hooks
 // of that anchor so the rules the system installed at startup keep working.
-type packetFilter struct {
+type Redirector struct {
 	mut         sync.Mutex
 	bypassCidrs []string
 	eni         string
 	token       string
 }
 
-func newRedirector(bypassRoutes []string) (Redirector, error) {
+// New returns the redirector, it needs pfctl and a default route.
+func New(bypassRoutes []string) (*Redirector, error) {
 	if _, err := exec.LookPath("pfctl"); err != nil {
 		return nil, fmt.Errorf("pfctl is required: %w", err)
 	}
@@ -39,14 +40,11 @@ func newRedirector(bypassRoutes []string) (Redirector, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &packetFilter{bypassCidrs: bypassRoutes, eni: eni}, nil
+	return &Redirector{bypassCidrs: bypassRoutes, eni: eni}, nil
 }
 
-func (pf *packetFilter) Redirect(snetPort int, dnsPort int, dnsHost string) error {
-	if err := checkRedirect(snetPort, dnsPort, dnsHost); err != nil {
-		return err
-	}
-
+// Redirect loads the rules that send the traffic of the machine to the proxy.
+func (pf *Redirector) Redirect(snetPort int, dnsPort int, dnsHost string) error {
 	pf.mut.Lock()
 	defer pf.mut.Unlock()
 
@@ -70,7 +68,8 @@ func (pf *packetFilter) Redirect(snetPort int, dnsPort int, dnsHost string) erro
 	return nil
 }
 
-func (pf *packetFilter) Close() error {
+// Close removes the rules and gives the reference on pf back.
+func (pf *Redirector) Close() error {
 	pf.mut.Lock()
 	defer pf.mut.Unlock()
 

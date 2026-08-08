@@ -1,4 +1,4 @@
-package redirect
+package divert
 
 import (
 	"encoding/binary"
@@ -54,7 +54,7 @@ func TestBypassExpr(t *testing.T) {
 }
 
 func TestFilter(t *testing.T) {
-	w := &winDivert{bypassCidrs: cidr.Whitelist()}
+	w := &Redirector{bypassCidrs: cidr.Whitelist()}
 
 	tcpOnly, err := w.filter(1080, 0, "")
 	if err != nil {

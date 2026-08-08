@@ -1,4 +1,4 @@
-package redirect
+package pf
 
 import (
 	"encoding/binary"
@@ -18,9 +18,9 @@ const (
 	_DIOCNATLOOK = 3226747927
 )
 
-// originalDestination reads the address back from the state pf keeps for the
+// OriginalDestination reads the address back from the state pf keeps for the
 // translated connection.
-func originalDestination(conn *net.TCPConn) (net.Addr, error) {
+func OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
 	ra, ok := conn.RemoteAddr().(*net.TCPAddr)
 	if !ok {
 		return nil, errors.New("failed to get client address")

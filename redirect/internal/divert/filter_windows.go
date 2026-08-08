@@ -1,4 +1,4 @@
-package redirect
+package divert
 
 import (
 	"fmt"
@@ -13,7 +13,7 @@ const dnsPortNumber = 53
 
 // filter is the WinDivert filter of the packets that have to be reflected, the
 // traffic that does not match it keeps flowing as usual.
-func (w *winDivert) filter(snetPort int, dnsPort int, dnsHost string) (string, error) {
+func (w *Redirector) filter(snetPort int, dnsPort int, dnsHost string) (string, error) {
 	bypass, err := bypassExpr(w.bypassCidrs)
 	if err != nil {
 		return "", err
