@@ -1,18 +1,27 @@
-package tproxy
+// Package relay forwards the connections that were redirected to the proxy to
+// the address the client originally asked for.
+package relay
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log"
 	"net"
+
+	"github.com/wzshiming/tproxy/dialer"
 )
 
 // Server forwards the connections that were redirected to it to the address
 // the client originally asked for.
 type Server struct {
 	// Dialer opens the connection to the original destination, it has to keep
-	// the traffic of the proxy out of the redirection, as *Dialer does.
-	Dialer ContextDialer
+	// the traffic of the proxy out of the redirection, as *dialer.Dialer does.
+	Dialer dialer.ContextDialer
+
+	// OriginalDestination reports the address a redirected connection was
+	// meant to reach, redirect.OriginalDestination does it for the platform.
+	OriginalDestination func(conn *net.TCPConn) (net.Addr, error)
 
 	// Logger reports the connections that could not be forwarded, it may be nil.
 	Logger *log.Logger
@@ -47,7 +56,7 @@ func (p *Server) handle(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	dst, err := originalDestination(tcpConn)
+	dst, err := p.originalDestination(tcpConn)
 	if err != nil {
 		p.logf("%s: failed to get the original destination: %v", conn.RemoteAddr(), err)
 		return
@@ -67,6 +76,13 @@ func (p *Server) handle(ctx context.Context, conn net.Conn) {
 	if err := tunnel(ctx, conn, upstream); err != nil && p.Verbose {
 		p.logf("%s -> %s: %v", conn.RemoteAddr(), dst, err)
 	}
+}
+
+func (p *Server) originalDestination(conn *net.TCPConn) (net.Addr, error) {
+	if p.OriginalDestination == nil {
+		return nil, errors.New("no OriginalDestination is set")
+	}
+	return p.OriginalDestination(conn)
 }
 
 func (p *Server) logf(format string, args ...any) {

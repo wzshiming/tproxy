@@ -1,4 +1,4 @@
-package tproxy
+package redirect
 
 import (
 	"encoding/binary"
@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -17,30 +16,10 @@ const (
 	_PF_OUT = 2
 	// https://github.com/apple/darwin-xnu/blob/master/bsd/net/pfvar.h#L2096
 	_DIOCNATLOOK = 3226747927
-
-	// proxyMarkTOS marks the traffic of the proxy itself so pf can let it pass.
-	proxyMarkTOS = 0x2e
 )
 
-// control marks the traffic of the proxy itself, the pf rules installed by
-// TProxy let marked traffic out instead of redirecting it to the proxy again.
-func control(network, address string, c syscall.RawConn) error {
-	level, name := syscall.IPPROTO_IP, syscall.IP_TOS
-	if strings.HasSuffix(network, "6") {
-		level, name = syscall.IPPROTO_IPV6, syscall.IPV6_TCLASS
-	}
-	var err error
-	if cerr := c.Control(func(fd uintptr) {
-		err = syscall.SetsockoptInt(int(fd), level, name, proxyMarkTOS)
-	}); cerr != nil {
-		return cerr
-	}
-	return err
-}
-
-// originalDestination returns the address the client wanted to reach before the
-// connection was redirected to the proxy, it is read back from the state pf
-// keeps for the translated connection.
+// originalDestination reads the address back from the state pf keeps for the
+// translated connection.
 func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 	ra, ok := conn.RemoteAddr().(*net.TCPAddr)
 	if !ok {
@@ -107,21 +86,21 @@ func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 }
 
 // opened /dev/pf
-var pf *os.File
-var pfLock *sync.Mutex = new(sync.Mutex)
+var pfDev *os.File
+var pfDevLock *sync.Mutex = new(sync.Mutex)
 
 func getDevFd() (*os.File, error) {
-	const pfDev = "/dev/pf"
-	pfLock.Lock()
-	defer pfLock.Unlock()
-	if pf == nil {
-		f, err := os.OpenFile(pfDev, os.O_RDWR, 0644)
+	const pfDevPath = "/dev/pf"
+	pfDevLock.Lock()
+	defer pfDevLock.Unlock()
+	if pfDev == nil {
+		f, err := os.OpenFile(pfDevPath, os.O_RDWR, 0644)
 		if err != nil {
 			return nil, err
 		}
-		pf = f
+		pfDev = f
 	}
-	return pf, nil
+	return pfDev, nil
 }
 
 // https://github.com/apple/darwin-xnu/blob/master/bsd/net/pfvar.h#L1773

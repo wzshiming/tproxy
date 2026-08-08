@@ -1,38 +1,13 @@
-package tproxy
+package redirect
 
 import (
-	"errors"
-	"fmt"
-	"net"
 	"sync"
-	"syscall"
 	"time"
 )
 
-const (
-	// redirectTTL is how long the destination of a client is remembered after
-	// the last packet it sent.
-	redirectTTL = 10 * time.Minute
-)
-
-// originalDestination returns the address the client wanted to reach before the
-// connection was redirected to the proxy. The redirection keeps the address of
-// the destination as the address of the client, so only the port is looked up.
-func originalDestination(conn *net.TCPConn) (net.Addr, error) {
-	ra, ok := conn.RemoteAddr().(*net.TCPAddr)
-	if !ok {
-		return nil, errors.New("failed to get client address")
-	}
-	ip := ra.IP.To4()
-	if ip == nil {
-		return nil, fmt.Errorf("the connection from %s is not IPv4", ra)
-	}
-	port, ok := redirected.lookup(syscall.IPPROTO_TCP, ip, uint16(ra.Port))
-	if !ok {
-		return nil, fmt.Errorf("the connection from %s was not redirected", ra)
-	}
-	return &net.TCPAddr{IP: ip, Port: int(port)}, nil
-}
+// redirectTTL is how long the destination of a client is remembered after the
+// last packet it sent.
+const redirectTTL = 10 * time.Minute
 
 // redirected remembers the port every redirected client asked for, the packets
 // of the machine only keep the address of the destination.

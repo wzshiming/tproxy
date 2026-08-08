@@ -1,4 +1,7 @@
-package tproxy
+// Package dialer opens the connections the proxy makes on behalf of a client
+// and keeps their traffic out of the redirection. Without it the proxy would
+// send its own connections back to itself.
+package dialer
 
 import (
 	"context"
@@ -11,9 +14,7 @@ type ContextDialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }
 
-// Dialer opens the connections the proxy makes on behalf of a client, it keeps
-// their traffic out of the redirection. Without it the proxy would send its own
-// connections back to itself.
+// Dialer opens the connections the proxy makes on behalf of a client.
 type Dialer struct {
 	// Timeout is the longest a connection may take to be established, zero
 	// waits as long as the operating system does.

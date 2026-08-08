@@ -1,4 +1,4 @@
-package tproxy
+package redirect
 
 import (
 	"os"

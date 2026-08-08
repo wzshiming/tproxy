@@ -1,4 +1,4 @@
-package tproxy
+package redirect
 
 import (
 	"os"
@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/wzshiming/tproxy/cidr"
 )
 
 // checkRuleset asks pfctl to parse a ruleset without loading it, this needs
@@ -23,7 +25,7 @@ func checkRuleset(t *testing.T, ruleset string, args ...string) {
 }
 
 func TestAnchorRuleset(t *testing.T) {
-	pf := &packetFilter{bypassCidrs: append(whitelistCIDR, "fd00::/8"), eni: "en0"}
+	pf := &packetFilter{bypassCidrs: append(cidr.Whitelist(), "fd00::/8"), eni: "en0"}
 
 	for _, test := range []struct {
 		name    string
@@ -82,7 +84,7 @@ func TestPacketFilterLifecycle(t *testing.T) {
 	t.Setenv("TPROXY_PFCTL_LOG", logPath)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	pf := &packetFilter{bypassCidrs: whitelistCIDR, eni: "en0"}
+	pf := &packetFilter{bypassCidrs: cidr.Whitelist(), eni: "en0"}
 	if err := pf.Redirect(1080, 1053, "8.8.8.8"); err != nil {
 		t.Fatalf("first Redirect: %v", err)
 	}

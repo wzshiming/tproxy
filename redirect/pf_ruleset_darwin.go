@@ -1,104 +1,18 @@
-package tproxy
+package redirect
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
-	"regexp"
 	"strings"
-	"sync"
+
+	"github.com/wzshiming/tproxy/cidr"
+	"github.com/wzshiming/tproxy/internal/mark"
 )
-
-const (
-	bypassTableName = "BYPASS_SNET"
-	anchorName      = "tproxy"
-	pfConfPath      = "/etc/pf.conf"
-	loopbackDev     = "lo0"
-	localHost       = "127.0.0.1"
-)
-
-// packetFilter drives pfctl(8).
-//
-// pf can only translate traffic that comes in on an interface, so outgoing
-// traffic is first sent to the loopback interface with route-to and is then
-// redirected to the proxy by a rdr rule on lo0.
-//
-// All rules live in their own anchor, the main ruleset only gets the two hooks
-// of that anchor so the rules the system installed at startup keep working.
-type packetFilter struct {
-	mut         sync.Mutex
-	bypassCidrs []string
-	eni         string
-	token       string
-}
-
-func newTProxy(byPassRoutes []string) (TProxy, error) {
-	if _, err := exec.LookPath("pfctl"); err != nil {
-		return nil, fmt.Errorf("pfctl is required: %w", err)
-	}
-	eni, err := findActiveInterface()
-	if err != nil {
-		return nil, err
-	}
-	return &packetFilter{bypassCidrs: byPassRoutes, eni: eni}, nil
-}
-
-func (pf *packetFilter) Redirect(snetPort int, dnsPort int, dnsHost string) error {
-	if err := checkRedirect(snetPort, dnsPort, dnsHost); err != nil {
-		return err
-	}
-
-	pf.mut.Lock()
-	defer pf.mut.Unlock()
-
-	mainRuleset, err := mainRuleset()
-	if err != nil {
-		return err
-	}
-	if err := pfctl(mainRuleset, "-f", "-"); err != nil {
-		return fmt.Errorf("failed to load the main ruleset: %w", err)
-	}
-	if err := pfctl(pf.anchorRuleset(snetPort, dnsPort, dnsHost), "-a", anchorName, "-f", "-"); err != nil {
-		return fmt.Errorf("failed to load the %q anchor: %w", anchorName, err)
-	}
-	if pf.token == "" {
-		token, err := enablePacketFilter()
-		if err != nil {
-			return err
-		}
-		pf.token = token
-	}
-	return nil
-}
-
-func (pf *packetFilter) Close() error {
-	pf.mut.Lock()
-	defer pf.mut.Unlock()
-
-	var errs []error
-	if err := pfctl("", "-a", anchorName, "-F", "all"); err != nil {
-		errs = append(errs, err)
-	}
-	if _, err := os.Stat(pfConfPath); err == nil {
-		// Restoring the shipped configuration also drops the anchor hooks.
-		if err := pfctl("", "-f", pfConfPath); err != nil {
-			errs = append(errs, fmt.Errorf("failed to restore %s: %w", pfConfPath, err))
-		}
-	}
-	if pf.token != "" {
-		if err := pfctl("", "-X", pf.token); err != nil {
-			errs = append(errs, err)
-		}
-		pf.token = ""
-	}
-	return errors.Join(errs...)
-}
 
 func (pf *packetFilter) anchorRuleset(snetPort int, dnsPort int, dnsHost string) string {
 	buf := &strings.Builder{}
-	fmt.Fprintf(buf, "table <%s> { %s }\n", bypassTableName, strings.Join(ipv4Only(pf.bypassCidrs), " "))
+	fmt.Fprintf(buf, "table <%s> { %s }\n", bypassTableName, strings.Join(cidr.IPv4Only(pf.bypassCidrs), " "))
 	fmt.Fprintf(buf, "lo = %q\n", loopbackDev)
 	fmt.Fprintf(buf, "dev = %q\n", pf.eni)
 
@@ -121,7 +35,7 @@ func (pf *packetFilter) anchorRuleset(snetPort int, dnsPort int, dnsHost string)
 
 	// The proxy marks its own traffic with a TOS value, that traffic has to
 	// leave the machine directly or it would be redirected to the proxy again.
-	fmt.Fprintf(buf, "pass out quick on $dev inet proto { tcp, udp } from any to any tos 0x%02x\n", proxyMarkTOS)
+	fmt.Fprintf(buf, "pass out quick on $dev inet proto { tcp, udp } from any to any tos 0x%02x\n", mark.TOS)
 	fmt.Fprintf(buf, "pass out quick on $dev inet proto { tcp, udp } from any to <%s>\n", bypassTableName)
 	if dnsHost != "" {
 		// The upstream DNS server is left alone entirely, the rule above kept
@@ -212,47 +126,4 @@ func hasAnyPrefix(s string, prefixes ...string) bool {
 		}
 	}
 	return false
-}
-
-var tokenRegexp = regexp.MustCompile(`Token\s*:\s*(\d+)`)
-
-// enablePacketFilter enables pf and returns the reference token, pf is only
-// really turned off once every token is released, so other components of the
-// system that rely on pf are not disturbed.
-func enablePacketFilter() (string, error) {
-	out, err := exec.Command("pfctl", "-E").CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("failed to enable pf: %s: %w", bytes.TrimSpace(out), err)
-	}
-	if token := tokenRegexp.FindSubmatch(out); token != nil {
-		return string(token[1]), nil
-	}
-	return "", nil
-}
-
-func pfctl(stdin string, args ...string) error {
-	cmd := exec.Command("pfctl", args...)
-	if stdin != "" {
-		cmd.Stdin = strings.NewReader(stdin)
-	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("pfctl %s: %s: %w", strings.Join(args, " "), bytes.TrimSpace(out), err)
-	}
-	return nil
-}
-
-func findActiveInterface() (string, error) {
-	out, err := exec.Command("route", "-n", "get", "default").CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("failed to get the default route: %s: %w", bytes.TrimSpace(out), err)
-	}
-	for line := range strings.SplitSeq(string(out), "\n") {
-		if _, name, ok := strings.Cut(strings.TrimSpace(line), "interface:"); ok {
-			if name = strings.TrimSpace(name); name != "" {
-				return name, nil
-			}
-		}
-	}
-	return "", errors.New("no default network interface found")
 }

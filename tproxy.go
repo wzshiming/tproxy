@@ -1,117 +1,171 @@
-// Package tproxy sets up the system level rules needed to transparently
-// redirect the traffic of the whole machine to a local proxy, and removes them
-// again when it is closed.
+// Package tproxy sends the traffic of the whole machine through a proxy and
+// puts the system back the way it was when it stops.
 package tproxy
 
 import (
+	"context"
 	"fmt"
+	"log"
 	"net"
-	"strings"
+	"time"
+
+	"github.com/wzshiming/tproxy/dialer"
+	"github.com/wzshiming/tproxy/dns"
+	"github.com/wzshiming/tproxy/proxy"
+	"github.com/wzshiming/tproxy/redirect"
+	"github.com/wzshiming/tproxy/relay"
 )
 
-// whitelistCIDR is never redirected, those ranges are not routable on the Internet.
-// https://en.wikipedia.org/wiki/Reserved_IP_addresses#Reserved_IPv4_addresses
-var whitelistCIDR = []string{
-	"0.0.0.0/8",
-	"10.0.0.0/8",
-	"100.64.0.0/10",
-	"127.0.0.0/8",
-	"169.254.0.0/16",
-	"172.16.0.0/12",
-	"192.0.2.0/24",
-	"192.88.99.0/24",
-	"192.168.0.0/16",
-	"198.18.0.0/15",
-	"198.51.100.0/24",
-	"203.0.113.0/24",
-	"224.0.0.0/4",
-	"240.0.0.0/4",
-	"255.255.255.255/32",
+// dialTimeout is the longest a connection to the original destination, or to
+// the upstream proxy, may take to be established.
+const dialTimeout = 30 * time.Second
+
+// Options configures Run and Clean.
+type Options struct {
+	// Listen is the address the transparent proxy listens on, empty picks the
+	// default of the platform, see redirect.ListenAddr.
+	Listen string
+
+	// Upstream is the proxy every connection is forwarded to,
+	// socks5://host:port or http://host:port, empty connects directly.
+	Upstream string
+
+	// DNS is the upstream DNS server, e.g. 8.8.8.8, it enables the DNS relay.
+	// Empty leaves the DNS traffic of the machine alone.
+	DNS string
+
+	// Bypass are extra IP addresses or CIDRs that are never redirected, they
+	// are added to the reserved ranges that are always bypassed.
+	Bypass []string
+
+	// Verbose logs every connection.
+	Verbose bool
+
+	// Logger reports what happens, it may be nil.
+	Logger *log.Logger
 }
 
-// TProxy manages the platform specific rules that redirect the traffic of the
-// machine to a local transparent proxy.
-type TProxy interface {
-	// Redirect starts redirecting all outgoing IPv4 TCP traffic to snetPort on
-	// the loopback interface, IPv6 traffic keeps its normal path.
-	// When dnsPort is not 0, outgoing UDP traffic to port 53 is redirected to
-	// dnsPort as well. Nothing at all is redirected to dnsHost, the upstream DNS
-	// server, so the DNS relay does not redirect its own queries, it has to be
-	// an IPv4 address.
-	// Redirect may be called again, previously installed rules are replaced.
-	Redirect(snetPort int, dnsPort int, dnsHost string) error
-
-	// Close removes every rule installed by Redirect and restores the state the
-	// system was in before. It is idempotent.
-	Close() error
+func (o Options) listenAddr() string {
+	if o.Listen == "" {
+		return redirect.ListenAddr
+	}
+	return o.Listen
 }
 
-// NewTProxy returns a TProxy for the current platform.
-// byPassRoutes are extra IP addresses or CIDRs that must never be redirected,
-// they are added to the reserved ranges that are always bypassed. An IPv6 route
-// is accepted but does nothing, only IPv4 is redirected.
-func NewTProxy(byPassRoutes []string) (TProxy, error) {
-	routes := make([]string, 0, len(whitelistCIDR)+len(byPassRoutes))
-	routes = append(routes, whitelistCIDR...)
-	for _, route := range byPassRoutes {
-		cidr, err := normalizeCIDR(route)
-		if err != nil {
-			return nil, err
-		}
-		routes = append(routes, cidr)
+func (o Options) logf(format string, args ...any) {
+	if o.Logger != nil {
+		o.Logger.Printf(format, args...)
 	}
-	return newTProxy(routes)
 }
 
-// ipv4Only drops the IPv6 networks of a list of CIDRs. Only IPv4 traffic is
-// redirected, on every platform, so an IPv6 network is never reached by a rule
-// and an exception for it would do nothing.
-func ipv4Only(cidrs []string) []string {
-	out := make([]string, 0, len(cidrs))
-	for _, cidr := range cidrs {
-		if strings.Contains(cidr, ":") {
-			continue
-		}
-		out = append(out, cidr)
+// Clean removes the rules left over by an earlier run that did not shut down
+// cleanly.
+func Clean(opts Options) error {
+	if err := redirect.CheckPrivileges(); err != nil {
+		return err
 	}
-	return out
-}
-
-// normalizeCIDR turns an IP or a CIDR into its canonical CIDR form, the result
-// is known to be safe to embed into a firewall rule.
-func normalizeCIDR(s string) (string, error) {
-	if _, ipNet, err := net.ParseCIDR(s); err == nil {
-		return ipNet.String(), nil
+	r, err := redirect.New(opts.Bypass)
+	if err != nil {
+		return err
 	}
-	if ip := net.ParseIP(s); ip != nil {
-		if ip.To4() != nil {
-			return ip.String() + "/32", nil
-		}
-		return ip.String() + "/128", nil
+	if err := r.Close(); err != nil {
+		return err
 	}
-	return "", fmt.Errorf("invalid IP or CIDR %q", s)
-}
-
-// checkRedirect validates the arguments of TProxy.Redirect, they end up in
-// firewall rules so they must never be taken on trust.
-func checkRedirect(snetPort int, dnsPort int, dnsHost string) error {
-	if snetPort <= 0 || snetPort > 65535 {
-		return fmt.Errorf("invalid proxy port %d", snetPort)
-	}
-	if dnsPort < 0 || dnsPort > 65535 {
-		return fmt.Errorf("invalid dns port %d", dnsPort)
-	}
-	if dnsPort != 0 && dnsHost == "" {
-		return fmt.Errorf("dns host is required when the dns port is set")
-	}
-	if dnsHost != "" {
-		ip := net.ParseIP(dnsHost)
-		if ip == nil {
-			return fmt.Errorf("dns host %q is not an IP address", dnsHost)
-		}
-		if ip.To4() == nil {
-			return fmt.Errorf("dns host %q is not an IPv4 address, only IPv4 is redirected", dnsHost)
-		}
-	}
+	opts.logf("the rules have been removed")
 	return nil
+}
+
+// Run redirects the traffic of the machine to a transparent proxy of its own
+// until ctx is done, and removes the rules again before it returns.
+func Run(ctx context.Context, opts Options) error {
+	if err := redirect.CheckPrivileges(); err != nil {
+		return err
+	}
+
+	r, err := redirect.New(opts.Bypass)
+	if err != nil {
+		return err
+	}
+
+	// The traffic the proxy makes on behalf of a client is marked so the rules
+	// do not send it back to the proxy.
+	forward, err := proxy.NewDialer(opts.Upstream, &dialer.Dialer{Timeout: dialTimeout})
+	if err != nil {
+		return err
+	}
+
+	listen := opts.listenAddr()
+	ln, err := net.Listen("tcp", listen)
+	if err != nil {
+		return fmt.Errorf("failed to listen on %s: %w", listen, err)
+	}
+	defer ln.Close()
+
+	tcp := &relay.Server{
+		Dialer:              forward,
+		OriginalDestination: redirect.OriginalDestination,
+		Logger:              opts.Logger,
+		Verbose:             opts.Verbose,
+	}
+	go tcp.Serve(ctx, ln)
+
+	var dnsPort int
+	var dnsHost string
+	if opts.DNS != "" {
+		host, addr, err := dns.ParseAddr(opts.DNS)
+		if err != nil {
+			return err
+		}
+		pc, err := net.ListenPacket("udp", redirect.ListenAddr)
+		if err != nil {
+			return fmt.Errorf("failed to listen for DNS: %w", err)
+		}
+		defer pc.Close()
+
+		udp := &dns.Server{
+			Upstream: addr,
+			Dialer:   forward,
+			OverTCP:  opts.Upstream != "",
+			Logger:   opts.Logger,
+		}
+		go udp.Serve(ctx, pc)
+
+		dnsHost = host
+		dnsPort = portOf(pc.LocalAddr())
+		opts.logf("relaying DNS to %s", addr)
+	}
+
+	if err := r.Redirect(portOf(ln.Addr()), dnsPort, dnsHost); err != nil {
+		// Rules may have been installed before the failure.
+		_ = r.Close()
+		return err
+	}
+	defer func() {
+		if err := r.Close(); err != nil {
+			opts.logf("failed to remove the rules: %v", err)
+			opts.logf("run with -clean to remove them again")
+			return
+		}
+		opts.logf("the rules have been removed")
+	}()
+
+	if opts.Upstream == "" {
+		opts.logf("all traffic is redirected to %s", ln.Addr())
+	} else {
+		opts.logf("all traffic is redirected to %s through %s", ln.Addr(), opts.Upstream)
+	}
+
+	<-ctx.Done()
+	opts.logf("shutting down")
+	return nil
+}
+
+func portOf(addr net.Addr) int {
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		return a.Port
+	case *net.UDPAddr:
+		return a.Port
+	}
+	return 0
 }

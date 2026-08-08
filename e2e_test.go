@@ -16,8 +16,11 @@ import (
 
 	"golang.org/x/net/dns/dnsmessage"
 
+	"github.com/wzshiming/tproxy/dialer"
 	"github.com/wzshiming/tproxy/dns"
 	"github.com/wzshiming/tproxy/proxy"
+	"github.com/wzshiming/tproxy/redirect"
+	"github.com/wzshiming/tproxy/relay"
 )
 
 const (
@@ -55,38 +58,43 @@ func TestEndToEnd(t *testing.T) {
 		testUpstreamDNSAddr: nameServer.Addr().String(),
 	})
 
-	dialer, err := proxy.NewDialer("http://"+upstream.addr(), &Dialer{})
+	forward, err := proxy.NewDialer("http://"+upstream.addr(), &dialer.Dialer{})
 	if err != nil {
 		t.Fatalf("NewDialer: %v", err)
 	}
 
-	ln, err := net.Listen("tcp", ListenAddr)
+	ln, err := net.Listen("tcp", redirect.ListenAddr)
 	if err != nil {
 		t.Fatalf("failed to listen: %v", err)
 	}
 	defer ln.Close()
-	go (&Server{Dialer: dialer, Logger: logger, Verbose: true}).Serve(ctx, ln)
+	go (&relay.Server{
+		Dialer:              forward,
+		OriginalDestination: redirect.OriginalDestination,
+		Logger:              logger,
+		Verbose:             true,
+	}).Serve(ctx, ln)
 
-	pc, err := net.ListenPacket("udp", ListenAddr)
+	pc, err := net.ListenPacket("udp", redirect.ListenAddr)
 	if err != nil {
 		t.Fatalf("failed to listen for DNS: %v", err)
 	}
 	defer pc.Close()
-	relay := &dns.Server{
+	dnsRelay := &dns.Server{
 		Upstream: testUpstreamDNSAddr,
-		Dialer:   dialer,
+		Dialer:   forward,
 		OverTCP:  true,
 		Logger:   logger,
 	}
-	go relay.Serve(ctx, pc)
+	go dnsRelay.Serve(ctx, pc)
 
-	tp, err := NewTProxy(bypassAllExcept(t, testDestination))
+	r, err := redirect.New(bypassAllExcept(t, testDestination))
 	if err != nil {
-		t.Fatalf("NewTProxy: %v", err)
+		t.Fatalf("New: %v", err)
 	}
-	defer tp.Close()
+	defer r.Close()
 
-	if err := tp.Redirect(portOf(t, ln.Addr()), portOf(t, pc.LocalAddr()), testUpstreamDNS); err != nil {
+	if err := r.Redirect(testPortOf(t, ln.Addr()), testPortOf(t, pc.LocalAddr()), testUpstreamDNS); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 
@@ -127,7 +135,7 @@ func TestEndToEnd(t *testing.T) {
 	// Closing puts the traffic back on its normal path, the destination is not
 	// reached through the proxy anymore. Whether it is reachable at all is up
 	// to the network the test runs on, so only the proxy is looked at.
-	if err := tp.Close(); err != nil {
+	if err := r.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if conn, err := net.DialTimeout("tcp", testDestinationAddr, 5*time.Second); err == nil {

@@ -1,6 +1,6 @@
 //go:build !windows
 
-package tproxy
+package redirect
 
 import (
 	"errors"

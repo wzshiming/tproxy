@@ -1,18 +1,13 @@
-package tproxy
+package redirect
 
 import (
-	"bytes"
 	"fmt"
 	"os/exec"
 	"strconv"
-	"strings"
 	"sync"
-)
 
-const (
-	chainName     = "SNET"
-	bypassSetName = "BYPASS_SNET"
-	ruleComment   = "tproxy"
+	"github.com/wzshiming/tproxy/cidr"
+	"github.com/wzshiming/tproxy/internal/mark"
 )
 
 // ipTables drives iptables(8).
@@ -28,12 +23,12 @@ type ipTables struct {
 	ipset bool
 }
 
-func newTProxy(byPassRoutes []string) (TProxy, error) {
+func newRedirector(bypassRoutes []string) (Redirector, error) {
 	if _, err := exec.LookPath("iptables"); err != nil {
 		return nil, fmt.Errorf("iptables is required: %w", err)
 	}
 	_, err := exec.LookPath("ipset")
-	return &ipTables{bypassCidrs: byPassRoutes, ipset: err == nil}, nil
+	return &ipTables{bypassCidrs: bypassRoutes, ipset: err == nil}, nil
 }
 
 func (r *ipTables) Redirect(snetPort int, dnsPort int, dnsHost string) error {
@@ -62,13 +57,13 @@ func (r *ipTables) Redirect(snetPort int, dnsPort int, dnsHost string) error {
 	if r.ipset {
 		rules = append(rules, []string{"-m", "set", "--match-set", bypassSetName, "dst", "-j", "RETURN"})
 	} else {
-		for _, cidr := range ipv4Only(r.bypassCidrs) {
-			rules = append(rules, []string{"-d", cidr, "-j", "RETURN"})
+		for _, network := range cidr.IPv4Only(r.bypassCidrs) {
+			rules = append(rules, []string{"-d", network, "-j", "RETURN"})
 		}
 	}
 	// The proxy marks its own traffic, without this rule its upstream
 	// connections would be redirected to the proxy again.
-	rules = append(rules, []string{"-m", "mark", "--mark", fmt.Sprintf("0x%x", proxyMark), "-j", "RETURN"})
+	rules = append(rules, []string{"-m", "mark", "--mark", fmt.Sprintf("0x%x", mark.SocketMark), "-j", "RETURN"})
 	if dnsHost != "" {
 		rules = append(rules, []string{"-d", dnsHost, "-j", "RETURN"})
 	}
@@ -117,51 +112,4 @@ func (r *ipTables) cleanup() {
 	if r.ipset {
 		_ = exec.Command("ipset", "destroy", bypassSetName).Run()
 	}
-}
-
-// restoreIPSet fills the set of the networks that are never redirected.
-func (r *ipTables) restoreIPSet() error {
-	lines := []string{
-		"create " + bypassSetName + " hash:net family inet hashsize 1024 maxelem 65536 -exist",
-		"flush " + bypassSetName,
-	}
-	for _, cidr := range ipv4Only(r.bypassCidrs) {
-		lines = append(lines, "add "+bypassSetName+" "+cidr+" -exist")
-	}
-
-	cmd := exec.Command("ipset", "restore")
-	cmd.Stdin = strings.NewReader(strings.Join(lines, "\n") + "\n")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("ipset restore: %s: %w", bytes.TrimSpace(out), err)
-	}
-	return nil
-}
-
-// jumpRules are the rules that send the traffic of the nat OUTPUT chain into
-// the chain of this package.
-func jumpRules(dns bool) [][]string {
-	rules := [][]string{
-		{"-p", "tcp", "-j", chainName},
-	}
-	if dns {
-		rules = append(rules, []string{"-p", "udp", "--dport", "53", "-j", chainName})
-	}
-	return rules
-}
-
-// rule tags an iptables rule with the comment of this package so that it can
-// be found and removed again.
-func rule(prefix []string, spec []string) []string {
-	args := make([]string, 0, len(prefix)+len(spec)+4)
-	args = append(args, prefix...)
-	args = append(args, spec...)
-	return append(args, "-m", "comment", "--comment", ruleComment)
-}
-
-func iptables(args ...string) error {
-	out, err := exec.Command("iptables", args...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("iptables %s: %s: %w", strings.Join(args, " "), bytes.TrimSpace(out), err)
-	}
-	return nil
 }

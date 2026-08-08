@@ -1,0 +1,102 @@
+package redirect
+
+import (
+	"encoding/binary"
+	"fmt"
+	"net"
+	"strings"
+	"testing"
+
+	"github.com/wzshiming/tproxy/cidr"
+)
+
+// testDestination is the only address the filter tests redirect.
+const testDestination = "1.2.3.4"
+
+func TestBypassExpr(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		cidrs []string
+		want  string
+	}{
+		{
+			name:  "overlapping and following networks are merged",
+			cidrs: []string{"10.0.0.0/8", "1.2.3.4/32", "fd00::/8", "10.1.0.0/16", "11.0.0.0/8"},
+			want: "(ip.DstAddr < 1.2.3.4 or ip.DstAddr > 1.2.3.4) and " +
+				"(ip.DstAddr < 10.0.0.0 or ip.DstAddr > 11.255.255.255)",
+		},
+		{
+			name:  "everything but one address",
+			cidrs: append(bypassAllExcept(t, testDestination), cidr.Whitelist()...),
+			want: "(ip.DstAddr < 0.0.0.0 or ip.DstAddr > 1.2.3.3) and " +
+				"(ip.DstAddr < 1.2.3.5 or ip.DstAddr > 255.255.255.255)",
+		},
+		{
+			name:  "nothing to bypass",
+			cidrs: []string{"fd00::/8"},
+			want:  "true",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := bypassExpr(test.cidrs)
+			if err != nil {
+				t.Fatalf("bypassExpr: %v", err)
+			}
+			if got != test.want {
+				t.Fatalf("bypassExpr = %q, want %q", got, test.want)
+			}
+		})
+	}
+
+	if _, err := bypassExpr([]string{"not a cidr"}); err == nil {
+		t.Fatal("bypassExpr should have failed")
+	}
+}
+
+func TestFilter(t *testing.T) {
+	w := &winDivert{bypassCidrs: cidr.Whitelist()}
+
+	tcpOnly, err := w.filter(1080, 0, "")
+	if err != nil {
+		t.Fatalf("filter: %v", err)
+	}
+	if strings.Contains(tcpOnly, "udp") {
+		t.Fatalf("the filter should not mention udp without a dns relay:\n%s", tcpOnly)
+	}
+
+	withDNS, err := w.filter(1080, 1053, "8.8.8.8")
+	if err != nil {
+		t.Fatalf("filter: %v", err)
+	}
+	for _, want := range []string{"tcp.SrcPort == 1080", "udp.SrcPort == 1053", "udp.DstPort == 53"} {
+		if !strings.Contains(withDNS, want) {
+			t.Fatalf("the filter is missing %s:\n%s", want, withDNS)
+		}
+	}
+	// The upstream DNS server is left alone for TCP as well, not only for the
+	// queries of the relay.
+	if got := strings.Count(withDNS, "ip.DstAddr != 8.8.8.8"); got != 2 {
+		t.Fatalf("the filter excludes the dns host %d times, want 2:\n%s", got, withDNS)
+	}
+}
+
+// bypassAllExcept returns the routes that cover every IPv4 address but the
+// given one, they are the sibling network of the address at every prefix
+// length.
+func bypassAllExcept(t *testing.T, address string) []string {
+	t.Helper()
+	ip := net.ParseIP(address).To4()
+	if ip == nil {
+		t.Fatalf("%q is not an IPv4 address", address)
+	}
+
+	value := binary.BigEndian.Uint32(ip)
+	routes := make([]string, 0, 32)
+	for bits := 1; bits <= 32; bits++ {
+		flipped := uint32(1) << (32 - bits)
+		network := make(net.IP, net.IPv4len)
+		binary.BigEndian.PutUint32(network, (value^flipped)&^(flipped-1))
+		routes = append(routes, fmt.Sprintf("%s/%d", network, bits))
+	}
+	return routes
+}

@@ -1,0 +1,94 @@
+package redirect
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"sync"
+)
+
+const (
+	bypassTableName = "BYPASS_SNET"
+	anchorName      = "tproxy"
+	pfConfPath      = "/etc/pf.conf"
+	loopbackDev     = "lo0"
+	localHost       = "127.0.0.1"
+)
+
+// packetFilter drives pfctl(8).
+//
+// pf can only translate traffic that comes in on an interface, so outgoing
+// traffic is first sent to the loopback interface with route-to and is then
+// redirected to the proxy by a rdr rule on lo0.
+//
+// All rules live in their own anchor, the main ruleset only gets the two hooks
+// of that anchor so the rules the system installed at startup keep working.
+type packetFilter struct {
+	mut         sync.Mutex
+	bypassCidrs []string
+	eni         string
+	token       string
+}
+
+func newRedirector(bypassRoutes []string) (Redirector, error) {
+	if _, err := exec.LookPath("pfctl"); err != nil {
+		return nil, fmt.Errorf("pfctl is required: %w", err)
+	}
+	eni, err := findActiveInterface()
+	if err != nil {
+		return nil, err
+	}
+	return &packetFilter{bypassCidrs: bypassRoutes, eni: eni}, nil
+}
+
+func (pf *packetFilter) Redirect(snetPort int, dnsPort int, dnsHost string) error {
+	if err := checkRedirect(snetPort, dnsPort, dnsHost); err != nil {
+		return err
+	}
+
+	pf.mut.Lock()
+	defer pf.mut.Unlock()
+
+	mainRuleset, err := mainRuleset()
+	if err != nil {
+		return err
+	}
+	if err := pfctl(mainRuleset, "-f", "-"); err != nil {
+		return fmt.Errorf("failed to load the main ruleset: %w", err)
+	}
+	if err := pfctl(pf.anchorRuleset(snetPort, dnsPort, dnsHost), "-a", anchorName, "-f", "-"); err != nil {
+		return fmt.Errorf("failed to load the %q anchor: %w", anchorName, err)
+	}
+	if pf.token == "" {
+		token, err := enablePacketFilter()
+		if err != nil {
+			return err
+		}
+		pf.token = token
+	}
+	return nil
+}
+
+func (pf *packetFilter) Close() error {
+	pf.mut.Lock()
+	defer pf.mut.Unlock()
+
+	var errs []error
+	if err := pfctl("", "-a", anchorName, "-F", "all"); err != nil {
+		errs = append(errs, err)
+	}
+	if _, err := os.Stat(pfConfPath); err == nil {
+		// Restoring the shipped configuration also drops the anchor hooks.
+		if err := pfctl("", "-f", pfConfPath); err != nil {
+			errs = append(errs, fmt.Errorf("failed to restore %s: %w", pfConfPath, err))
+		}
+	}
+	if pf.token != "" {
+		if err := pfctl("", "-X", pf.token); err != nil {
+			errs = append(errs, err)
+		}
+		pf.token = ""
+	}
+	return errors.Join(errs...)
+}

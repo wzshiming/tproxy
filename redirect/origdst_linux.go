@@ -1,4 +1,4 @@
-package tproxy
+package redirect
 
 import (
 	"errors"
@@ -13,26 +13,8 @@ const (
 	ip6tSoOriginalDst   = 0x50
 	sizeofSockaddrInet  = 0x10
 	sizeofSockaddrInet6 = 0x1c
-
-	// proxyMark marks the traffic of the proxy itself so iptables can let it pass.
-	proxyMark = 0x2e
 )
 
-// control marks the traffic of the proxy itself, the iptables rules installed
-// by TProxy let marked traffic out instead of redirecting it to the proxy
-// again.
-func control(network, address string, c syscall.RawConn) error {
-	var err error
-	if cerr := c.Control(func(fd uintptr) {
-		err = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, proxyMark)
-	}); cerr != nil {
-		return cerr
-	}
-	return err
-}
-
-// originalDestination returns the address the client wanted to reach before the
-// connection was redirected to the proxy.
 func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 	la, ok := conn.LocalAddr().(*net.TCPAddr)
 	if !ok {
