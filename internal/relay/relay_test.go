@@ -55,19 +55,6 @@ func TestServerStopsWithContext(t *testing.T) {
 	}
 }
 
-func TestServerWithoutOriginalDestination(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-	defer listener.Close()
-
-	proxy := &Server{Logger: log.New(io.Discard, "", 0)}
-	if _, err := proxy.originalDestination(nil); err == nil {
-		t.Fatal("a Server without OriginalDestination should fail")
-	}
-}
-
 func assertTransferred(t *testing.T, src net.Conn, dst net.Conn, message string) {
 	t.Helper()
 	writeErr := make(chan error, 1)

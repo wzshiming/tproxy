@@ -4,8 +4,6 @@
 package dialer
 
 import (
-	"context"
-	"net"
 	"time"
 )
 
@@ -14,9 +12,4 @@ type Dialer struct {
 	// Timeout is the longest a connection may take to be established, zero
 	// waits as long as the operating system does.
 	Timeout time.Duration
-}
-
-// Dial connects to the address on the named network.
-func (d *Dialer) Dial(network, address string) (net.Conn, error) {
-	return d.DialContext(context.Background(), network, address)
 }

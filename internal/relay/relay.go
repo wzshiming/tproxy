@@ -4,7 +4,6 @@ package relay
 
 import (
 	"context"
-	"errors"
 	"io"
 	"log"
 	"net"
@@ -60,7 +59,7 @@ func (p *Server) handle(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	dst, err := p.originalDestination(tcpConn)
+	dst, err := p.OriginalDestination(tcpConn)
 	if err != nil {
 		p.logf("%s: failed to get the original destination: %v", conn.RemoteAddr(), err)
 		return
@@ -80,13 +79,6 @@ func (p *Server) handle(ctx context.Context, conn net.Conn) {
 	if err := tunnel(ctx, conn, upstream); err != nil && p.Verbose {
 		p.logf("%s -> %s: %v", conn.RemoteAddr(), dst, err)
 	}
-}
-
-func (p *Server) originalDestination(conn *net.TCPConn) (net.Addr, error) {
-	if p.OriginalDestination == nil {
-		return nil, errors.New("no OriginalDestination is set")
-	}
-	return p.OriginalDestination(conn)
 }
 
 func (p *Server) logf(format string, args ...any) {

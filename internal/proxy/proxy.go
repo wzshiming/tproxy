@@ -32,13 +32,10 @@ type PacketDialer interface {
 // NewDialer returns the dialer that reaches its destination through the
 // upstream proxy at rawURL, socks5://host:port or http://host:port, the
 // credentials may be given as socks5://user:password@host:port.
-// forward opens the connections to the proxy itself, a nil forward dials them
-// directly, and an empty rawURL returns forward unchanged.
+// forward opens the connections to the proxy itself, an empty rawURL returns
+// forward unchanged.
 // Only a SOCKS5 proxy carries UDP, it does so with a UDP association.
 func NewDialer(rawURL string, forward Dialer) (Dialer, error) {
-	if forward == nil {
-		forward = &net.Dialer{Timeout: dialTimeout}
-	}
 	if rawURL == "" {
 		return forward, nil
 	}

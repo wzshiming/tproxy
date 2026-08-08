@@ -1,6 +1,7 @@
 package redirect
 
 import (
+	"context"
 	"net"
 	"strings"
 	"testing"
@@ -15,7 +16,7 @@ import (
 func TestRedirect(t *testing.T) {
 	requirePrivileges(t)
 
-	r, err := New("", bypassAllExcept(t, testDestination), nil)
+	r, err := New(bypassAllExcept(t, testDestination), nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -55,7 +56,7 @@ func TestRedirect(t *testing.T) {
 func TestBypass(t *testing.T) {
 	requirePrivileges(t)
 
-	r, err := New("", bypassAllExcept(t, testDestination), nil)
+	r, err := New(bypassAllExcept(t, testDestination), nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -91,7 +92,7 @@ func TestBypass(t *testing.T) {
 func TestDialerBypass(t *testing.T) {
 	requirePrivileges(t)
 
-	r, err := New("", bypassAllExcept(t, testDestination), nil)
+	r, err := New(bypassAllExcept(t, testDestination), nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -109,7 +110,7 @@ func TestDialerBypass(t *testing.T) {
 	}
 	// Nothing listens on this address, a connection of the proxy has to fail
 	// instead of being answered by the proxy.
-	conn, err := d.Dial("tcp", testDestinationAddr)
+	conn, err := d.DialContext(context.Background(), "tcp", testDestinationAddr)
 	if err == nil {
 		conn.Close()
 		t.Fatal("the connection of the proxy was redirected to the proxy")
@@ -124,7 +125,7 @@ func TestDialerBypass(t *testing.T) {
 func TestLifecycle(t *testing.T) {
 	requirePrivileges(t)
 
-	r, err := New("", bypassAllExcept(t, testDestination), nil)
+	r, err := New(bypassAllExcept(t, testDestination), nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -143,36 +144,5 @@ func TestLifecycle(t *testing.T) {
 	}
 	if err := r.Close(); err != nil {
 		t.Fatalf("Close is not idempotent: %v", err)
-	}
-}
-
-// TestUnknownBackend checks that a backend name that does not exist is
-// rejected without touching the system.
-func TestUnknownBackend(t *testing.T) {
-	if _, err := New("no-such-backend", nil, nil); err == nil {
-		t.Fatal("New should reject an unknown backend")
-	}
-	if err := Clean("no-such-backend", nil); err == nil {
-		t.Fatal("Clean should reject an unknown backend")
-	}
-}
-
-// TestBackendByName checks that the backend the auto-detection picks can also
-// be asked for by its name.
-func TestBackendByName(t *testing.T) {
-	requirePrivileges(t)
-
-	auto, err := New("", nil, nil)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	name := auto.Name()
-
-	named, err := New(name, nil, nil)
-	if err != nil {
-		t.Fatalf("New(%q): %v", name, err)
-	}
-	if named.Name() != name {
-		t.Fatalf("New(%q) picked the %q backend", name, named.Name())
 	}
 }

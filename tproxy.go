@@ -47,11 +47,6 @@ type Options struct {
 	// are added to the reserved ranges that are always bypassed.
 	Bypass []string
 
-	// RedirectBackend picks the mechanism that redirects the traffic, e.g.
-	// "iptables", empty auto-detects the first available one, see
-	// redirect.Backends.
-	RedirectBackend string
-
 	// Verbose logs every connection.
 	Verbose bool
 
@@ -78,7 +73,7 @@ func Clean(opts Options) error {
 	if err := redirect.CheckPrivileges(); err != nil {
 		return err
 	}
-	if err := redirect.Clean(opts.RedirectBackend, opts.Bypass); err != nil {
+	if err := redirect.Clean(opts.Bypass); err != nil {
 		return err
 	}
 	opts.logf("the rules have been removed")
@@ -95,11 +90,11 @@ func Run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("the UDP relay needs a SOCKS5 upstream, %s cannot carry UDP", opts.Upstream)
 	}
 
-	r, err := redirect.New(opts.RedirectBackend, opts.Bypass, opts.UDPBypassPorts)
+	r, err := redirect.New(opts.Bypass, opts.UDPBypassPorts)
 	if err != nil {
 		return err
 	}
-	opts.logf("using the %s redirect backend", r.Name())
+	opts.logf("using the %s redirect backend", redirect.BackendName)
 
 	// The traffic the proxy makes on behalf of a client is marked so the rules
 	// do not send it back to the proxy.

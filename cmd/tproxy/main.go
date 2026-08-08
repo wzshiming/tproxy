@@ -14,7 +14,6 @@ import (
 	"syscall"
 
 	"github.com/wzshiming/tproxy"
-	"github.com/wzshiming/tproxy/internal/redirect"
 )
 
 var (
@@ -31,11 +30,6 @@ func init() {
 	flag.BoolVar(&opts.UDP, "udp", false, "relay the UDP traffic as well, it needs a SOCKS5 upstream or none at all")
 	flag.Var(&bypassPort, "udp-bypass-port", "extra UDP port that is never redirected, may be repeated")
 	flag.Var(&bypass, "b", "extra IP or CIDR that is never redirected, may be repeated")
-	usage := "redirect backend, empty picks the first available one"
-	if names := redirect.Backends(); len(names) > 0 {
-		usage = "redirect backend, one of " + strings.Join(names, ", ") + ", empty picks the first available one"
-	}
-	flag.StringVar(&opts.RedirectBackend, "redirect", "", usage)
 	flag.BoolVar(&clean, "clean", false, "remove the rules left over by an earlier run and exit")
 	flag.BoolVar(&opts.Verbose, "v", false, "log every connection")
 }

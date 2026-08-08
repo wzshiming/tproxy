@@ -100,10 +100,6 @@ func (p *PacketServer) Serve(ctx context.Context, pc *net.UDPConn) {
 // forward sends one datagram of a client to its destination, opening the
 // session it belongs to when it is the first one.
 func (p *PacketServer) forward(ctx context.Context, pc *net.UDPConn, local, remote *net.UDPAddr, payload []byte) {
-	if p.OriginalDestination == nil {
-		p.logf("%s: no OriginalDestination is set", remote)
-		return
-	}
 	dst, err := p.OriginalDestination(local, remote)
 	if err != nil {
 		p.logf("%s: failed to get the original destination: %v", remote, err)

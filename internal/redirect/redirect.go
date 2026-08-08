@@ -5,10 +5,7 @@
 package redirect
 
 import (
-	"errors"
-	"fmt"
 	"net"
-	"strings"
 
 	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
@@ -20,9 +17,6 @@ type Ports = spec.Ports
 // Redirector manages the platform specific rules that redirect the traffic of
 // the machine to a local transparent proxy.
 type Redirector interface {
-	// Name reports the backend that manages the rules, e.g. "iptables".
-	Name() string
-
 	// Redirect starts redirecting all outgoing IPv4 traffic to the local ports
 	// of ports, IPv6 traffic keeps its normal path.
 	// Redirect may be called again, previously installed rules are replaced.
@@ -42,42 +36,14 @@ type Redirector interface {
 	Close() error
 }
 
-// redirector is what a backend implements, New wraps it into the exported
-// Redirector.
-type redirector interface {
-	Redirect(ports spec.Ports) error
-	OriginalDestination(conn *net.TCPConn) (net.Addr, error)
-	OriginalPacketDestination(local, remote *net.UDPAddr) (*net.UDPAddr, error)
-	Close() error
-}
-
-// backend is one of the mechanisms that can install the redirection, open
-// fails when the mechanism is not available on the system. The backends of the
-// platform are declared in its platform file, in the order they are tried.
-type backend struct {
-	name string
-	open func(bypassRoutes []string, bypassPorts []int) (redirector, error)
-}
-
-// Backends reports the names of the backends of the platform, in the order New
-// tries them.
-func Backends() []string {
-	names := make([]string, 0, len(backends))
-	for _, b := range backends {
-		names = append(names, b.name)
-	}
-	return names
-}
-
-// New returns a Redirector for the current platform. backendName picks a
-// specific backend, empty tries every backend of the platform in order and
-// returns the first one that is available.
+// New returns the Redirector of the platform, BackendName says which mechanism
+// it drives.
 // bypassRoutes are extra IP addresses or CIDRs that must never be redirected,
 // they are added to the reserved ranges that are always bypassed. An IPv6 route
 // is accepted but does nothing, only IPv4 is redirected.
 // bypassPorts are extra UDP ports that must never be redirected, they are added
 // to DefaultBypassPorts.
-func New(backendName string, bypassRoutes []string, bypassPorts []int) (Redirector, error) {
+func New(bypassRoutes []string, bypassPorts []int) (Redirector, error) {
 	routes, err := normalizeRoutes(bypassRoutes)
 	if err != nil {
 		return nil, err
@@ -86,84 +52,21 @@ func New(backendName string, bypassRoutes []string, bypassPorts []int) (Redirect
 	if err != nil {
 		return nil, err
 	}
-
-	if backendName != "" {
-		b, err := backendByName(backendName)
-		if err != nil {
-			return nil, err
-		}
-		r, err := b.open(routes, ports)
-		if err != nil {
-			return nil, fmt.Errorf("the %s backend is not available: %w", b.name, err)
-		}
-		return checked{name: b.name, redirector: r}, nil
+	r, err := newBackend(routes, ports)
+	if err != nil {
+		return nil, err
 	}
-
-	var errs []error
-	for _, b := range backends {
-		r, err := b.open(routes, ports)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", b.name, err))
-			continue
-		}
-		return checked{name: b.name, redirector: r}, nil
-	}
-	if len(errs) == 0 {
-		return nil, errors.New("the platform is not supported yet")
-	}
-	return nil, fmt.Errorf("no redirect backend is available: %w", errors.Join(errs...))
+	return checked{r}, nil
 }
 
 // Clean removes the rules left over by an earlier run that did not shut down
-// cleanly. backendName cleans that backend only, empty cleans every available
-// backend because the rules may have been left by another backend than the one
-// New would pick today.
-func Clean(backendName string, bypassRoutes []string) error {
-	if backendName != "" {
-		r, err := New(backendName, bypassRoutes, nil)
-		if err != nil {
-			return err
-		}
-		return r.Close()
-	}
-
-	routes, err := normalizeRoutes(bypassRoutes)
+// cleanly. It is idempotent.
+func Clean(bypassRoutes []string) error {
+	r, err := New(bypassRoutes, nil)
 	if err != nil {
 		return err
 	}
-	ports, err := normalizePorts(nil)
-	if err != nil {
-		return err
-	}
-	opened := false
-	var errs []error
-	for _, b := range backends {
-		r, err := b.open(routes, ports)
-		if err != nil {
-			// The backend is not available, its rules cannot be installed.
-			continue
-		}
-		opened = true
-		if err := r.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", b.name, err))
-		}
-	}
-	if !opened && len(errs) == 0 {
-		return errors.New("no redirect backend is available")
-	}
-	return errors.Join(errs...)
-}
-
-func backendByName(name string) (backend, error) {
-	for _, b := range backends {
-		if b.name == name {
-			return b, nil
-		}
-	}
-	if len(backends) == 0 {
-		return backend{}, fmt.Errorf("unknown redirect backend %q, the platform has none", name)
-	}
-	return backend{}, fmt.Errorf("unknown redirect backend %q, the platform supports %s", name, strings.Join(Backends(), ", "))
+	return r.Close()
 }
 
 // normalizeRoutes prepends the reserved ranges that are always bypassed and
@@ -181,18 +84,14 @@ func normalizeRoutes(bypassRoutes []string) ([]string, error) {
 }
 
 // checked validates the arguments before they reach the platform, they end up
-// in firewall rules so they are never taken on trust. It also carries the name
-// of the backend New picked, Close and the lookups are promoted.
+// in firewall rules so they are never taken on trust.
 type checked struct {
-	name string
-	redirector
+	Redirector
 }
-
-func (c checked) Name() string { return c.name }
 
 func (c checked) Redirect(ports Ports) error {
 	if err := checkRedirect(ports); err != nil {
 		return err
 	}
-	return c.redirector.Redirect(ports)
+	return c.Redirector.Redirect(ports)
 }
