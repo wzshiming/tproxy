@@ -204,18 +204,18 @@ func Serve(ctx context.Context, ln net.Listener, opts Options) error {
 // it, it takes its part of the rules out and returns an error that wraps
 // net.ErrClosed, unless ctx is done as well.
 //
-// Not every platform redirects the UDP traffic, the iptables backend of Linux
-// does not yet. ServePacket changes nothing there and returns an error that
-// wraps errors.ErrUnsupported, whatever it is called with.
+// Not every machine can redirect its UDP traffic. On Linux the kernel has to
+// tell where a redirected datagram was meant to go, which takes its connection
+// tracking over netlink, the nf_conntrack_netlink module. ServePacket changes
+// nothing on a kernel without it and returns an error that wraps
+// errors.ErrUnsupported, and so do Run and Serve with Options.UDP.
 func ServePacket(ctx context.Context, pc net.PacketConn, opts Options) error {
 	defer pc.Close()
 
-	// Whether the UDP traffic can be served at all is told first, it does not
-	// depend on who asks.
-	if err := redirect.CheckPacketAddr(pc.LocalAddr()); err != nil {
+	if err := redirect.CheckPrivileges(); err != nil {
 		return err
 	}
-	if err := redirect.CheckPrivileges(); err != nil {
+	if err := redirect.CheckPacketAddr(pc.LocalAddr()); err != nil {
 		return err
 	}
 	return serve(ctx, opts, nil, pc)

@@ -35,13 +35,7 @@ func CheckListenAddr(addr net.Addr) error {
 // that come from there for answers. A socket on every address would receive
 // the datagrams, but what it sends leaves from another address of the machine
 // and the client would not know it for an answer.
-//
-// A backend that does not redirect the UDP traffic refuses every socket, with
-// an error that wraps errors.ErrUnsupported.
 func CheckPacketAddr(addr net.Addr) error {
-	if errPacket != nil {
-		return errPacket
-	}
 	udp, ok := addr.(*net.UDPAddr)
 	if !ok {
 		return fmt.Errorf("the UDP relay cannot use a socket on %s", addr)

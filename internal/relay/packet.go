@@ -35,6 +35,10 @@ const (
 	// maxReadDelay is the longest the relay waits before it reads again after
 	// a failure.
 	maxReadDelay = time.Second
+
+	// defaultFlowCheck is how long a flow may be quiet before the relay asks
+	// again where its datagrams were meant to go, see answerable.
+	defaultFlowCheck = 5 * time.Second
 )
 
 // PacketServer forwards the datagrams that were redirected to it to the address
@@ -60,6 +64,9 @@ type PacketServer struct {
 
 	// Verbose logs every session.
 	Verbose bool
+
+	// flowCheck replaces defaultFlowCheck in a test.
+	flowCheck time.Duration
 
 	mut      sync.Mutex
 	sessions map[packetKey]*packetSession
@@ -150,7 +157,7 @@ func (p *PacketServer) forward(ctx context.Context, pc net.PacketConn, local, re
 		return
 	}
 
-	session := p.session(ctx, pc, remote, dst)
+	session := p.session(ctx, pc, local, remote, dst)
 	if session == nil {
 		return
 	}
@@ -168,7 +175,7 @@ func (p *PacketServer) forward(ctx context.Context, pc net.PacketConn, local, re
 
 // session returns the session of a flow, a flow that was not seen yet gets a
 // new one, its connection is opened in the background.
-func (p *PacketServer) session(ctx context.Context, pc net.PacketConn, remote, dst *net.UDPAddr) *packetSession {
+func (p *PacketServer) session(ctx context.Context, pc net.PacketConn, local, remote, dst *net.UDPAddr) *packetSession {
 	key := packetKey{client: remote.AddrPort(), dst: dst.AddrPort()}
 
 	p.mut.Lock()
@@ -195,7 +202,7 @@ func (p *PacketServer) session(ctx context.Context, pc net.PacketConn, remote, d
 	if evicted != nil {
 		evicted.close()
 	}
-	go p.open(ctx, pc, session)
+	go p.open(ctx, pc, local, session)
 	return session
 }
 
@@ -215,7 +222,7 @@ func (p *PacketServer) quietest() *packetSession {
 
 // open connects a session to its destination and copies the answers back to
 // the client until the session falls idle.
-func (p *PacketServer) open(ctx context.Context, pc net.PacketConn, session *packetSession) {
+func (p *PacketServer) open(ctx context.Context, pc net.PacketConn, local *net.UDPAddr, session *packetSession) {
 	defer p.close(session)
 
 	conn, err := p.Dialer.DialContext(ctx, "udp", session.dst.String())
@@ -251,11 +258,37 @@ func (p *PacketServer) open(ctx context.Context, pc net.PacketConn, session *pac
 			}
 			return
 		}
+		if !p.answerable(local, session) {
+			return
+		}
 		session.touch()
 		if _, err := pc.WriteTo(buf[:n], session.client); err != nil {
 			return
 		}
 	}
+}
+
+// answerable reports whether what the relay sends to the client of a session
+// is still an answer of the destination of the session.
+//
+// The packet filter gives the answer the address of the destination for as
+// long as it knows the flow, and it forgets a flow that is quiet before the
+// session is over, after half a minute on Linux. The address the datagrams of
+// the client came from means nothing after that, or it is the address of
+// another flow by then: the answer would reach a socket that never asked, or
+// carry the address of a destination that never sent it. A flow that was
+// quiet is looked up again, a session that lost its flow ends, and the next
+// datagram of the client opens a new one.
+func (p *PacketServer) answerable(local *net.UDPAddr, session *packetSession) bool {
+	quiet := p.flowCheck
+	if quiet <= 0 {
+		quiet = defaultFlowCheck
+	}
+	if time.Since(session.lastSeen()) < quiet {
+		return true
+	}
+	dst, err := p.OriginalDestination(local, session.client)
+	return err == nil && dst.AddrPort() == session.key.dst
 }
 
 // close ends a session, the next datagram of its flow opens a new one.

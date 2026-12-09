@@ -1,11 +1,11 @@
 package iptables
 
 import (
-	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/mark"
@@ -17,39 +17,48 @@ import (
 // All the work happens in a chain of its own that is hooked into the nat
 // OUTPUT chain, and every rule carries a comment so the rules of this package
 // can be told apart from the rules of the system.
+//
+// The nat table only sees the packet that opens a flow, the rest of the flow
+// follows what the connection tracking of the kernel remembers of it. What the
+// machine answers to a flow another machine opened never reaches the rules and
+// stays the way it is.
 type Redirector struct {
 	mut         sync.Mutex
 	bypassCidrs []string
+	bypassPorts []int
 	// ipset keeps the bypassed networks in a single rule, it is optional
 	// because the ipset command is not installed everywhere.
 	ipset bool
+
+	// flows tells where the datagrams that were redirected to the UDP relay
+	// were meant to go, it is opened with the first rules that redirect them.
+	flows atomic.Pointer[conntrack]
+	// stale are the local ports the datagrams of the machine were redirected
+	// to by rules that are gone, the kernel may still send the flows that
+	// were opened then to them.
+	stale map[int]struct{}
 }
 
 // New returns the redirector, it needs iptables and uses ipset when installed.
-// bypassPorts is accepted for the other backends, this one never redirects the
-// UDP traffic those ports carry.
 func New(bypassRoutes []string, bypassPorts []int) (*Redirector, error) {
 	if _, err := exec.LookPath("iptables"); err != nil {
 		return nil, fmt.Errorf("iptables is required: %w", err)
 	}
 	_, err := exec.LookPath("ipset")
-	return &Redirector{bypassCidrs: bypassRoutes, ipset: err == nil}, nil
+	return &Redirector{bypassCidrs: bypassRoutes, bypassPorts: bypassPorts, ipset: err == nil}, nil
 }
-
-// ErrPacket is why the backend does not redirect the UDP traffic. A REDIRECT
-// rule can send the datagrams to the relay, but the address they were meant to
-// reach cannot be read back from an unconnected UDP socket, that needs the
-// mangle table and TPROXY.
-var ErrPacket = fmt.Errorf("the iptables backend does not redirect UDP yet, it needs TPROXY: %w", errors.ErrUnsupported)
 
 // Redirect installs the rules that send the traffic of the machine to the proxy.
 func (r *Redirector) Redirect(ports spec.Ports) error {
-	if ports.UDP != 0 {
-		return ErrPacket
-	}
-
 	r.mut.Lock()
 	defer r.mut.Unlock()
+
+	if ports.UDP != 0 {
+		// Nothing is changed when the datagrams could not be forwarded.
+		if err := r.trackFlows(ports.UDP); err != nil {
+			return err
+		}
+	}
 
 	if err := r.cleanup(); err != nil {
 		return err
@@ -72,11 +81,21 @@ func (r *Redirector) Redirect(ports spec.Ports) error {
 	// The proxy marks its own traffic, without this rule its outgoing
 	// connections would be redirected to the proxy again.
 	rules = append(rules, []string{"-m", "mark", "--mark", fmt.Sprintf("0x%x", mark.SocketMark), "-j", "RETURN"})
+	if ports.UDP != 0 {
+		// The bypassed ports carry the traffic the machine needs to find its
+		// way around the local network, it has to leave directly.
+		for _, port := range r.bypassPorts {
+			rules = append(rules, []string{"-p", "udp", "--dport", strconv.Itoa(port), "-j", "RETURN"})
+		}
+	}
 	if ports.DNS != 0 {
 		rules = append(rules, []string{"-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.DNS)})
 	}
 	if ports.TCP != 0 {
 		rules = append(rules, []string{"-p", "tcp", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.TCP)})
+	}
+	if ports.UDP != 0 {
+		rules = append(rules, []string{"-p", "udp", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.UDP)})
 	}
 
 	for _, args := range rules {
@@ -85,11 +104,15 @@ func (r *Redirector) Redirect(ports spec.Ports) error {
 		}
 	}
 
-	for _, args := range jumpRules(ports.TCP != 0, ports.DNS != 0) {
+	for _, args := range jumpRules(ports) {
 		if err := iptables(rule([]string{"-t", "nat", "-A", "OUTPUT"}, args)...); err != nil {
 			return err
 		}
 	}
+
+	// A flow that was redirected to a relay that is gone goes by the new
+	// rules from its next datagram on, the flows of a relay that stays go on.
+	r.forgetFlows(ports.UDP, ports.DNS)
 	return nil
 }
 
@@ -124,13 +147,34 @@ func (r *Redirector) Close() error {
 	r.mut.Lock()
 	defer r.mut.Unlock()
 
-	return r.cleanup()
+	err := r.cleanup()
+	if err == nil {
+		// Nothing listens where the kernel still sends the flows that were
+		// redirected, they leave directly from their next datagram on.
+		r.forgetFlows()
+	}
+	if flows := r.flows.Swap(nil); flows != nil {
+		flows.Close()
+	}
+	return err
 }
 
 // cleanup removes the rules on a best effort basis, most of them are not there
-// when nothing was installed, and then checks that none of them is left.
+// when nothing was installed, and then checks that none of them is left. The
+// ports the rules sent the datagrams of the machine to are kept in stale.
 func (r *Redirector) cleanup() error {
-	for _, jump := range jumpRules(true, true) {
+	// The rules of an earlier run that did not shut down cleanly tell where
+	// its flows were sent as well.
+	if chain, err := iptablesOutput("-t", "nat", "-S", chainName); err == nil {
+		for _, port := range packetPorts(chain) {
+			if r.stale == nil {
+				r.stale = map[int]struct{}{}
+			}
+			r.stale[port] = struct{}{}
+		}
+	}
+
+	for _, jump := range allJumpRules {
 		args := rule([]string{"-t", "nat", "-D", "OUTPUT"}, jump)
 		// The same rule may have been installed more than once by an earlier
 		// run that did not shut down cleanly.
@@ -148,7 +192,7 @@ func (r *Redirector) cleanup() error {
 
 	// A rule that could not be removed keeps sending the traffic of the
 	// machine to a proxy that is gone, the caller has to know.
-	for _, jump := range jumpRules(true, true) {
+	for _, jump := range allJumpRules {
 		if iptables(rule([]string{"-t", "nat", "-C", "OUTPUT"}, jump)...) == nil {
 			return fmt.Errorf("failed to remove the jump to the %s chain from the nat OUTPUT chain", chainName)
 		}

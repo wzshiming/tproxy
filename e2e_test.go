@@ -382,13 +382,29 @@ func TestE2EUDPSeveralDestinations(t *testing.T) {
 	}
 }
 
-// requireUDPSupport skips the test on the platforms whose redirect backend
-// cannot redirect UDP yet.
+// requireUDPSupport skips the test where the UDP traffic cannot be redirected.
+// Only Linux may say so: the kernel has to tell where a redirected datagram was
+// meant to go, and the module that does is not part of every kernel. The
+// proxy is asked, by a call that is done before it starts.
 func requireUDPSupport(t *testing.T) {
 	t.Helper()
-	if runtime.GOOS == "linux" {
-		t.Skip("skipping, the iptables backend does not redirect UDP yet")
+	if runtime.GOOS != "linux" {
+		return
 	}
+	pc, err := net.ListenPacket("udp", tproxy.ListenAddr)
+	if err != nil {
+		t.Fatalf("failed to listen for UDP on %s: %v", tproxy.ListenAddr, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = tproxy.ServePacket(ctx, pc, tproxy.Options{Bypass: bypassAllExcept(t, testDestination)})
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skipf("skipping, %v", err)
+	}
+	if err != nil {
+		t.Fatalf("ServePacket: %v", err)
+	}
+	requireSystemRestored(t)
 }
 
 // roundTripUDP sends a datagram to an address that only answers when the

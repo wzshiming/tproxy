@@ -35,7 +35,7 @@ sudo tproxy -v
 # Answer every DNS query of the machine from one server
 sudo tproxy -d 8.8.8.8
 
-# Capture the UDP traffic as well, macOS and Windows only
+# Capture the UDP traffic as well
 sudo tproxy -udp
 
 # Keep some destinations out of it
@@ -51,7 +51,7 @@ sudo tproxy -clean
 | `-udp`   | Relay the UDP traffic as well                                           |
 | `-udp-bypass-port` | Extra UDP port that is never redirected, may be repeated or comma separated |
 | `-b`     | Extra IP or CIDR that is never redirected, may be repeated or comma separated |
-| `-l`     | Address the transparent proxy listens on, `127.0.0.1:0` by default, `0.0.0.0:0` on Windows. Useful to pick the port, the traffic is redirected to `127.0.0.1` and to the address of the machine on Windows, so another address is refused. With `-udp` the UDP relay is opened on it as well, which has to be `127.0.0.1` itself on macOS |
+| `-l`     | Address the transparent proxy listens on, `127.0.0.1:0` by default, `0.0.0.0:0` on Windows. Useful to pick the port, the traffic is redirected to `127.0.0.1` and to the address of the machine on Windows, so another address is refused. With `-udp` the UDP relay is opened on it as well, which has to be `127.0.0.1` itself on macOS and Linux |
 | `-clean` | Remove the rules left over by an earlier run and exit                   |
 | `-v`     | Log every connection                                                    |
 
@@ -137,8 +137,9 @@ err = tproxy.ServePacket(ctx, pc, tproxy.Options{Dialer: dialer})
 - `ServePacket` closes the socket before it returns. It returns `nil` when the
   context is done, and an error that wraps `net.ErrClosed`, after taking its
   rules out, when the socket is closed under it.
-- Where the UDP traffic is not redirected, on Linux for now, it changes nothing
-  and returns an error that wraps `errors.ErrUnsupported`.
+- Where the UDP traffic cannot be redirected, on a Linux kernel without
+  `nf_conntrack_netlink`, it changes nothing and returns an error that wraps
+  `errors.ErrUnsupported`.
 
 ### Both at once
 
@@ -161,7 +162,7 @@ flows of the other one go on, and the last one removes the rules.
   first, until it stops.
 - A redirection carries one listener and one packet socket, a second `Serve` or
   a second `ServePacket` is refused while the first one runs.
-- Where the UDP traffic is not redirected, `ServePacket` returns at once. A
+- Where the UDP traffic cannot be redirected, `ServePacket` returns at once. A
   server that stops both halves when one of them returns keeps its listener by
   waiting for the context instead when the error wraps `errors.ErrUnsupported`.
 
@@ -195,7 +196,7 @@ connection of its own, `Dialer` is asked for it with the `udp` network.
 | -------- | --- |
 | macOS    | Yes, `rdr` translates the datagrams like the connections, and `nat` gives every flow a source of its own first |
 | Windows  | Yes, the datagrams are reflected like the packets of a connection |
-| Linux    | Not yet, the address a datagram was meant to reach cannot be read back from a `REDIRECT` rule, it needs `TPROXY` |
+| Linux    | Yes, a `REDIRECT` rule sends the datagrams to the relay like the connections, and the connection tracking of the kernel tells where each one was meant to go. It is asked over netlink, which needs the `nf_conntrack_netlink` module |
 
 The ports a machine needs to find its way around the local network are never
 redirected, `67` and `68` (DHCP), `137` and `138` (NetBIOS), `1900` (SSDP) and
@@ -242,6 +243,14 @@ started.
   the machine itself are never redirected, whatever range they are in. Only the
   traffic the machine itself creates passes `OUTPUT`, the traffic it forwards,
   the one of its containers for one, is not redirected.
+
+  A connection knows the address it was meant for, `SO_ORIGINAL_DST`, a
+  datagram does not: the relay asks the connection tracking of the kernel for
+  the flow of every datagram, over netlink. The kernel also keeps redirecting a
+  flow for as long as it tracks it, whatever becomes of the rules, and a socket
+  that keeps sending keeps its flow alive. So the kernel is made to forget the
+  UDP flows of a relay that stops, their next datagram leaves the machine the
+  way it is.
 - **Windows**: nothing is written to the configuration of the system. WinDivert
   captures the outgoing packets and they are reflected, their source and
   destination are swapped and they are injected back into the inbound path of
@@ -255,11 +264,14 @@ started.
 ## Limitations
 
 - Needs root privileges.
-- UDP is not redirected on Linux yet.
 - Only IPv4 is redirected. On a network with IPv6 the connections to a
   destination that has an IPv6 address are not captured.
 - On macOS with `-udp`, what a UDP server on the machine answers to a client
   on the internet is captured like the flow of a local program.
+- On Linux and Windows a UDP server on the machine has to answer while the
+  datagram of its client is remembered, for 30 seconds on Linux, two minutes
+  once the flow went back and forth for a while, and for 3 minutes on Windows.
+  A later answer is captured like the flow of a local program.
 - A UDP socket only hears from the destinations it sent to. Every flow has a
   connection of its own, and nothing takes what another address sends to the
   socket, the way a full cone NAT would.

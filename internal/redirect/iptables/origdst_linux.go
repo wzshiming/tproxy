@@ -20,12 +20,6 @@ func (r *Redirector) OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
 	return originalDestination(conn)
 }
 
-// OriginalPacketDestination implements the backend interface of the redirect
-// package, this backend never redirects UDP so it is never called.
-func (r *Redirector) OriginalPacketDestination(local, remote *net.UDPAddr) (*net.UDPAddr, error) {
-	return nil, errors.ErrUnsupported
-}
-
 // originalDestination reads the address the connection was meant to reach
 // back with the SO_ORIGINAL_DST socket option.
 func originalDestination(conn *net.TCPConn) (net.Addr, error) {

@@ -3,12 +3,11 @@ package tproxy_test
 import (
 	"bufio"
 	"bytes"
-	"context"
-	"errors"
 	"io"
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -39,71 +38,6 @@ const (
 	// sideReady is what the side that serves prints once the other can start.
 	sideReady = "the side is ready"
 )
-
-// TestE2EServePacketUnsupported checks what a program is told that asks for
-// the UDP traffic on Linux, the iptables backend does not redirect it yet. The
-// answer is the same whatever the socket is and whoever asks, a program that
-// serves the connections as well goes on without the datagrams, and the Serve
-// that runs next to the call is not disturbed.
-func TestE2EServePacketUnsupported(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-
-	servePacket := func(t *testing.T, address string) {
-		t.Helper()
-		pc, err := net.ListenPacket("udp", address)
-		if err != nil {
-			t.Fatalf("failed to listen for UDP on %s: %v", address, err)
-		}
-		err = tproxy.ServePacket(ctx, pc, tproxy.Options{Logger: testLogger(t)})
-		if !errors.Is(err, errors.ErrUnsupported) {
-			t.Fatalf("ServePacket returned %v, want an error that wraps errors.ErrUnsupported", err)
-		}
-		t.Logf("ServePacket: %v", err)
-		if _, _, err := pc.ReadFrom(make([]byte, 16)); !errors.Is(err, net.ErrClosed) {
-			t.Fatalf("ReadFrom after ServePacket returned: %v, want net.ErrClosed", err)
-		}
-	}
-
-	// This part needs no privileges, nothing is changed.
-	for _, address := range []string{tproxy.ListenAddr, "0.0.0.0:0"} {
-		t.Run("on "+address, func(t *testing.T) {
-			servePacket(t, address)
-		})
-	}
-
-	requirePrivileges(t)
-	requireSystemRestored(t)
-
-	t.Run("Run with UDP", func(t *testing.T) {
-		err := tproxy.Run(ctx, tproxy.Options{UDP: true, Logger: testLogger(t), Bypass: bypassAllExcept(t, testDestination)})
-		if !errors.Is(err, errors.ErrUnsupported) {
-			t.Fatalf("Run returned %v, want an error that wraps errors.ErrUnsupported", err)
-		}
-		requireSystemRestored(t)
-	})
-
-	t.Run("next to Serve", func(t *testing.T) {
-		ln, err := net.Listen("tcp", tproxy.ListenAddr)
-		if err != nil {
-			t.Fatalf("failed to listen on %s: %v", tproxy.ListenAddr, err)
-		}
-		fwd := startForwarder(t)
-		startTProxy(t, tproxy.Options{Dialer: fwd}, func(ctx context.Context, opts tproxy.Options) error {
-			return tproxy.Serve(ctx, ln, opts)
-		})
-		conn := dialDestination(t, testDestinationAddr)
-		roundTrip(t, conn, []byte("hello-before"))
-		expectDestination(t, fwd.destinations, testDestinationAddr)
-
-		servePacket(t, tproxy.ListenAddr)
-
-		requireRedirectionInstalled(t)
-		roundTrip(t, conn, []byte("hello-after"))
-		roundTrip(t, dialDestination(t, testDestinationAddr), []byte("hello-new-connection"))
-		expectDestination(t, fwd.destinations, testDestinationAddr)
-	})
-}
 
 // TestE2EDirect checks the default of Options.Dialer, a captured flow is
 // forwarded straight to the destination it was meant for.
@@ -137,6 +71,42 @@ func TestE2EInbound(t *testing.T) {
 		return
 	case "client":
 		dialInbound(t)
+		return
+	}
+
+	side := twoMachines(t)
+	runSides(t, side(machineNS, "machine"), side(networkNS, "client"))
+}
+
+// TestE2EUDPDirect is TestE2EDirect for the datagrams: a captured flow is
+// forwarded to the destination it was meant for, which answers for real, and
+// the answer comes back from the address the client sent to. It also checks
+// what becomes of a socket that keeps sending when the proxy stops.
+func TestE2EUDPDirect(t *testing.T) {
+	switch os.Getenv(sideEnv) {
+	case "destination":
+		servePacketDestination(t)
+		return
+	case "machine":
+		sendDirect(t)
+		return
+	}
+
+	side := twoMachines(t)
+	runSides(t, side(networkNS, "destination"), side(machineNS, "machine"))
+}
+
+// TestE2EUDPInbound is TestE2EInbound for the datagrams: what a server of the
+// machine answers to a client on the network is left alone. The client sends
+// from the very address and port the datagrams of the machine are captured
+// for.
+func TestE2EUDPInbound(t *testing.T) {
+	switch os.Getenv(sideEnv) {
+	case "machine":
+		servePacketInbound(t)
+		return
+	case "client":
+		sendInbound(t)
 		return
 	}
 
@@ -403,4 +373,178 @@ func dialInbound(t *testing.T) {
 		t.Fatalf("the server saw the client at %s, the client is %s", seen, conn.LocalAddr())
 	}
 	t.Logf("the server of the machine answered the client at %s", conn.LocalAddr())
+}
+
+// trackFlows makes the kernel keep track of the flows of the machine whether
+// the proxy runs or not, the way the firewall of a machine does and a
+// namespace that was just made does not: the kernel only tracks the flows
+// while a rule asks for it.
+func trackFlows(t *testing.T) {
+	t.Helper()
+	out, err := exec.Command("iptables", "-w", "-A", "OUTPUT", "-m", "conntrack", "--ctstate", "ESTABLISHED", "-j", "ACCEPT").CombinedOutput()
+	if err != nil {
+		t.Fatalf("failed to add a rule that tracks the flows: %s: %v", bytes.TrimSpace(out), err)
+	}
+}
+
+// serveGreetingPacket answers every datagram with the address the datagram
+// comes from, and the datagram itself behind it.
+func serveGreetingPacket(pc net.PacketConn) {
+	buf := make([]byte, 65535)
+	for {
+		n, from, err := pc.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		answer := append([]byte(from.String()+"\n"), buf[:n]...)
+		if _, err := pc.WriteTo(answer, from); err != nil {
+			return
+		}
+	}
+}
+
+// greetedPacket sends a datagram to a serveGreetingPacket and returns the
+// address the server saw it come from. The answer has to come from the address
+// the datagram was sent to. A datagram may be lost, it is sent again like a
+// client would.
+func greetedPacket(t *testing.T, socket *net.UDPConn, server string, payload []byte) (seen string) {
+	t.Helper()
+	to, err := net.ResolveUDPAddr("udp4", server)
+	if err != nil {
+		t.Fatalf("%q is not a UDP address: %v", server, err)
+	}
+	buf := make([]byte, 65535)
+	for range 3 {
+		if _, err := socket.WriteToUDP(payload, to); err != nil {
+			t.Fatalf("failed to send the datagram to %s: %v", server, err)
+		}
+		socket.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for {
+			n, from, err := socket.ReadFromUDP(buf)
+			if err != nil {
+				if !isTimeout(err) {
+					t.Fatalf("failed to read the answer of %s: %v", server, err)
+				}
+				break
+			}
+			seen, echoed, ok := bytes.Cut(buf[:n], []byte("\n"))
+			if !ok || !bytes.Equal(echoed, payload) {
+				// The answer to an earlier datagram.
+				continue
+			}
+			if from.String() != server {
+				t.Fatalf("the answer of %s came from %s", server, from)
+			}
+			return string(seen)
+		}
+	}
+	t.Fatalf("no answer to the datagram sent to %s", server)
+	return ""
+}
+
+// servePacketDestination is the test destination for the datagrams, answering
+// for real.
+func servePacketDestination(t *testing.T) {
+	pc, err := net.ListenPacket("udp", testDestinationUDP)
+	if err != nil {
+		t.Fatalf("failed to listen for UDP on %s: %v", testDestinationUDP, err)
+	}
+	defer pc.Close()
+	go serveGreetingPacket(pc)
+
+	serveUntilDone()
+}
+
+// sendDirect is the machine whose datagrams are captured. They reach the
+// destination either way, what tells a captured flow apart is the address the
+// destination sees: the socket the proxy opened for the flow, not the one of
+// the client.
+func sendDirect(t *testing.T) {
+	requirePrivileges(t)
+	requireUDPSupport(t)
+	trackFlows(t)
+	stop := runTProxy(t, tproxy.Options{UDP: true, Verbose: true})
+
+	socket, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		t.Fatalf("failed to open the socket of the client: %v", err)
+	}
+	defer socket.Close()
+	own := net.JoinHostPort(machineAddress, strconv.Itoa(socket.LocalAddr().(*net.UDPAddr).Port))
+
+	seen := greetedPacket(t, socket, testDestinationUDP, []byte("hello-direct"))
+	if seen == own {
+		t.Fatalf("the destination saw the client itself at %s, the datagram was not captured", seen)
+	}
+	t.Logf("the client is %s, the destination was reached from %s", own, seen)
+
+	// A datagram that does not fit into one packet of the network, the proxy
+	// sends it on in pieces and the answer comes back the same way.
+	large := bytes.Repeat([]byte("0123456789abcdef"), 250) // 4000 bytes
+	if again := greetedPacket(t, socket, testDestinationUDP, large); again != seen {
+		t.Fatalf("the large datagram reached the destination from %s, the flow goes through %s", again, seen)
+	}
+
+	// The proxy stops and the socket goes on. The kernel would keep sending
+	// its datagrams to the relay for as long as the socket keeps the flow
+	// alive, they have to leave the machine the way they are instead.
+	stop()
+	if after := greetedPacket(t, socket, testDestinationUDP, []byte("hello-after")); after != own {
+		t.Fatalf("the destination saw %s after the proxy stopped, want the client itself at %s", after, own)
+	}
+}
+
+// servePacketInbound is the machine whose datagrams are captured, serving the
+// clients of the network while they are.
+func servePacketInbound(t *testing.T) {
+	requirePrivileges(t)
+	requireUDPSupport(t)
+
+	fwd := startForwarder(t)
+	runTProxy(t, tproxy.Options{Dialer: fwd, UDP: true, Verbose: true})
+
+	pc, err := net.ListenPacket("udp", machineServerAddr)
+	if err != nil {
+		t.Fatalf("failed to listen for UDP on %s: %v", machineServerAddr, err)
+	}
+	defer pc.Close()
+	go serveGreetingPacket(pc)
+
+	// What a program of the machine sends to the address of the client is
+	// captured all the while.
+	if answer := roundTripUDP(t, testDestinationUDP, []byte("hello-udp")); !bytes.Equal(answer, []byte("hello-udp")) {
+		t.Fatalf("the answer is %q, want the echoed datagram", answer)
+	}
+	expectDestination(t, fwd.destinations, testDestinationUDP)
+
+	serveUntilDone()
+
+	// The proxy was never asked to forward what the server answered.
+	expectNoDestination(t, fwd.destinations, 0)
+}
+
+// sendInbound is the client on the network. The answers of the server only
+// reach it when they leave the machine the way the server sent them, and the
+// server then sees the client at its own address.
+func sendInbound(t *testing.T) {
+	local, err := net.ResolveUDPAddr("udp4", testDestinationUDP)
+	if err != nil {
+		t.Fatalf("%q is not a UDP address: %v", testDestinationUDP, err)
+	}
+	socket, err := net.ListenUDP("udp4", local)
+	if err != nil {
+		t.Fatalf("failed to open the socket of the client on %s: %v", testDestinationUDP, err)
+	}
+	defer socket.Close()
+
+	for _, payload := range [][]byte{
+		[]byte("hello-server"),
+		bytes.Repeat([]byte("0123456789abcdef"), 250), // 4000 bytes
+		[]byte("hello-again"),
+	} {
+		if seen := greetedPacket(t, socket, machineServerAddr, payload); seen != testDestinationUDP {
+			t.Fatalf("the server saw the client at %s, the client is %s", seen, testDestinationUDP)
+		}
+	}
+	t.Logf("the server of the machine answered the client at %s", testDestinationUDP)
 }

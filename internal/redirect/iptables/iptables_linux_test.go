@@ -2,9 +2,14 @@ package iptables
 
 import (
 	"errors"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
@@ -164,23 +169,342 @@ func TestIPTablesReportsLeftovers(t *testing.T) {
 	}
 }
 
-// TestIPTablesRejectsUDP checks that the backend says so instead of installing
-// rules that cannot work, the address a datagram was meant to reach cannot be
-// read back from a REDIRECT rule.
-func TestIPTablesRejectsUDP(t *testing.T) {
-	iptablesLog, _, _ := installFakeNetfilter(t)
-	rules := &Redirector{}
+// TestIPTablesUDP checks the rules that send the datagrams of the machine to
+// the UDP relay, next to the rules of the other relays and on their own.
+func TestIPTablesUDP(t *testing.T) {
+	// The kernel knows no flow, which is all it is asked before the rules
+	// are installed.
+	useFakeKernel(t, nil)
 
-	err := rules.Redirect(spec.Ports{TCP: 1080, UDP: 1081})
-	if err == nil {
-		t.Fatal("Redirect should fail when the UDP relay is on")
+	t.Run("next to the other relays", func(t *testing.T) {
+		iptablesLog, _, _ := installFakeNetfilter(t)
+		rules := &Redirector{bypassCidrs: []string{"10.0.0.0/8"}, bypassPorts: []int{67, 5353}}
+		if err := rules.Redirect(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}); err != nil {
+			t.Fatalf("Redirect: %v", err)
+		}
+
+		iptables := readTestLog(t, iptablesLog)
+		order := []string{
+			"-t nat -A SNET -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
+			"-t nat -A SNET -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy",
+			"-t nat -A SNET -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
+			"-t nat -A SNET -p udp --dport 67 -j RETURN -m comment --comment tproxy",
+			"-t nat -A SNET -p udp --dport 5353 -j RETURN -m comment --comment tproxy",
+			"-t nat -A SNET -p udp --dport 53 -j REDIRECT --to-ports 1053 -m comment --comment tproxy",
+			"-t nat -A SNET -p tcp -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
+			"-t nat -A SNET -p udp -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
+			"-t nat -A OUTPUT -p tcp -j SNET -m comment --comment tproxy",
+			"-t nat -A OUTPUT -p udp -j SNET -m comment --comment tproxy",
+		}
+		// The rules are evaluated in order: the exceptions come first, and
+		// the queries go to their relay before the datagrams go to theirs.
+		at := 0
+		for _, want := range order {
+			next := strings.Index(iptables[at:], want)
+			if next < 0 {
+				t.Fatalf("iptables log is missing %q after the rules before it:\n%s", want, iptables)
+			}
+			at += next + len(want)
+		}
+		// Every datagram enters the chain, a second rule for the queries
+		// would send them through it twice.
+		if strings.Contains(iptables, "-A OUTPUT -p udp --dport 53") {
+			t.Errorf("the queries have a jump of their own:\n%s", iptables)
+		}
+
+		if err := rules.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		// Whichever jump was installed is removed.
+		iptables = readTestLog(t, iptablesLog)
+		for _, want := range []string{
+			"-t nat -D OUTPUT -p tcp -j SNET -m comment --comment tproxy",
+			"-t nat -D OUTPUT -p udp -j SNET -m comment --comment tproxy",
+			"-t nat -D OUTPUT -p udp --dport 53 -j SNET -m comment --comment tproxy",
+		} {
+			if !strings.Contains(iptables, want) {
+				t.Errorf("iptables log is missing %q:\n%s", want, iptables)
+			}
+		}
+	})
+
+	t.Run("on their own", func(t *testing.T) {
+		iptablesLog, _, _ := installFakeNetfilter(t)
+		rules := &Redirector{bypassCidrs: []string{"10.0.0.0/8"}, bypassPorts: []int{67}}
+		if err := rules.Redirect(spec.Ports{UDP: 1081}); err != nil {
+			t.Fatalf("Redirect: %v", err)
+		}
+		defer rules.Close()
+
+		iptables := readTestLog(t, iptablesLog)
+		for _, want := range []string{
+			"-t nat -A SNET -p udp --dport 67 -j RETURN -m comment --comment tproxy",
+			"-t nat -A SNET -p udp -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
+			"-t nat -A OUTPUT -p udp -j SNET -m comment --comment tproxy",
+		} {
+			if !strings.Contains(iptables, want) {
+				t.Errorf("iptables log is missing %q:\n%s", want, iptables)
+			}
+		}
+		// What is removed first does not count, every rule that may be left
+		// over is.
+		if strings.Contains(iptables, "-A SNET -p tcp") || strings.Contains(iptables, "-A OUTPUT -p tcp") || strings.Contains(iptables, "--dport 53 -j REDIRECT") {
+			t.Errorf("the rules of the UDP relay redirect something else:\n%s", iptables)
+		}
+	})
+
+	t.Run("the bypassed ports without the relay", func(t *testing.T) {
+		iptablesLog, _, _ := installFakeNetfilter(t)
+		rules := &Redirector{bypassPorts: []int{67}}
+		if err := rules.Redirect(spec.Ports{TCP: 1080, DNS: 1053}); err != nil {
+			t.Fatalf("Redirect: %v", err)
+		}
+		// Only the queries are redirected, no other datagram enters the chain.
+		if iptables := readTestLog(t, iptablesLog); strings.Contains(iptables, "--dport 67") {
+			t.Errorf("the rules name a port that is never redirected:\n%s", iptables)
+		}
+	})
+}
+
+// TestIPTablesUDPUnsupported checks that nothing is changed on a kernel that
+// does not tell where a redirected datagram was meant to go, the datagrams of
+// the machine would be sent to a relay that cannot forward them.
+func TestIPTablesUDPUnsupported(t *testing.T) {
+	for name, kernel := range map[string]func() (*conntrack, error){
+		"no netlink socket": func() (*conntrack, error) {
+			return nil, syscall.EPROTONOSUPPORT
+		},
+		"no connection tracking over netlink": func() (*conntrack, error) {
+			return fakeKernel(t, func(request kernelRequest) [][]byte {
+				return [][]byte{kernelError(request.seq, syscall.EINVAL)}
+			}), nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			iptablesLog, _, _ := installFakeNetfilter(t)
+			useOpenFlows(t, kernel)
+			rules := &Redirector{}
+
+			err := rules.Redirect(spec.Ports{TCP: 1080, UDP: 1081})
+			if !errors.Is(err, errors.ErrUnsupported) {
+				t.Fatalf("Redirect returned %v, want an error that wraps errors.ErrUnsupported", err)
+			}
+			t.Logf("Redirect: %v", err)
+			if _, err := os.Stat(iptablesLog); err == nil {
+				t.Fatalf("the rejected Redirect changed the rules:\n%s", readTestLog(t, iptablesLog))
+			}
+			if _, err := rules.OriginalPacketDestination(udpAddr("127.0.0.1:1081"), udpAddr("192.168.1.5:40000")); err == nil {
+				t.Fatal("a datagram was placed without the kernel")
+			}
+
+			// The connections can still be redirected.
+			if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+				t.Fatalf("Redirect without UDP: %v", err)
+			}
+		})
 	}
-	if !strings.Contains(err.Error(), "TPROXY") || !errors.Is(err, errors.ErrUnsupported) {
-		t.Fatalf("Redirect error = %q, want one that names TPROXY and wraps errors.ErrUnsupported", err)
+}
+
+// TestIPTablesOriginalPacketDestination checks what the relay is told about
+// the datagrams it receives.
+func TestIPTablesOriginalPacketDestination(t *testing.T) {
+	installFakeNetfilter(t)
+	relay := netip.MustParseAddrPort("127.0.0.1:1081")
+	known := map[flowTuple]flowTuple{
+		// A redirected flow, and a second one of the same socket: the kernel
+		// gave it another port for the relay to tell them apart.
+		udpTuple("127.0.0.1:1081", "192.168.1.5:40000"): udpTuple("192.168.1.5:40000", "8.8.8.8:443"),
+		udpTuple("127.0.0.1:1081", "192.168.1.5:1024"):  udpTuple("192.168.1.5:40000", "8.8.4.4:443"),
+		// A datagram a program sent to the relay itself.
+		udpTuple("127.0.0.1:1081", "127.0.0.1:50000"): udpTuple("127.0.0.1:50000", "127.0.0.1:1081"),
 	}
-	if _, err := os.Stat(iptablesLog); err == nil {
-		t.Fatalf("the rejected Redirect changed the rules:\n%s", readTestLog(t, iptablesLog))
+	useFakeKernel(t, known)
+
+	rules := &Redirector{}
+	local := net.UDPAddrFromAddrPort(relay)
+	if _, err := rules.OriginalPacketDestination(local, udpAddr("192.168.1.5:40000")); err == nil {
+		t.Fatal("a datagram was placed before the UDP traffic was redirected")
 	}
+	if err := rules.Redirect(spec.Ports{UDP: int(relay.Port())}); err != nil {
+		t.Fatalf("Redirect: %v", err)
+	}
+
+	for remote, want := range map[string]string{
+		"192.168.1.5:40000": "8.8.8.8:443",
+		"192.168.1.5:1024":  "8.8.4.4:443",
+		"127.0.0.1:50000":   "",
+		"192.168.1.5:40001": "",
+		"[2001:db8::1]:53":  "",
+	} {
+		dst, err := rules.OriginalPacketDestination(local, udpAddr(remote))
+		switch {
+		case want == "" && err == nil:
+			t.Errorf("the datagram from %s was placed at %s, want an error", remote, dst)
+		case want == "":
+			t.Logf("the datagram from %s: %v", remote, err)
+		case err != nil:
+			t.Errorf("the datagram from %s: %v", remote, err)
+		case dst.String() != want:
+			t.Errorf("the datagram from %s was placed at %s, want %s", remote, dst, want)
+		}
+	}
+
+	// The address of the relay as a socket on both address families has it.
+	mapped := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(relay.Port())}
+	if dst, err := rules.OriginalPacketDestination(mapped, &net.UDPAddr{IP: net.IPv4(192, 168, 1, 5), Port: 40000}); err != nil || dst.String() != "8.8.8.8:443" {
+		t.Errorf("the datagram to %s was placed at %v, %v", mapped, dst, err)
+	}
+
+	if err := rules.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := rules.OriginalPacketDestination(local, udpAddr("192.168.1.5:40000")); err == nil {
+		t.Fatal("a datagram was placed after the rules were removed")
+	}
+}
+
+// TestIPTablesForgetsFlows checks that the kernel is made to forget the flows
+// it redirected to a relay that is gone, and only those. A socket that keeps
+// sending would keep its flow alive, and its datagrams would go to a port
+// nothing reads.
+func TestIPTablesForgetsFlows(t *testing.T) {
+	installFakeNetfilter(t)
+	chain := filepath.Join(t.TempDir(), "chain")
+	t.Setenv("TPROXY_IPTABLES_CHAIN", chain)
+
+	toRelay := udpTuple("127.0.0.1:1081", "192.168.1.5:40000")
+	toDNS := udpTuple("127.0.0.1:1053", "192.168.1.5:40001")
+	known := map[flowTuple]flowTuple{
+		toRelay: udpTuple("192.168.1.5:40000", "8.8.8.8:443"),
+		toDNS:   udpTuple("192.168.1.5:40001", "8.8.8.8:53"),
+		// A program sent it to the port itself, it was not redirected.
+		udpTuple("127.0.0.1:1053", "127.0.0.1:50000"): udpTuple("127.0.0.1:50000", "127.0.0.1:1053"),
+		// The redirection of another program, and a flow that was left alone.
+		udpTuple("127.0.0.1:2000", "192.168.1.5:40002"): udpTuple("192.168.1.5:40002", "8.8.8.8:53"),
+		udpTuple("9.9.9.9:53", "192.168.1.5:40003"):     udpTuple("192.168.1.5:40003", "9.9.9.9:53"),
+		// A connection, it ends by itself.
+		{proto: syscall.IPPROTO_TCP, src: netip.MustParseAddrPort("127.0.0.1:1053"), dst: netip.MustParseAddrPort("192.168.1.5:40004")}: {proto: syscall.IPPROTO_TCP, src: netip.MustParseAddrPort("192.168.1.5:40004"), dst: netip.MustParseAddrPort("8.8.8.8:53")},
+	}
+	forgotten := useFakeKernel(t, known)
+
+	// What an earlier run left behind: the queries went to one relay and the
+	// other datagrams to another.
+	leftover := "-N SNET\n" +
+		"-A SNET -m mark --mark 0x2e -m comment --comment tproxy -j RETURN\n" +
+		"-A SNET -p udp -m udp --dport 53 -m comment --comment tproxy -j REDIRECT --to-ports 1053\n" +
+		"-A SNET -p tcp -m comment --comment tproxy -j REDIRECT --to-ports 1080\n" +
+		"-A SNET -p udp -m comment --comment tproxy -j REDIRECT --to-ports 1081\n"
+	if err := os.WriteFile(chain, []byte(leftover), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// The relay of the datagrams is the same again, its flows go on.
+	rules := &Redirector{}
+	if err := rules.Redirect(spec.Ports{TCP: 1080, UDP: 1081}); err != nil {
+		t.Fatalf("Redirect: %v", err)
+	}
+	if got := forgotten(); !slices.Equal(got, []flowTuple{toDNS}) {
+		t.Fatalf("the kernel forgot %v, want the flow of the DNS relay %v", got, toDNS)
+	}
+
+	// The rules as they are now, removed for good.
+	current := "-N SNET\n" +
+		"-A SNET -p tcp -m comment --comment tproxy -j REDIRECT --to-ports 1080\n" +
+		"-A SNET -p udp -m comment --comment tproxy -j REDIRECT --to-ports 1081\n"
+	if err := os.WriteFile(chain, []byte(current), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := rules.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := forgotten(); !slices.Equal(got, []flowTuple{toDNS, toRelay}) {
+		t.Fatalf("the kernel forgot %v, want the flow of the UDP relay as well", got)
+	}
+
+	// Nothing is left to forget, the kernel is not asked for its flows again.
+	if err := rules.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if got := forgotten(); len(got) != 2 {
+		t.Fatalf("the kernel forgot %v after the second Close", got)
+	}
+}
+
+func TestPacketPorts(t *testing.T) {
+	chain := "-N SNET\n" +
+		"-A SNET -m addrtype --dst-type LOCAL -m comment --comment tproxy -j RETURN\n" +
+		"-A SNET -p udp -m udp --dport 67 -m comment --comment tproxy -j RETURN\n" +
+		"-A SNET -p udp -m udp --dport 53 -m comment --comment tproxy -j REDIRECT --to-ports 1053\n" +
+		"-A SNET -p tcp -m comment --comment tproxy -j REDIRECT --to-ports 1080\n" +
+		"-A SNET -p udp -m comment --comment tproxy -j REDIRECT --to-ports 1081\n" +
+		"-A SNET -p udp -j REDIRECT --to-ports 0\n" +
+		"-A SNET -p udp -j REDIRECT --to-ports\n"
+	if got := packetPorts(chain); !slices.Equal(got, []int{1053, 1081}) {
+		t.Fatalf("packetPorts = %v, want [1053 1081]", got)
+	}
+	if got := packetPorts(""); len(got) != 0 {
+		t.Fatalf("packetPorts of nothing = %v", got)
+	}
+}
+
+// useOpenFlows puts a kernel of the test behind the redirectors.
+func useOpenFlows(t *testing.T, open func() (*conntrack, error)) {
+	t.Helper()
+	real := openFlows
+	openFlows = open
+	t.Cleanup(func() { openFlows = real })
+}
+
+// useFakeKernel puts a kernel behind the redirectors that tracks the given
+// flows, by the direction their destination answers them in. It returns the
+// flows the kernel was made to forget so far, in the order of their ports.
+func useFakeKernel(t *testing.T, known map[flowTuple]flowTuple) (forgotten func() []flowTuple) {
+	t.Helper()
+	var mut sync.Mutex
+	var gone []flowTuple
+	useOpenFlows(t, func() (*conntrack, error) {
+		return fakeKernel(t, func(request kernelRequest) [][]byte {
+			mut.Lock()
+			defer mut.Unlock()
+
+			switch {
+			case request.message == nfnlSubsysConntrack<<8|conntrackGet && request.flags&syscall.NLM_F_DUMP == syscall.NLM_F_DUMP:
+				var answer [][]byte
+				for reply, orig := range known {
+					answer = append(answer, kernelFlow(request.seq, orig, reply))
+				}
+				return append(answer, kernelMessage(syscall.NLMSG_DONE, request.seq, []byte{0, 0, 0, 0}))
+			case request.message == nfnlSubsysConntrack<<8|conntrackGet:
+				reply := request.reply(t)
+				orig, ok := known[reply]
+				if !ok {
+					return [][]byte{kernelError(request.seq, syscall.ENOENT)}
+				}
+				return [][]byte{kernelFlow(request.seq, orig, reply)}
+			case request.message == nfnlSubsysConntrack<<8|conntrackDelete:
+				reply := request.reply(t)
+				if _, ok := known[reply]; !ok {
+					return [][]byte{kernelError(request.seq, syscall.ENOENT)}
+				}
+				delete(known, reply)
+				gone = append(gone, reply)
+				return [][]byte{kernelError(request.seq, 0)}
+			}
+			t.Errorf("the kernel was sent the message %#x", request.message)
+			return [][]byte{kernelError(request.seq, syscall.EINVAL)}
+		}), nil
+	})
+	return func() []flowTuple {
+		mut.Lock()
+		defer mut.Unlock()
+		sorted := slices.Clone(gone)
+		slices.SortFunc(sorted, func(a, b flowTuple) int { return int(a.src.Port()) - int(b.src.Port()) })
+		return sorted
+	}
+}
+
+func udpAddr(address string) *net.UDPAddr {
+	return net.UDPAddrFromAddrPort(netip.MustParseAddrPort(address))
 }
 
 func installFakeNetfilter(t *testing.T) (iptablesLog, ipsetLog, restoreLog string) {
@@ -191,10 +515,15 @@ func installFakeNetfilter(t *testing.T) (iptablesLog, ipsetLog, restoreLog strin
 	restoreLog = filepath.Join(dir, "restore.log")
 
 	// Nothing is ever installed for real, so removing a rule, checking for one
-	// and listing the chain fail like they do on a clean system.
+	// and listing the chain fail like they do on a clean system. A test that
+	// needs a chain to be there writes what is listed to a file, the chain is
+	// gone once it is deleted.
 	iptablesScript := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$*\" >> \"$TPROXY_IPTABLES_LOG\"\n" +
 		"if [ \"$1\" != \"-w\" ]; then exit 2; fi\n" +
+		"if [ -n \"$TPROXY_IPTABLES_CHAIN\" ] && [ -f \"$TPROXY_IPTABLES_CHAIN\" ]; then\n" +
+		"  case \"$4\" in -S) cat \"$TPROXY_IPTABLES_CHAIN\"; exit 0;; -X) rm -f \"$TPROXY_IPTABLES_CHAIN\";; esac\n" +
+		"fi\n" +
 		"case \"$4\" in -D|-C|-S) exit 1;; esac\n" +
 		"if [ -n \"$TPROXY_IPTABLES_REFUSE\" ]; then case \"$*\" in *\"$TPROXY_IPTABLES_REFUSE\"*) exit 1;; esac; fi\n"
 	ipsetScript := "#!/bin/sh\n" +

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -165,6 +166,108 @@ func TestPacketServerIdle(t *testing.T) {
 	}
 	if got := len(dialed); got != 2 {
 		t.Fatalf("the relay opened %d sessions, want 2", got)
+	}
+}
+
+// TestPacketServerLostFlow checks the answer of a destination that comes after
+// the packet filter forgot the flow. The address the client was seen at means
+// nothing then, or it is the address of another flow: the answer is dropped
+// and the session ends. An answer that is merely late still arrives.
+func TestPacketServerLostFlow(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// lost is what the packet filter says once the flow is quiet.
+		lost func(dst *net.UDPAddr) (*net.UDPAddr, error)
+		// arrives says whether the late answer reaches the client.
+		arrives bool
+	}{
+		{
+			name:    "the flow is still known",
+			lost:    func(dst *net.UDPAddr) (*net.UDPAddr, error) { return dst, nil },
+			arrives: true,
+		},
+		{
+			name: "the flow is forgotten",
+			lost: func(dst *net.UDPAddr) (*net.UDPAddr, error) { return nil, errors.New("no such flow") },
+		},
+		{
+			name: "the address belongs to another flow",
+			lost: func(dst *net.UDPAddr) (*net.UDPAddr, error) {
+				return &net.UDPAddr{IP: dst.IP, Port: dst.Port + 1}, nil
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// The destination answers when the test says so.
+			upstream, err := net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("ListenPacket: %v", err)
+			}
+			defer upstream.Close()
+			dst := upstream.LocalAddr().(*net.UDPAddr)
+
+			var quiet atomic.Bool
+			server := &PacketServer{
+				flowCheck: 20 * time.Millisecond,
+				OriginalDestination: func(local, remote *net.UDPAddr) (*net.UDPAddr, error) {
+					if quiet.Load() {
+						return test.lost(dst)
+					}
+					return dst, nil
+				},
+			}
+			relay, dialed := startPacketServer(t, server)
+			client := newClient(t)
+
+			if _, err := client.WriteToUDP([]byte("one"), relay.LocalAddr().(*net.UDPAddr)); err != nil {
+				t.Fatalf("WriteToUDP: %v", err)
+			}
+			buf := make([]byte, 2048)
+			upstream.SetReadDeadline(time.Now().Add(5 * time.Second))
+			n, from, err := upstream.ReadFrom(buf)
+			if err != nil || string(buf[:n]) != "one" {
+				t.Fatalf("the destination received %q, %v", buf[:n], err)
+			}
+
+			quiet.Store(true)
+			time.Sleep(60 * time.Millisecond)
+			if _, err := upstream.WriteTo([]byte("late"), from); err != nil {
+				t.Fatalf("WriteTo: %v", err)
+			}
+
+			client.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+			n, err = client.Read(buf)
+			if test.arrives {
+				if err != nil || string(buf[:n]) != "late" {
+					t.Fatalf("the client received %q, %v, want the late answer", buf[:n], err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("the client received %q for a flow that is gone", buf[:n])
+			}
+			server.mut.Lock()
+			open := len(server.sessions)
+			server.mut.Unlock()
+			if open != 0 {
+				t.Fatalf("%d sessions are open, the one without a flow should have ended", open)
+			}
+
+			// The client is heard again as soon as it sends.
+			quiet.Store(false)
+			go func() {
+				n, from, err := upstream.ReadFrom(buf)
+				if err == nil {
+					upstream.WriteTo(append([]byte("again:"), buf[:n]...), from)
+				}
+			}()
+			if got := roundTripPacket(t, client, relay, "two"); got != "again:two" {
+				t.Fatalf("the answer is %q, want %q", got, "again:two")
+			}
+			if got := len(dialed); got != 2 {
+				t.Fatalf("the relay opened %d sessions, want 2", got)
+			}
+		})
 	}
 }
 
