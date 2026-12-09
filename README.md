@@ -193,7 +193,7 @@ connection of its own, `Dialer` is asked for it with the `udp` network.
 
 | Platform | UDP |
 | -------- | --- |
-| macOS    | Yes, `rdr` translates the datagrams like the connections |
+| macOS    | Yes, `rdr` translates the datagrams like the connections, and `nat` gives every flow a source of its own first |
 | Windows  | Yes, the datagrams are reflected like the packets of a connection |
 | Linux    | Not yet, the address a datagram was meant to reach cannot be read back from a `REDIRECT` rule, it needs `TPROXY` |
 
@@ -222,13 +222,20 @@ answers to a connection another machine opened, a server it runs for one, leaves
 the way it is, and so does a connection that was open before the redirection
 started.
 
-- **macOS**: all rules live in the `tproxy` anchor, only the two hooks of that
+- **macOS**: all rules live in the `tproxy` anchor, only the hooks of that
   anchor are added to the main ruleset, so the rules the system installed at
   startup keep working. Outgoing traffic is sent to `lo0` with `route-to` and is
   translated there by a `rdr` rule, because pf can only translate traffic that
   comes in on an interface. Every rule is bound to `inet`, so IPv6 traffic is
   not sent to `lo0` where no `rdr` rule could pick it up. pf is enabled with
   `pfctl -E` and the reference is released again on shutdown.
+
+  pf knows a translated flow by the two ends the relay sees, the socket of the
+  relay and the source of the datagram. A UDP socket that talks to two
+  destinations would be the same source twice, and the datagrams to the second
+  one would be dropped. So a `nat` rule gives every UDP flow a source of its
+  own on its way to `lo0`, an address of `127.64.0.0/10` and a port, which is
+  where the relay sees the flow come from.
 - **Linux**: the rules live in the `SNET` chain of the `nat` table, which is
   hooked into `OUTPUT`, and the bypassed networks are kept in the `BYPASS_SNET`
   ipset when `ipset` is installed and the kernel supports it. The addresses of

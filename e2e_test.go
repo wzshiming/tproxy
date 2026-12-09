@@ -1322,13 +1322,13 @@ func installedRules(t *testing.T) []string {
 	var rules []string
 	switch runtime.GOOS {
 	case "darwin":
-		// The anchor holds the rdr and route-to rules of tproxy, and the main
-		// ruleset holds the two hooks of the anchor.
+		// The anchor holds the nat, rdr and route-to rules of tproxy, and the
+		// main ruleset holds the hooks of the anchor.
 		for _, args := range [][]string{
 			{"-a", "tproxy", "-s", "rules"},
 			{"-a", "tproxy", "-s", "nat"},
 		} {
-			rules = append(rules, matchingLines(t, exec.Command("pfctl", args...), "route-to", "rdr")...)
+			rules = append(rules, matchingLines(t, exec.Command("pfctl", args...), "route-to", "rdr", "nat on", "if-bound")...)
 		}
 		for _, args := range [][]string{
 			{"-s", "rules"},

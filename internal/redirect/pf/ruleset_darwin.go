@@ -27,8 +27,30 @@ func (pf *Redirector) anchorRuleset(ports spec.Ports) string {
 	// first matching one wins, so the exceptions come first.
 	// Traffic between local addresses reaches lo0 without ever passing through
 	// the physical interface, without these rules it would be redirected too.
-	fmt.Fprintf(buf, "no rdr on $lo inet proto { tcp, udp } from any to <%s>\n", bypassTableName)
 	bypassPorts := pf.bypassPortList()
+	udpPorts := ""
+	switch {
+	case ports.UDP != 0:
+		// The whole UDP range covers the DNS relay as well.
+		udpPorts = "1:65535"
+	case ports.DNS != 0:
+		udpPorts = "53"
+	}
+	if udpPorts != "" {
+		// A datagram gets a source of its own on its way to lo0, an address
+		// and a port no other flow has. pf knows a translated flow by the two
+		// ends the relay sees, the socket of the relay and the source of the
+		// datagram, and a socket that talks to two destinations would be one
+		// source for both: the rdr rule could not translate the second one,
+		// and its datagrams would be dropped. The answers find their way back
+		// through the same state.
+		fmt.Fprintf(buf, "no nat on $lo inet proto udp from any to <%s>\n", bypassTableName)
+		if ports.UDP != 0 && bypassPorts != "" {
+			fmt.Fprintf(buf, "no nat on $lo inet proto udp from any to any port %s\n", bypassPorts)
+		}
+		fmt.Fprintf(buf, "nat on $lo inet proto udp from any to any port %s -> %s random\n", udpPorts, flowSources)
+	}
+	fmt.Fprintf(buf, "no rdr on $lo inet proto { tcp, udp } from any to <%s>\n", bypassTableName)
 	if ports.UDP != 0 && bypassPorts != "" {
 		fmt.Fprintf(buf, "no rdr on $lo inet proto udp from any to any port %s\n", bypassPorts)
 	}
@@ -63,12 +85,15 @@ func (pf *Redirector) anchorRuleset(ports spec.Ports) string {
 	if ports.TCP != 0 {
 		fmt.Fprintf(buf, "pass out on $dev route-to $lo inet proto tcp from any to any port 1:65535 flags S/SA keep state\n")
 	}
-	switch {
-	case ports.UDP != 0:
-		// The whole UDP range covers the DNS relay as well.
-		fmt.Fprintf(buf, "pass out on $dev route-to $lo inet proto udp from any to any port 1:65535 keep state\n")
-	case ports.DNS != 0:
-		fmt.Fprintf(buf, "pass out on $dev route-to $lo inet proto udp from any to any port 53 keep state\n")
+	if udpPorts != "" {
+		// A datagram is sent to lo0 without a state, the state of its flow is
+		// the one the nat rule creates there. Both would be known by the
+		// socket of the client and the destination, pf keeps only one of
+		// them. That state is bound to lo0: a state follows its flow on every
+		// interface otherwise, and the next datagram would be translated on
+		// its way out of $dev and never reach lo0.
+		fmt.Fprintf(buf, "pass out on $dev route-to $lo inet proto udp from any to any port %s no state\n", udpPorts)
+		fmt.Fprintf(buf, "pass out quick on $lo inet proto udp from any to ! <%s> port %s keep state (if-bound)\n", bypassTableName, udpPorts)
 	}
 	return buf.String()
 }
@@ -97,16 +122,17 @@ func mainRuleset() (string, error) {
 }
 
 // insertAnchors hooks the tproxy anchor into the given main ruleset, pf wants
-// the translation anchor to come after the other translation rules and before
+// the translation anchors to come after the other translation rules and before
 // the first filter rule.
 func insertAnchors(base string) string {
+	natLine := fmt.Sprintf("nat-anchor %q", anchorName)
 	rdrLine := fmt.Sprintf("rdr-anchor %q", anchorName)
 	anchorLine := fmt.Sprintf("anchor %q", anchorName)
 
 	lines := []string{}
 	for line := range strings.SplitSeq(base, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == rdrLine || trimmed == anchorLine {
+		if trimmed == natLine || trimmed == rdrLine || trimmed == anchorLine {
 			continue
 		}
 		lines = append(lines, line)
@@ -141,7 +167,7 @@ func insertAnchors(base string) string {
 	}
 
 	lines = slices.Insert(lines, anchorPos, anchorLine)
-	lines = slices.Insert(lines, rdrPos, rdrLine)
+	lines = slices.Insert(lines, rdrPos, natLine, rdrLine)
 	return strings.Join(lines, "\n")
 }
 

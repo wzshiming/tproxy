@@ -16,6 +16,13 @@ const (
 	pfConfPath      = "/etc/pf.conf"
 	loopbackDev     = "lo0"
 	localHost       = "127.0.0.1"
+
+	// flowSources are the addresses the UDP flows seem to come from, a
+	// redirected datagram reaches the relay from one of them. They are on the
+	// loopback network, what the relay answers stays on lo0 where pf
+	// translates it back, and no interface has one of them: the network and
+	// broadcast addresses of 127.0.0.0/8 and 127.0.0.1 itself are left out.
+	flowSources = "127.64.0.0/10"
 )
 
 // Redirector drives pfctl(8).
@@ -24,8 +31,8 @@ const (
 // traffic is first sent to the loopback interface with route-to and is then
 // redirected to the proxy by a rdr rule on lo0.
 //
-// All rules live in their own anchor, the main ruleset only gets the two hooks
-// of that anchor so the rules the system installed at startup keep working.
+// All rules live in their own anchor, the main ruleset only gets the hooks of
+// that anchor so the rules the system installed at startup keep working.
 type Redirector struct {
 	mut         sync.Mutex
 	bypassCidrs []string

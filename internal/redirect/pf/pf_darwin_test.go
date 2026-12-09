@@ -60,8 +60,10 @@ func TestAnchorRuleset(t *testing.T) {
 			t.Errorf("the TCP ruleset is missing %q:\n%s", want, tcpOnly)
 		}
 	}
-	if strings.Contains(tcpOnly, "route-to $lo inet proto udp") {
-		t.Fatalf("the TCP-only ruleset redirects UDP:\n%s", tcpOnly)
+	for _, unwanted := range []string{"route-to $lo inet proto udp", "nat on $lo", "pass out quick on $lo"} {
+		if strings.Contains(tcpOnly, unwanted) {
+			t.Fatalf("the TCP-only ruleset redirects UDP, it has %q:\n%s", unwanted, tcpOnly)
+		}
 	}
 	if strings.Contains(tcpOnly, "fd00::") {
 		t.Fatalf("the IPv4 ruleset contains an IPv6 network:\n%s", tcpOnly)
@@ -69,12 +71,19 @@ func TestAnchorRuleset(t *testing.T) {
 
 	withDNS := pf.anchorRuleset(spec.Ports{TCP: 1080, DNS: 1053})
 	for _, want := range []string{
+		// Every flow gets a source of its own on lo0, see anchorRuleset.
+		"no nat on $lo inet proto udp from any to <BYPASS_SNET>",
+		"nat on $lo inet proto udp from any to any port 53 -> 127.64.0.0/10 random",
 		"rdr on $lo inet proto udp from any to any port 53 -> 127.0.0.1 port 1053",
-		"pass out on $dev route-to $lo inet proto udp from any to any port 53 keep state",
+		"pass out on $dev route-to $lo inet proto udp from any to any port 53 no state",
+		"pass out quick on $lo inet proto udp from any to ! <BYPASS_SNET> port 53 keep state (if-bound)",
 	} {
 		if !strings.Contains(withDNS, want) {
 			t.Errorf("the DNS ruleset is missing %q:\n%s", want, withDNS)
 		}
+	}
+	if got := strings.Count(withDNS, "no nat on $lo"); got != 1 {
+		t.Errorf("the DNS ruleset has %d exceptions to the sources of the flows, want 1:\n%s", got, withDNS)
 	}
 	// The only exceptions are the bypassed networks and the marked traffic of
 	// the proxy, no single server is left out of the redirection.
@@ -87,14 +96,25 @@ func TestAnchorRuleset(t *testing.T) {
 
 	withUDP := pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053})
 	for _, want := range []string{
+		"no nat on $lo inet proto udp from any to any port { 67, 68, 5353 }",
+		"nat on $lo inet proto udp from any to any port 1:65535 -> 127.64.0.0/10 random",
 		"no rdr on $lo inet proto udp from any to any port { 67, 68, 5353 }",
 		"rdr on $lo inet proto udp from any to any port 1:65535 -> 127.0.0.1 port 1081",
 		"pass out quick on $dev inet proto udp from any to any port { 67, 68, 5353 }",
-		"pass out on $dev route-to $lo inet proto udp from any to any port 1:65535 keep state",
+		"pass out on $dev route-to $lo inet proto udp from any to any port 1:65535 no state",
+		"pass out quick on $lo inet proto udp from any to ! <BYPASS_SNET> port 1:65535 keep state (if-bound)",
 	} {
 		if !strings.Contains(withUDP, want) {
 			t.Errorf("the UDP ruleset is missing %q:\n%s", want, withUDP)
 		}
+	}
+	// A state on $dev would be found before the one of the flow on lo0, and
+	// the datagrams of a socket with two destinations would be dropped again.
+	if strings.Contains(withUDP, "inet proto udp from any to any port 1:65535 keep state") {
+		t.Fatalf("the UDP ruleset keeps a state for the datagrams it sends to lo0:\n%s", withUDP)
+	}
+	if exceptionAt, natAt := strings.Index(withUDP, "no nat on $lo"), strings.Index(withUDP, "\nnat on $lo"); !(exceptionAt < natAt) {
+		t.Fatalf("the exceptions to the sources of the flows come too late:\n%s", withUDP)
 	}
 	// A translation rule is picked by the first match, the exceptions and the
 	// DNS relay have to come before the whole range.
@@ -104,15 +124,19 @@ func TestAnchorRuleset(t *testing.T) {
 	if !(bypassAt < dnsAt && dnsAt < rangeAt) {
 		t.Fatalf("the UDP translation rules are out of order:\n%s", withUDP)
 	}
-	if strings.Contains(withUDP, "route-to $lo inet proto udp from any to any port 53 keep state") {
+	if strings.Contains(withUDP, "route-to $lo inet proto udp from any to any port 53 ") {
 		t.Fatalf("the UDP ruleset routes DNS to lo0 twice:\n%s", withUDP)
+	}
+	if got := strings.Count(withUDP, "\nnat on $lo"); got != 1 {
+		t.Fatalf("the UDP ruleset gives the flows a source %d times, want once:\n%s", got, withUDP)
 	}
 
 	// Without a proxy for it the TCP traffic of the machine is left alone.
 	udpOnly := pf.anchorRuleset(spec.Ports{UDP: 1081})
 	for _, want := range []string{
+		"nat on $lo inet proto udp from any to any port 1:65535 -> 127.64.0.0/10 random",
 		"rdr on $lo inet proto udp from any to any port 1:65535 -> 127.0.0.1 port 1081",
-		"pass out on $dev route-to $lo inet proto udp from any to any port 1:65535 keep state",
+		"pass out on $dev route-to $lo inet proto udp from any to any port 1:65535 no state",
 	} {
 		if !strings.Contains(udpOnly, want) {
 			t.Errorf("the UDP-only ruleset is missing %q:\n%s", want, udpOnly)
@@ -177,12 +201,45 @@ func TestMainRuleset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mainRuleset: %v", err)
 	}
-	for _, want := range []string{`rdr-anchor "tproxy"`, `anchor "tproxy"`} {
-		if !strings.Contains(ruleset, want) {
-			t.Fatalf("the main ruleset is missing %s:\n%s", want, ruleset)
+	for _, want := range []string{`nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy"`} {
+		if got := countLine(strings.Split(ruleset, "\n"), want); got != 1 {
+			t.Fatalf("the main ruleset has %d lines %s, want 1:\n%s", got, want, ruleset)
 		}
 	}
 	checkRuleset(t, ruleset)
+}
+
+// TestInsertAnchors checks where the hooks go in the ruleset macOS ships, pf
+// refuses a ruleset whose translation rules come after a filter rule.
+func TestInsertAnchors(t *testing.T) {
+	shipped := strings.Join([]string{
+		`scrub-anchor "com.apple/*"`,
+		`nat-anchor "com.apple/*"`,
+		`rdr-anchor "com.apple/*"`,
+		`dummynet-anchor "com.apple/*"`,
+		`anchor "com.apple/*"`,
+		`load anchor "com.apple" from "/etc/pf.anchors/com.apple"`,
+		``,
+	}, "\n")
+	want := strings.Join([]string{
+		`scrub-anchor "com.apple/*"`,
+		`nat-anchor "com.apple/*"`,
+		`rdr-anchor "com.apple/*"`,
+		`nat-anchor "tproxy"`,
+		`rdr-anchor "tproxy"`,
+		`dummynet-anchor "com.apple/*"`,
+		`anchor "com.apple/*"`,
+		`anchor "tproxy"`,
+		`load anchor "com.apple" from "/etc/pf.anchors/com.apple"`,
+		``,
+	}, "\n")
+	got := insertAnchors(shipped)
+	if got != want {
+		t.Fatalf("insertAnchors:\n%s\nwant:\n%s", got, want)
+	}
+	if again := insertAnchors(got); again != want {
+		t.Fatalf("the anchors were added twice:\n%s", again)
+	}
 }
 
 func TestInsertAnchorsIsIdempotent(t *testing.T) {
