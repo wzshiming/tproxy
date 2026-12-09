@@ -80,3 +80,35 @@ func TestMerge(t *testing.T) {
 		t.Fatal("Merge should have failed")
 	}
 }
+
+func TestContains(t *testing.T) {
+	ranges, err := Merge([]string{"10.0.0.0/8", "1.2.3.4/32", "192.168.1.0/24"})
+	if err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	for _, test := range []struct {
+		addr uint32
+		want bool
+	}{
+		{0x00000000, false},
+		{0x01020303, false},
+		{0x01020304, true},
+		{0x01020305, false},
+		{0x09ffffff, false},
+		{0x0a000000, true},
+		{0x0a7f0001, true},
+		{0x0affffff, true},
+		{0x0b000000, false},
+		{0xc0a80100, true},
+		{0xc0a801ff, true},
+		{0xc0a80200, false},
+		{0xffffffff, false},
+	} {
+		if got := Contains(ranges, test.addr); got != test.want {
+			t.Errorf("Contains(%s) = %v, want %v", AddrString(test.addr), got, test.want)
+		}
+	}
+	if Contains(nil, 0x01020304) {
+		t.Error("Contains found an address in no ranges at all")
+	}
+}

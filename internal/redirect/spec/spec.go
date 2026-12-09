@@ -6,7 +6,7 @@ package spec
 // Ports are the local ports the traffic of the machine is redirected to.
 type Ports struct {
 	// TCP is the port of the transparent proxy, every outgoing TCP connection
-	// is sent to it.
+	// is sent to it, 0 leaves the TCP traffic of the machine alone.
 	TCP int
 
 	// UDP is the port of the transparent UDP relay, 0 leaves the UDP traffic
@@ -15,9 +15,10 @@ type Ports struct {
 
 	// DNS is the port of the DNS relay, 0 leaves the DNS traffic of the
 	// machine alone. It takes precedence over UDP for port 53.
+	//
+	// The queries the relay sends on are kept out of the redirection like the
+	// rest of the traffic of the proxy, by the sockets of the bypass package,
+	// so the queries a client sends to the server of the relay itself are
+	// relayed like the queries to any other server.
 	DNS int
-
-	// DNSHost is the IPv4 address of the upstream DNS server, nothing is
-	// redirected to it so the relay does not redirect its own queries.
-	DNSHost string
 }

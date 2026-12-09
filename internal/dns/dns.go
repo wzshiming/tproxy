@@ -5,6 +5,7 @@ package dns
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -16,6 +17,10 @@ const (
 	bufferSize  = 4096
 	timeout     = 10 * time.Second
 	maxInFlight = 256
+
+	// maxReadDelay is the longest the relay waits before it reads again after
+	// a failure.
+	maxReadDelay = time.Second
 )
 
 // Dialer opens the connection to the upstream server.
@@ -29,36 +34,49 @@ type Server struct {
 	// Upstream is the address of the DNS server, host:port.
 	Upstream string
 
-	// Dialer opens the connection to the upstream server, it has to mark the
-	// traffic of the proxy so the queries are not redirected back to the relay.
+	// Dialer opens the connection to the upstream server, it has to keep the
+	// traffic of the proxy out of the redirection, as a bypass.Dialer does, so
+	// the queries are not redirected back to the relay.
 	Dialer Dialer
 
 	// OverTCP forwards the queries over TCP instead of UDP, use it when the
-	// dialer goes through a proxy so the queries cannot be tampered with on
-	// the way.
+	// dialer goes through a proxy, which may not carry UDP at all.
 	OverTCP bool
 
 	// Logger reports the queries that could not be answered, it may be nil.
 	Logger *log.Logger
 }
 
-// Serve answers the queries received on pc until the context is done.
-func (r *Server) Serve(ctx context.Context, pc net.PacketConn) {
-	go func() {
-		<-ctx.Done()
-		pc.Close()
-	}()
+// Serve answers the queries received on pc until the context is done, it
+// returns nil then, and the error that closed pc otherwise.
+func (r *Server) Serve(ctx context.Context, pc net.PacketConn) error {
+	stop := context.AfterFunc(ctx, func() { pc.Close() })
+	defer stop()
 
 	tokens := make(chan struct{}, maxInFlight)
 	buf := make([]byte, bufferSize)
+	var delay time.Duration
 	for {
 		n, addr, err := pc.ReadFrom(buf)
 		if err != nil {
-			if ctx.Err() == nil {
-				r.logf("failed to read a DNS query: %v", err)
+			if ctx.Err() != nil {
+				return nil
 			}
-			return
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
+			// Anything else passes, the queries of the machine keep being
+			// redirected to this relay, giving up would leave them unanswered.
+			delay = min(max(2*delay, 5*time.Millisecond), maxReadDelay)
+			r.logf("failed to read a DNS query: %v, retrying in %s", err, delay)
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				return nil
+			}
+			continue
 		}
+		delay = 0
 
 		select {
 		case tokens <- struct{}{}:
@@ -80,7 +98,7 @@ func (r *Server) Serve(ctx context.Context, pc net.PacketConn) {
 				}
 				return
 			}
-			if _, err := pc.WriteTo(response, addr); err != nil && ctx.Err() == nil {
+			if _, err := pc.WriteTo(fit(query, response), addr); err != nil && ctx.Err() == nil {
 				r.logf("failed to answer a DNS query: %v", err)
 			}
 		}()
@@ -112,7 +130,9 @@ func (r *Server) exchangeUDP(ctx context.Context, query []byte) ([]byte, error) 
 		return nil, err
 	}
 
-	buf := make([]byte, bufferSize)
+	// One byte more than the client takes, so an answer that is too large is
+	// seen as such instead of being cut short by the read.
+	buf := make([]byte, udpSize(query)+1)
 	n, err := conn.Read(buf)
 	if err != nil {
 		return nil, err
@@ -155,18 +175,18 @@ func (r *Server) exchangeTCP(ctx context.Context, query []byte) ([]byte, error) 
 	return response, nil
 }
 
-// ParseAddr returns the IP of a DNS server and the address to reach it, the
-// port defaults to 53. The IP is needed to keep the relay from redirecting its
-// own queries.
-func ParseAddr(s string) (host string, addr string, err error) {
+// ParseAddr returns the address to reach a DNS server at, the port defaults to
+// 53. The server has to be given by its IP, its name could only be looked up
+// with the queries the relay answers.
+func ParseAddr(s string) (addr string, err error) {
 	host, port, splitErr := net.SplitHostPort(s)
 	if splitErr != nil {
 		host, port = s, "53"
 	}
 	if net.ParseIP(host) == nil {
-		return "", "", fmt.Errorf("the DNS server %q has to be an IP address", s)
+		return "", fmt.Errorf("the DNS server %q has to be an IP address", s)
 	}
-	return host, net.JoinHostPort(host, port), nil
+	return net.JoinHostPort(host, port), nil
 }
 
 func (r *Server) logf(format string, args ...any) {

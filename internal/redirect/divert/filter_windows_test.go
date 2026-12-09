@@ -39,55 +39,59 @@ func TestBypassExpr(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			got, err := bypassExpr(test.cidrs)
+			ranges, err := cidr.Merge(test.cidrs)
 			if err != nil {
-				t.Fatalf("bypassExpr: %v", err)
+				t.Fatalf("Merge: %v", err)
 			}
-			if got != test.want {
+			if got := bypassExpr("ip.DstAddr", ranges); got != test.want {
 				t.Fatalf("bypassExpr = %q, want %q", got, test.want)
 			}
 		})
 	}
-
-	if _, err := bypassExpr([]string{"not a cidr"}); err == nil {
-		t.Fatal("bypassExpr should have failed")
-	}
 }
 
 func TestFilter(t *testing.T) {
-	w := &Redirector{bypassCidrs: cidr.Whitelist(), bypassPorts: []int{67, 68, 5353}}
-
-	tcpOnly, err := w.filter(spec.Ports{TCP: 1080})
+	w := &Redirector{bypassPorts: []int{67, 68, 5353}}
+	bypass, err := cidr.Merge(cidr.Whitelist())
 	if err != nil {
-		t.Fatalf("filter: %v", err)
+		t.Fatalf("Merge: %v", err)
 	}
+
+	tcpOnly := w.filter(spec.Ports{TCP: 1080}, bypass)
 	if strings.Contains(tcpOnly, "udp") {
 		t.Fatalf("the filter should not mention udp without a dns relay:\n%s", tcpOnly)
 	}
-
-	withDNS, err := w.filter(spec.Ports{TCP: 1080, DNS: 1053, DNSHost: "8.8.8.8"})
-	if err != nil {
-		t.Fatalf("filter: %v", err)
+	if strings.Contains(tcpOnly, "inbound") {
+		t.Fatalf("the filter should not capture anything that comes in without a UDP relay:\n%s", tcpOnly)
 	}
+
+	withDNS := w.filter(spec.Ports{TCP: 1080, DNS: 1053}, bypass)
 	for _, want := range []string{"tcp.SrcPort == 1080", "udp.SrcPort == 1053", "udp.DstPort == 53"} {
 		if !strings.Contains(withDNS, want) {
 			t.Fatalf("the filter is missing %s:\n%s", want, withDNS)
 		}
 	}
-	// The upstream DNS server is left alone for TCP as well, not only for the
-	// queries of the relay.
-	if got := strings.Count(withDNS, "ip.DstAddr != 8.8.8.8"); got != 2 {
-		t.Fatalf("the filter excludes the dns host %d times, want 2:\n%s", got, withDNS)
+	// The queries of the relay leave from a port of the reserved range like
+	// the rest of the traffic of the proxy, no single server is left out of
+	// the redirection.
+	if strings.Contains(withDNS, "ip.DstAddr !=") {
+		t.Fatalf("the filter leaves a single address out of the redirection:\n%s", withDNS)
+	}
+	if got := strings.Count(withDNS, "udp.SrcPort < 40000 or udp.SrcPort > 44999"); got != 1 {
+		t.Fatalf("the filter lets the queries of the relay out %d times, want 1:\n%s", got, withDNS)
+	}
+	if strings.Contains(withDNS, "inbound") {
+		t.Fatalf("the filter should not capture anything that comes in without a UDP relay:\n%s", withDNS)
 	}
 
-	withUDP, err := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053, DNSHost: "8.8.8.8"})
-	if err != nil {
-		t.Fatalf("filter: %v", err)
-	}
+	withUDP := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, bypass)
 	for _, want := range []string{
 		"udp.SrcPort == 1053",
 		"udp.SrcPort == 1081",
 		"udp.DstPort != 67 and udp.DstPort != 68 and udp.DstPort != 5353",
+		// The datagrams of another machine are looked at, but for the ones
+		// the sockets of the proxy receive and the ones of a bypassed network.
+		"(inbound and (udp and (udp.DstPort < 40000 or udp.DstPort > 44999) and (ip.SrcAddr < 0.0.0.0 or ip.SrcAddr > 0.255.255.255) and ",
 	} {
 		if !strings.Contains(withUDP, want) {
 			t.Fatalf("the filter is missing %s:\n%s", want, withUDP)
@@ -96,6 +100,27 @@ func TestFilter(t *testing.T) {
 	// The whole UDP range covers the queries to port 53 as well.
 	if strings.Contains(withUDP, "udp.DstPort == 53") {
 		t.Fatalf("the filter still captures DNS on its own:\n%s", withUDP)
+	}
+
+	// Without a proxy for it the TCP traffic of the machine is left alone.
+	udpOnly := w.filter(spec.Ports{UDP: 1081}, bypass)
+	if strings.Contains(udpOnly, "tcp") {
+		t.Fatalf("the filter captures TCP without a proxy for it:\n%s", udpOnly)
+	}
+	for _, want := range []string{"udp.SrcPort == 1081", "(inbound and (udp and "} {
+		if !strings.Contains(udpOnly, want) {
+			t.Fatalf("the filter is missing %s:\n%s", want, udpOnly)
+		}
+	}
+
+	// Without the networks the filter names no address at all, the loop
+	// leaves their traffic alone itself.
+	plain := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, nil)
+	if strings.Contains(plain, "Addr") {
+		t.Fatalf("the filter without networks still names an address:\n%s", plain)
+	}
+	if want := "ip and !loopback and ((outbound and ("; !strings.HasPrefix(plain, want) {
+		t.Fatalf("the filter does not start with %q:\n%s", want, plain)
 	}
 }
 

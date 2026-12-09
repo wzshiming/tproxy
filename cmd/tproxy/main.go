@@ -1,5 +1,7 @@
-// Command tproxy sends the traffic of the whole machine through a proxy with a
-// single command and puts the system back the way it was when it stops.
+// Command tproxy captures the traffic of the whole machine with the packet
+// filter of the system, forwards every connection directly to the destination
+// it was meant for and logs it with -v, and puts the system back the way it
+// was when it stops.
 package main
 
 import (
@@ -25,9 +27,8 @@ var (
 
 func init() {
 	flag.StringVar(&opts.Listen, "l", "", "address the transparent proxy listens on")
-	flag.StringVar(&opts.Upstream, "p", "", "upstream proxy, socks5://host:port or http://host:port, empty connects directly")
-	flag.StringVar(&opts.DNS, "d", "", "upstream DNS server, enables the DNS relay, e.g. 8.8.8.8")
-	flag.BoolVar(&opts.UDP, "udp", false, "relay the UDP traffic as well, it needs a SOCKS5 upstream or none at all")
+	flag.StringVar(&opts.DNS, "d", "", "DNS server every DNS query of the machine is relayed to, e.g. 8.8.8.8")
+	flag.BoolVar(&opts.UDP, "udp", false, "relay the UDP traffic as well")
 	flag.Var(&bypassPort, "udp-bypass-port", "extra UDP port that is never redirected, may be repeated")
 	flag.Var(&bypass, "b", "extra IP or CIDR that is never redirected, may be repeated")
 	flag.BoolVar(&clean, "clean", false, "remove the rules left over by an earlier run and exit")
@@ -52,7 +53,10 @@ func run(logger *log.Logger) error {
 		return tproxy.Clean(opts)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// SIGHUP is sent when the terminal goes away. A process that died of it
+	// would leave its rules behind, and every connection of the machine would
+	// be redirected to a proxy that is gone.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
 	logger.Println("press Ctrl-C to stop and restore the system")

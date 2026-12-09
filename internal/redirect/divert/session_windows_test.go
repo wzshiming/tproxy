@@ -5,75 +5,185 @@ import (
 	"encoding/binary"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/windivert"
 )
 
-func TestRewrite(t *testing.T) {
-	defer redirected.reset()
+var (
+	testLocal  = [4]byte{192, 168, 1, 2}
+	testRemote = [4]byte{93, 184, 216, 34}
+)
 
-	session := &divertSession{snetPort: 1080}
-	client, server := [4]byte{192, 168, 1, 2}, [4]byte{93, 184, 216, 34}
-
-	packet := tcpPacket(client, server, 40000, 443)
+// captured rewrites a packet the way the loop does and returns what happens
+// to it, outbound says which way the packet was going.
+func captured(s *divertSession, packet []byte, outbound bool) (action, bool) {
 	addr := new(windivert.Address)
-	addr.SetOutbound(true)
-	if got := session.rewrite(packet, addr); got != actionReflect {
-		t.Fatalf("rewrite of a client packet = %v, want %v", got, actionReflect)
+	addr.SetOutbound(outbound)
+	got := s.rewrite(packet, addr, time.Now())
+	return got, addr.Outbound()
+}
+
+// expectReflected checks that an outbound packet is turned around into want.
+func expectReflected(t *testing.T, s *divertSession, packet, want []byte) {
+	t.Helper()
+	got, outbound := captured(s, packet, true)
+	if got != actionReflect {
+		t.Fatalf("rewrite = %v, want %v", got, actionReflect)
 	}
-	if want := tcpPacket(server, client, 40000, 1080); string(packet) != string(want) {
-		t.Fatalf("the client packet was not reflected to the proxy:\n%v\n%v", packet, want)
+	if !bytes.Equal(packet, want) {
+		t.Fatalf("the packet was not reflected the right way:\n%v\n%v", packet, want)
 	}
-	if addr.Outbound() {
+	if outbound {
 		t.Fatal("the reflected packet should be inbound")
 	}
+}
 
-	answer := tcpPacket(client, server, 1080, 40000)
-	if got := session.rewrite(answer, addr); got != actionReflect {
-		t.Fatalf("rewrite of an answer of the proxy = %v, want %v", got, actionReflect)
+// expectPassed checks that a packet is left the way it was captured.
+func expectPassed(t *testing.T, s *divertSession, packet []byte, outbound bool) {
+	t.Helper()
+	want := bytes.Clone(packet)
+	got, direction := captured(s, packet, outbound)
+	if got != actionPass {
+		t.Fatalf("rewrite = %v, want %v", got, actionPass)
 	}
-	if want := tcpPacket(server, client, 443, 40000); string(answer) != string(want) {
-		t.Fatalf("the answer of the proxy was not reflected to the client:\n%v\n%v", answer, want)
+	if !bytes.Equal(packet, want) {
+		t.Fatal("rewrite changed a packet it should pass")
 	}
+	if direction != outbound {
+		t.Fatal("rewrite changed the direction of a packet it should pass")
+	}
+}
 
-	unknown := tcpPacket(client, server, 1080, 40001)
-	if got := session.rewrite(unknown, addr); got != actionDrop {
+func TestRewrite(t *testing.T) {
+	defer redirected.reset()
+	session := &divertSession{snetPort: 1080}
+
+	// A client opens a connection, it is reflected to the proxy from its
+	// first packet on.
+	expectReflected(t, session,
+		tcpPacket(testLocal, testRemote, 50000, 443, tcpSYN),
+		tcpPacket(testRemote, testLocal, 50000, 1080, tcpSYN))
+	// The proxy answers, the client sees the address it asked for.
+	expectReflected(t, session,
+		tcpPacket(testLocal, testRemote, 1080, 50000, tcpSYN|tcpACK),
+		tcpPacket(testRemote, testLocal, 443, 50000, tcpSYN|tcpACK))
+	expectReflected(t, session,
+		tcpPacket(testLocal, testRemote, 50000, 443, tcpACK),
+		tcpPacket(testRemote, testLocal, 50000, 1080, tcpACK))
+
+	unknown := tcpPacket(testLocal, testRemote, 1080, 50001, tcpACK)
+	if got, _ := captured(session, unknown, true); got != actionDrop {
 		t.Fatalf("rewrite of an answer to a connection that was not redirected = %v, want %v", got, actionDrop)
 	}
+}
+
+// TestRewriteWhileReplaced checks the moment a loop is replaced, see
+// Redirector.Redirect. The two loops run at once then, the new one below the
+// old one: what the old one injects or lets through comes by the new one, and
+// the flows the old one opened go on with the new one when it is gone.
+func TestRewriteWhileReplaced(t *testing.T) {
+	defer redirected.reset()
+	old := &divertSession{snetPort: 1080}
+	replacement := &divertSession{snetPort: 1080, udpPort: 1081}
+
+	// The old loop opens a connection. The new loop does not capture what is
+	// reflected, the packets of a connection only match its filter on their
+	// way out.
+	expectReflected(t, old,
+		tcpPacket(testLocal, testRemote, 50000, 443, tcpSYN),
+		tcpPacket(testRemote, testLocal, 50000, 1080, tcpSYN))
+	expectReflected(t, old,
+		tcpPacket(testLocal, testRemote, 1080, 50000, tcpSYN|tcpACK),
+		tcpPacket(testRemote, testLocal, 443, 50000, tcpSYN|tcpACK))
+
+	// What the old loop lets through, the new one lets through as well.
+	for _, loop := range []*divertSession{old, replacement} {
+		expectPassed(t, loop, tcpPacket(testLocal, testRemote, 3389, 61000, tcpSYN|tcpACK), true)
+		expectPassed(t, loop, tcpPacket(testLocal, testRemote, 50001, 443, tcpACK), true)
+	}
+
+	// The old loop is gone, the connection goes on with the new one.
+	expectReflected(t, replacement,
+		tcpPacket(testLocal, testRemote, 50000, 443, tcpACK),
+		tcpPacket(testRemote, testLocal, 50000, 1080, tcpACK))
+	expectReflected(t, replacement,
+		tcpPacket(testLocal, testRemote, 1080, 50000, tcpACK),
+		tcpPacket(testRemote, testLocal, 443, 50000, tcpACK))
+
+	// The other way around the old loop relays the datagrams as well, and the
+	// new loop looks at the datagrams that come in. The ones the old loop
+	// reflects are among them, they must not be taken for the datagrams of
+	// another machine the flow of the client only answers.
+	old, replacement = replacement, &divertSession{udpPort: 1081}
+	expectReflected(t, old,
+		udpPacket(testLocal, testRemote, 50002, 443),
+		udpPacket(testRemote, testLocal, 50002, 1081))
+	expectPassed(t, replacement, udpPacket(testRemote, testLocal, 50002, 1081), false)
+	expectReflected(t, old,
+		udpPacket(testLocal, testRemote, 1081, 50002),
+		udpPacket(testRemote, testLocal, 443, 50002))
+	expectPassed(t, replacement, udpPacket(testRemote, testLocal, 443, 50002), false)
+
+	for _, loop := range []*divertSession{old, replacement} {
+		expectPassed(t, loop, udpPacket(testRemote, testLocal, 61000, 51820), false)
+		expectPassed(t, loop, udpPacket(testLocal, testRemote, 51820, 61000), true)
+	}
+
+	expectReflected(t, replacement,
+		udpPacket(testLocal, testRemote, 50002, 443),
+		udpPacket(testRemote, testLocal, 50002, 1081))
+	expectReflected(t, replacement,
+		udpPacket(testLocal, testRemote, 1081, 50002),
+		udpPacket(testRemote, testLocal, 443, 50002))
+}
+
+// TestRewriteLeavesInboundConnections checks that only the connections a
+// client of this machine opens are sent to the proxy. What the machine answers
+// to a connection another machine opened, and the packets of a connection that
+// is older than the redirection, have to leave the way they are, the other end
+// never asked for the proxy and would see its connection cut off.
+func TestRewriteLeavesInboundConnections(t *testing.T) {
+	defer redirected.reset()
+	session := &divertSession{snetPort: 1080}
+
+	// A server on port 3389 of this machine answers a client on the internet.
+	expectPassed(t, session, tcpPacket(testLocal, testRemote, 3389, 61000, tcpSYN|tcpACK), true)
+	expectPassed(t, session, tcpPacket(testLocal, testRemote, 3389, 61000, tcpACK), true)
+	expectPassed(t, session, tcpPacket(testLocal, testRemote, 3389, 61000, tcpFIN|tcpACK), true)
+	if _, _, ok := redirected.lookup(syscall.IPPROTO_TCP, testRemote[:], 3389); ok {
+		t.Fatal("the answer to an inbound connection was recorded as the flow of a client")
+	}
+
+	// A connection that was open before the redirection started.
+	expectPassed(t, session, tcpPacket(testLocal, testRemote, 50000, 443, tcpACK), true)
+
+	// The same port, used by a client for a connection of its own later on.
+	expectReflected(t, session,
+		tcpPacket(testLocal, testRemote, 50000, 443, tcpSYN),
+		tcpPacket(testRemote, testLocal, 50000, 1080, tcpSYN))
+	expectReflected(t, session,
+		tcpPacket(testLocal, testRemote, 50000, 443, tcpACK),
+		tcpPacket(testRemote, testLocal, 50000, 1080, tcpACK))
+	// A packet from that port to another port is not part of it.
+	expectPassed(t, session, tcpPacket(testLocal, testRemote, 50000, 8443, tcpACK), true)
 }
 
 func TestRewriteUDP(t *testing.T) {
 	defer redirected.reset()
 
 	session := &divertSession{dnsPort: 1053}
-	client, server := [4]byte{192, 168, 1, 2}, [4]byte{8, 8, 8, 8}
-	query := udpPacket(client, server, 53000, 53)
-	addr := new(windivert.Address)
-	addr.SetOutbound(true)
-	if got := session.rewrite(query, addr); got != actionReflect {
-		t.Fatalf("rewrite of a DNS query = %v, want %v", got, actionReflect)
-	}
-	if want := udpPacket(server, client, 53000, 1053); !bytes.Equal(query, want) {
-		t.Fatalf("the DNS query was not reflected to the relay:\n%v\n%v", query, want)
-	}
-
-	answer := udpPacket(client, server, 1053, 53000)
-	if got := session.rewrite(answer, addr); got != actionReflect {
-		t.Fatalf("rewrite of a DNS answer = %v, want %v", got, actionReflect)
-	}
-	if want := udpPacket(server, client, 53, 53000); !bytes.Equal(answer, want) {
-		t.Fatalf("the DNS answer was not reflected to the client:\n%v\n%v", answer, want)
-	}
+	server := [4]byte{8, 8, 8, 8}
+	expectReflected(t, session,
+		udpPacket(testLocal, server, 53000, 53),
+		udpPacket(server, testLocal, 53000, 1053))
+	expectReflected(t, session,
+		udpPacket(testLocal, server, 1053, 53000),
+		udpPacket(server, testLocal, 53, 53000))
 
 	withoutDNS := &divertSession{snetPort: 1080}
-	packet := udpPacket(client, server, 53001, 53)
-	want := append([]byte(nil), packet...)
-	if got := withoutDNS.rewrite(packet, addr); got != actionPass {
-		t.Fatalf("rewrite without a DNS relay = %v, want %v", got, actionPass)
-	}
-	if !bytes.Equal(packet, want) {
-		t.Fatal("a UDP packet was changed without a DNS relay")
-	}
+	expectPassed(t, withoutDNS, udpPacket(testLocal, server, 53001, 53), true)
 }
 
 // TestRewriteUDPRelay checks that the DNS relay keeps port 53 while everything
@@ -82,54 +192,136 @@ func TestRewriteUDPRelay(t *testing.T) {
 	defer redirected.reset()
 
 	session := &divertSession{snetPort: 1080, udpPort: 1081, dnsPort: 1053}
-	client, server := [4]byte{192, 168, 1, 2}, [4]byte{93, 184, 216, 34}
-	addr := new(windivert.Address)
-	addr.SetOutbound(true)
-
-	packet := udpPacket(client, server, 40000, 443)
-	if got := session.rewrite(packet, addr); got != actionReflect {
-		t.Fatalf("rewrite of a client datagram = %v, want %v", got, actionReflect)
-	}
-	if want := udpPacket(server, client, 40000, 1081); !bytes.Equal(packet, want) {
-		t.Fatalf("the datagram was not reflected to the UDP relay:\n%v\n%v", packet, want)
-	}
-
-	answer := udpPacket(client, server, 1081, 40000)
-	if got := session.rewrite(answer, addr); got != actionReflect {
-		t.Fatalf("rewrite of an answer of the UDP relay = %v, want %v", got, actionReflect)
-	}
-	if want := udpPacket(server, client, 443, 40000); !bytes.Equal(answer, want) {
-		t.Fatalf("the answer was not reflected to the client:\n%v\n%v", answer, want)
-	}
+	expectReflected(t, session,
+		udpPacket(testLocal, testRemote, 50000, 443),
+		udpPacket(testRemote, testLocal, 50000, 1081))
+	expectReflected(t, session,
+		udpPacket(testLocal, testRemote, 1081, 50000),
+		udpPacket(testRemote, testLocal, 443, 50000))
 
 	// The DNS relay still takes port 53 over the UDP relay.
-	query := udpPacket(client, server, 40001, 53)
-	if got := session.rewrite(query, addr); got != actionReflect {
-		t.Fatalf("rewrite of a DNS query = %v, want %v", got, actionReflect)
-	}
-	if want := udpPacket(server, client, 40001, 1053); !bytes.Equal(query, want) {
-		t.Fatalf("the DNS query was not reflected to the DNS relay:\n%v\n%v", query, want)
-	}
+	expectReflected(t, session,
+		udpPacket(testLocal, testRemote, 50001, 53),
+		udpPacket(testRemote, testLocal, 50001, 1053))
 
 	// Without a DNS relay port 53 belongs to the UDP relay.
 	noDNS := &divertSession{snetPort: 1080, udpPort: 1081}
-	plain := udpPacket(client, server, 40002, 53)
-	if got := noDNS.rewrite(plain, addr); got != actionReflect {
-		t.Fatalf("rewrite of a DNS query without a DNS relay = %v, want %v", got, actionReflect)
+	expectReflected(t, noDNS,
+		udpPacket(testLocal, testRemote, 50002, 53),
+		udpPacket(testRemote, testLocal, 50002, 1081))
+}
+
+// TestRewriteUDPSeveralPorts checks a socket that talks to two ports of one
+// address at once. Both flows reach the relay from the address of the
+// destination, they have to come from different ports there, and what the
+// relay answers has to go back to the one socket from the port it belongs to.
+func TestRewriteUDPSeveralPorts(t *testing.T) {
+	defer redirected.reset()
+	session := &divertSession{snetPort: 1080, udpPort: 1081}
+
+	expectReflected(t, session,
+		udpPacket(testLocal, testRemote, 50000, 3478),
+		udpPacket(testRemote, testLocal, 50000, 1081))
+
+	second := udpPacket(testLocal, testRemote, 50000, 3479)
+	if got, outbound := captured(session, second, true); got != actionReflect || outbound {
+		t.Fatalf("rewrite of the second flow = %v, outbound %v, want it reflected", got, outbound)
 	}
-	if want := udpPacket(server, client, 40002, 1081); !bytes.Equal(plain, want) {
-		t.Fatalf("the DNS query was not reflected to the UDP relay:\n%v\n%v", plain, want)
+	seen := binary.BigEndian.Uint16(second[20:22])
+	if seen == 50000 {
+		t.Fatal("the two flows reach the relay from the same address and port")
+	}
+	if want := udpPacket(testRemote, testLocal, seen, 1081); !bytes.Equal(second, want) {
+		t.Fatalf("the second flow was not reflected the right way:\n%v\n%v", second, want)
+	}
+
+	// The answers of the relay, to the address and the port it saw each flow
+	// come from.
+	expectReflected(t, session,
+		udpPacket(testLocal, testRemote, 1081, 50000),
+		udpPacket(testRemote, testLocal, 3478, 50000))
+	expectReflected(t, session,
+		udpPacket(testLocal, testRemote, 1081, seen),
+		udpPacket(testRemote, testLocal, 3479, 50000))
+
+	// The flows stay what they are, in whatever order the socket sends.
+	for range 2 {
+		expectReflected(t, session,
+			udpPacket(testLocal, testRemote, 50000, 3479),
+			udpPacket(testRemote, testLocal, seen, 1081))
+		expectReflected(t, session,
+			udpPacket(testLocal, testRemote, 50000, 3478),
+			udpPacket(testRemote, testLocal, 50000, 1081))
+	}
+	for port, want := range map[uint16]uint16{50000: 3478, seen: 3479} {
+		if got, client, ok := redirected.lookup(syscall.IPPROTO_UDP, testRemote[:], port); !ok || got != want || client != 50000 {
+			t.Fatalf("the flow from port %d was meant for port %d and sent from port %d, %v, want %d and 50000", port, got, client, ok, want)
+		}
+	}
+}
+
+// TestRewriteLeavesAnswersToReceivedDatagrams checks that what the machine
+// answers to a datagram another machine sent is not taken for the flow of a
+// client, a server on this machine would answer from the socket of the relay
+// otherwise, and its client would not know the answer.
+func TestRewriteLeavesAnswersToReceivedDatagrams(t *testing.T) {
+	defer redirected.reset()
+	session := &divertSession{snetPort: 1080, udpPort: 1081}
+
+	// A client on the internet talks to a server on port 51820 of this machine.
+	expectPassed(t, session, udpPacket(testRemote, testLocal, 61000, 51820), false)
+	expectPassed(t, session, udpPacket(testLocal, testRemote, 51820, 61000), true)
+	expectPassed(t, session, udpPacket(testLocal, testRemote, 51820, 61000), true)
+
+	// What the same socket sends to anyone else is the flow of a client.
+	expectReflected(t, session,
+		udpPacket(testLocal, testRemote, 51820, 61001),
+		udpPacket(testRemote, testLocal, 51820, 1081))
+
+	// The flow a client opened stays redirected when its destination sends a
+	// datagram straight to its port.
+	expectReflected(t, session,
+		udpPacket(testLocal, testRemote, 50000, 443),
+		udpPacket(testRemote, testLocal, 50000, 1081))
+	expectPassed(t, session, udpPacket(testRemote, testLocal, 443, 50000), false)
+	expectReflected(t, session,
+		udpPacket(testLocal, testRemote, 50000, 443),
+		udpPacket(testRemote, testLocal, 50000, 1081))
+}
+
+// TestRewriteBypass checks the networks the loop leaves alone itself, when
+// they did not fit into the filter of the handle.
+func TestRewriteBypass(t *testing.T) {
+	defer redirected.reset()
+
+	bypass, err := cidr.Merge([]string{"93.184.216.0/24"})
+	if err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	session := &divertSession{snetPort: 1080, udpPort: 1081, bypass: bypass}
+	other := [4]byte{1, 2, 3, 4}
+
+	expectPassed(t, session, tcpPacket(testLocal, testRemote, 50000, 443, tcpSYN), true)
+	expectPassed(t, session, udpPacket(testLocal, testRemote, 50000, 443), true)
+	expectReflected(t, session,
+		tcpPacket(testLocal, other, 50000, 443, tcpSYN),
+		tcpPacket(other, testLocal, 50000, 1080, tcpSYN))
+
+	// A datagram from a bypassed network is none of the business of the table.
+	expectPassed(t, session, udpPacket(testRemote, testLocal, 61000, 51820), false)
+	if redirected.answersReceived(testRemote[:], 61000, 51820, time.Now()) {
+		t.Fatal("a datagram from a bypassed network was recorded")
 	}
 }
 
 func TestRewritePassesMalformedAndUnsupportedPackets(t *testing.T) {
 	session := &divertSession{snetPort: 1080, dnsPort: 1053}
-	tcp := tcpPacket([4]byte{1, 2, 3, 4}, [4]byte{5, 6, 7, 8}, 1234, 80)
-	unsupported := append([]byte(nil), tcp...)
+	tcp := tcpPacket([4]byte{1, 2, 3, 4}, [4]byte{5, 6, 7, 8}, 1234, 80, tcpSYN)
+	unsupported := bytes.Clone(tcp)
 	unsupported[9] = 1
-	badHeader := append([]byte(nil), tcp...)
+	badHeader := bytes.Clone(tcp)
 	badHeader[0] = 4<<4 | 4
-	truncatedOptions := append([]byte(nil), tcp[:24]...)
+	truncatedOptions := bytes.Clone(tcp[:24])
 	truncatedOptions[0] = 4<<4 | 6
 
 	for _, test := range []struct {
@@ -141,28 +333,18 @@ func TestRewritePassesMalformedAndUnsupportedPackets(t *testing.T) {
 		{name: "IPv6", packet: append([]byte{6 << 4}, make([]byte, 39)...)},
 		{name: "short header length", packet: badHeader},
 		{name: "truncated options", packet: truncatedOptions},
+		{name: "truncated TCP header", packet: tcp[:32]},
 		{name: "unsupported protocol", packet: unsupported},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			want := append([]byte(nil), test.packet...)
-			addr := new(windivert.Address)
-			addr.SetOutbound(true)
-			if got := session.rewrite(test.packet, addr); got != actionPass {
-				t.Fatalf("rewrite = %v, want %v", got, actionPass)
-			}
-			if !bytes.Equal(test.packet, want) {
-				t.Fatal("rewrite changed a packet it should pass")
-			}
-			if !addr.Outbound() {
-				t.Fatal("rewrite changed the direction of a packet it should pass")
-			}
+			expectPassed(t, session, test.packet, true)
 		})
 	}
 }
 
-// tcpPacket builds the header of an IPv4 TCP packet, the fields the rewriting
-// does not touch are left at zero.
-func tcpPacket(src, dst [4]byte, srcPort, dstPort uint16) []byte {
+// tcpPacket builds the headers of an IPv4 TCP packet, the fields the rewriting
+// does not look at are left at zero.
+func tcpPacket(src, dst [4]byte, srcPort, dstPort uint16, flags uint8) []byte {
 	packet := make([]byte, 40)
 	packet[0] = 4<<4 | 5
 	packet[9] = syscall.IPPROTO_TCP
@@ -170,6 +352,7 @@ func tcpPacket(src, dst [4]byte, srcPort, dstPort uint16) []byte {
 	copy(packet[16:20], dst[:])
 	binary.BigEndian.PutUint16(packet[20:22], srcPort)
 	binary.BigEndian.PutUint16(packet[22:24], dstPort)
+	packet[33] = flags
 	return packet
 }
 
