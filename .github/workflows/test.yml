@@ -31,18 +31,6 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      # WinDivert redirects the traffic on Windows, the driver next to the
-      # library is installed on demand by the first handle.
-      - name: Install WinDivert
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $version = '2.2.2'
-          $url = "https://github.com/basil00/WinDivert/releases/download/v$version/WinDivert-$version-A.zip"
-          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\WinDivert.zip"
-          Expand-Archive -Path "$env:RUNNER_TEMP\WinDivert.zip" -DestinationPath "$env:RUNNER_TEMP\WinDivert"
-          "$env:RUNNER_TEMP\WinDivert\WinDivert-$version-A\x64" >> $env:GITHUB_PATH
-
       # A redirected connection arrives as inbound traffic coming from the
       # address of the destination, the firewall of the runner would drop it.
       - name: Disable the firewall

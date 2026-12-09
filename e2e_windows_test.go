@@ -12,7 +12,8 @@ import (
 	"time"
 
 	"github.com/wzshiming/tproxy"
-	"github.com/wzshiming/tproxy/internal/windivert"
+	"github.com/wzshiming/windivert"
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -89,11 +90,11 @@ func TestE2EInbound(t *testing.T) {
 	leaving := openTap(t, fmt.Sprintf(
 		"outbound and ip.DstAddr == %s and (tcp.SrcPort == %d or udp.SrcPort == %d or udp.DstPort == %d)",
 		testDestination, tcpPort, udpPort, inboundProbePort), -1000)
-	arriving, err := windivert.OpenAt("false", 1000)
+	arriving, err := windivert.Open("false", windivert.LayerNetwork, 1000, 0)
 	if err != nil {
 		t.Fatalf("failed to open the handle that injects: %v", err)
 	}
-	t.Cleanup(func() { windivert.Close(arriving) })
+	t.Cleanup(func() { arriving.Close() })
 
 	// A datagram to the client shows the address this machine has on the way
 	// to it, and the interface what the client sends arrives on.
@@ -113,10 +114,10 @@ func TestE2EInbound(t *testing.T) {
 		t.Helper()
 		addr := probed.addr
 		addr.SetOutbound(false)
-		if err := windivert.CalcChecksums(packet, &addr); err != nil {
+		if err := windivert.HelperCalcChecksums(packet, &addr, 0); err != nil {
 			t.Fatalf("failed to calculate the checksums: %v", err)
 		}
-		if err := windivert.Send(arriving, packet, &addr); err != nil {
+		if _, err := arriving.Send(packet, &addr); err != nil {
 			t.Fatalf("failed to inject a packet of the client: %v", err)
 		}
 	}
@@ -239,7 +240,7 @@ type tapped struct {
 
 func openTap(t *testing.T, filter string, priority int16) *tap {
 	t.Helper()
-	handle, err := windivert.OpenAt(filter, priority)
+	handle, err := windivert.Open(filter, windivert.LayerNetwork, priority, 0)
 	if err != nil {
 		t.Fatalf("failed to open a handle below the one of the proxy: %v", err)
 	}
@@ -248,11 +249,11 @@ func openTap(t *testing.T, filter string, priority int16) *tap {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		buf := make([]byte, windivert.MaxPacketSize)
+		buf := make([]byte, windivert.MTUMax)
 		for {
 			var addr windivert.Address
-			n, err := windivert.Recv(handle, buf, &addr)
-			if errors.Is(err, windivert.ErrInsufficientBuffer) {
+			n, err := handle.Recv(buf, &addr)
+			if errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) {
 				continue
 			}
 			if err != nil {
@@ -265,9 +266,9 @@ func openTap(t *testing.T, filter string, priority int16) *tap {
 		}
 	}()
 	t.Cleanup(func() {
-		windivert.Shutdown(handle)
+		handle.Shutdown(windivert.ShutdownBoth)
 		<-done
-		windivert.Close(handle)
+		handle.Close()
 	})
 	return tp
 }

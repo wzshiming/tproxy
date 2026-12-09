@@ -9,18 +9,15 @@ import (
 	"time"
 
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
-	"github.com/wzshiming/tproxy/internal/windivert"
 )
 
 // TestOpenWithManyNetworks opens a handle with more bypassed networks than fit
 // into a filter of the driver, it has to open either way. The test says which
 // way it went, the limit is the one of the driver that is installed.
 func TestOpenWithManyNetworks(t *testing.T) {
-	probe, err := windivert.Open("false")
-	if err != nil {
+	if err := CheckPrivileges(); err != nil {
 		t.Skipf("skipping, %v", err)
 	}
-	_ = windivert.Close(probe)
 
 	// Single addresses with a gap between each of them, they cannot be merged.
 	const networks = 2000
@@ -29,12 +26,12 @@ func TestOpenWithManyNetworks(t *testing.T) {
 		w.bypassCidrs = append(w.bypassCidrs, fmt.Sprintf("11.0.%d.%d/32", i/128, i%128*2))
 	}
 
-	handle, bypass, err := w.open(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, windivert.DefaultPriority)
+	handle, bypass, err := w.open(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, defaultPriority)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
 	// Nothing reads the handle, it must not hold on to the traffic of the machine.
-	_ = windivert.Close(handle)
+	_ = handle.Close()
 
 	switch len(bypass) {
 	case 0:
@@ -50,11 +47,9 @@ func TestOpenWithManyNetworks(t *testing.T) {
 // on a handle right below it, that the loop it replaces is stopped, and that
 // the flows that were redirected are still known afterwards.
 func TestRedirectReplacesTheLoop(t *testing.T) {
-	probe, err := windivert.Open("false")
-	if err != nil {
+	if err := CheckPrivileges(); err != nil {
 		t.Skipf("skipping, %v", err)
 	}
-	_ = windivert.Close(probe)
 
 	// Only the traffic to an address nothing is sent to is captured, the
 	// traffic of the machine keeps flowing while the test runs.
@@ -69,7 +64,7 @@ func TestRedirectReplacesTheLoop(t *testing.T) {
 		t.Fatalf("Redirect: %v", err)
 	}
 	first := w.session
-	if first == nil || first.priority != windivert.DefaultPriority {
+	if first == nil || first.priority != defaultPriority {
 		t.Fatalf("the first loop runs on %+v, want a handle of the default priority", first)
 	}
 	redirected.open(syscall.IPPROTO_TCP, destination, 50000, 443, time.Now())
@@ -93,12 +88,12 @@ func TestRedirectReplacesTheLoop(t *testing.T) {
 
 	// No handle fits below the last one, the loop is stopped before the next
 	// one starts then.
-	second.priority = windivert.LowestPriority
+	second.priority = lowestPriority
 	if err := w.Redirect(spec.Ports{UDP: 1081}); err != nil {
 		t.Fatalf("the third Redirect: %v", err)
 	}
 	third := w.session
-	if third == second || third.priority != windivert.DefaultPriority {
+	if third == second || third.priority != defaultPriority {
 		t.Fatalf("the third loop runs with priority %d, want the default again", third.priority)
 	}
 	if !stopped(second) {

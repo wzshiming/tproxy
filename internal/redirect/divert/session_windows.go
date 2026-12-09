@@ -9,13 +9,14 @@ import (
 	"time"
 
 	"github.com/wzshiming/tproxy/internal/cidr"
-	"github.com/wzshiming/tproxy/internal/windivert"
+	"github.com/wzshiming/windivert"
+	"golang.org/x/sys/windows"
 )
 
 // divertSession is a single run of the reflection loop, it owns the WinDivert
 // handle that feeds it.
 type divertSession struct {
-	handle windivert.Handle
+	handle *windivert.Handle
 	// priority is the priority of the handle, the loop that replaces this one
 	// starts right below it, see Redirector.Redirect.
 	priority int16
@@ -37,7 +38,7 @@ type divertSession struct {
 func (s *divertSession) close() {
 	s.mut.Lock()
 	if !s.closed {
-		_ = windivert.Shutdown(s.handle)
+		_ = s.handle.Shutdown(windivert.ShutdownBoth)
 	}
 	s.mut.Unlock()
 
@@ -53,18 +54,18 @@ func (s *divertSession) closeHandle() {
 		return
 	}
 	s.closed = true
-	_ = windivert.Close(s.handle)
+	_ = s.handle.Close()
 }
 
 func (s *divertSession) serve() {
 	defer s.wg.Done()
 
-	packet := make([]byte, windivert.MaxPacketSize)
+	packet := make([]byte, windivert.MTUMax)
 	addr := new(windivert.Address)
 	for {
-		n, err := windivert.Recv(s.handle, packet, addr)
+		n, err := s.handle.Recv(packet, addr)
 		if err != nil {
-			if errors.Is(err, windivert.ErrInsufficientBuffer) {
+			if errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) {
 				continue
 			}
 			// The handle was shut down, or it broke down, either way it has to
@@ -77,11 +78,11 @@ func (s *divertSession) serve() {
 		case actionDrop:
 			continue
 		case actionReflect:
-			if err := windivert.CalcChecksums(packet[:n], addr); err != nil {
+			if err := windivert.HelperCalcChecksums(packet[:n], addr, 0); err != nil {
 				continue
 			}
 		}
-		_ = windivert.Send(s.handle, packet[:n], addr)
+		_, _ = s.handle.Send(packet[:n], addr)
 	}
 }
 
