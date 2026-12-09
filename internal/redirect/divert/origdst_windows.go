@@ -29,6 +29,8 @@ func (w *Redirector) OriginalPacketDestination(local, remote *net.UDPAddr) (*net
 
 // originalDestination looks the port up in the table the reflection fills, the
 // redirection keeps the address of the destination as the address of the client.
+// A connection that is not in the table was not redirected, it was made to
+// the proxy itself.
 func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 	ra, ok := conn.RemoteAddr().(*net.TCPAddr)
 	if !ok {

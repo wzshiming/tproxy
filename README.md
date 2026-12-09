@@ -1,8 +1,10 @@
 # tproxy
 
-Transparent proxy for the whole machine. One command sends every TCP connection
-(and optionally every UDP datagram and DNS query) of the host through a proxy,
-stopping it puts the system back the way it was.
+Transparent proxy for the whole machine. It captures every TCP connection (and
+optionally every UDP datagram and DNS query) of the host with the packet filter
+of the system and forwards each one to the destination it was meant for,
+directly or through a dialer of your own. Stopping it puts the system back the
+way it was.
 
 Supports macOS (pf), Linux (iptables) and Windows (WinDivert).
 
@@ -23,38 +25,30 @@ so the firewall has to let `tproxy.exe` accept incoming connections.
 Changing the network rules needs root privileges, on Windows the command has
 to run as Administrator.
 
+The command captures the traffic and forwards every flow straight to its
+destination, `-v` logs where each one goes.
+
 ```shell
-# Send everything through a SOCKS5 proxy, Ctrl-C restores the system
-sudo tproxy -p socks5://127.0.0.1:1080
+# Capture everything and forward it directly, Ctrl-C restores the system
+sudo tproxy -v
 
-# The same with a HTTP proxy and a DNS relay
-sudo tproxy -p http://127.0.0.1:8080 -d 8.8.8.8
+# Answer every DNS query of the machine from one server
+sudo tproxy -d 8.8.8.8
 
-# Send the UDP traffic through the proxy as well, macOS and Windows only
-sudo tproxy -p socks5://127.0.0.1:1080 -udp
+# Capture the UDP traffic as well, macOS and Windows only
+sudo tproxy -udp
 
-# Keep some destinations out of the proxy
-sudo tproxy -p socks5://127.0.0.1:1080 -b 1.2.3.0/24 -b 5.6.7.8
+# Keep some destinations out of it
+sudo tproxy -b 1.2.3.0/24 -b 5.6.7.8
 
 # Remove the rules of a run that did not shut down cleanly
 sudo tproxy -clean
 ```
 
-Only the traffic of `tproxy` itself is kept out of the redirection. When the
-upstream is a proxy client that runs on the same machine, `127.0.0.1:1080` in
-the examples above, the connections that client opens to its own server are
-redirected like everything else, and they would come back to it in a loop.
-Bypass the address of that server:
-
-```shell
-sudo tproxy -p socks5://127.0.0.1:1080 -b 203.0.113.10
-```
-
 | Flag     | Description                                                             |
 | -------- | ----------------------------------------------------------------------- |
-| `-p`     | Upstream proxy, `socks5://host:port` or `http://host:port`, credentials may be given as `socks5://user:password@host:port`. The port defaults to `1080` and `80`, a HTTP proxy is spoken to in the clear, `https://` is not supported. Empty connects directly |
-| `-d`     | Upstream DNS server, e.g. `8.8.8.8` or `8.8.8.8:53`, enables the DNS relay |
-| `-udp`   | Relay the UDP traffic as well, it needs a SOCKS5 upstream or none at all |
+| `-d`     | DNS server every DNS query of the machine is relayed to, e.g. `8.8.8.8` or `8.8.8.8:53` |
+| `-udp`   | Relay the UDP traffic as well                                           |
 | `-udp-bypass-port` | Extra UDP port that is never redirected, may be repeated or comma separated |
 | `-b`     | Extra IP or CIDR that is never redirected, may be repeated or comma separated |
 | `-l`     | Address the transparent proxy listens on, `127.0.0.1:0` by default, `0.0.0.0:0` on Windows. Useful to pick the port, the traffic is redirected to `127.0.0.1` and to the address of the machine on Windows, so another address is refused |
@@ -64,13 +58,45 @@ sudo tproxy -p socks5://127.0.0.1:1080 -b 203.0.113.10
 Reserved ranges such as `10.0.0.0/8`, `127.0.0.0/8` or `192.168.0.0/16` are
 never redirected.
 
+## As a library
+
+Where the captured traffic goes is up to a `Dialer`, the command only uses the
+default one. `tproxy.Run` hands it the address every flow was meant for:
+
+```go
+err := tproxy.Run(ctx, tproxy.Options{
+	// Called with "tcp" for a connection and with "udp" for the datagrams of
+	// a UDP flow, the address is the IP and the port the client asked for.
+	// Nil forwards directly.
+	Dialer: dialer,
+	UDP:    true,
+})
+```
+
+Whatever the dialer does, the sockets it opens have to stay out of the
+redirection, or they are captured in turn and the flow is forwarded to itself.
+Package `bypass` opens such sockets, a dialer that sends the traffic through a
+proxy has to reach that proxy through one of them:
+
+```go
+direct := bypass.NewDialer()       // DialContext, for connections
+packets := bypass.NewListenConfig() // ListenPacket, for packet sockets
+```
+
+Nothing else is exempt. A proxy client that runs on the same machine as a
+process of its own is captured like every other program, bypass the address of
+its server with `Options.Bypass`.
+
+## DNS
+
 When a DNS server is given, UDP queries to port 53 are answered by a local
-relay. The relay forwards them over TCP through the upstream proxy, or over UDP
-when no proxy is used. The queries to the DNS server itself are relayed like
-the queries to any other server, the machine may well be configured with the
-very server the relay forwards to. An answer that is larger than what the
-client takes over UDP is truncated, the client asks again over TCP and that
-connection goes through the proxy like any other.
+relay, whichever server they were sent to. The relay forwards them over UDP
+when the traffic is forwarded directly, and over TCP through the `Dialer`
+otherwise. The queries to the DNS server itself are relayed like the queries to
+any other server, the machine may well be configured with the very server the
+relay forwards to. An answer that is larger than what the client takes over UDP
+is truncated, the client asks again over TCP and that connection is captured
+like any other.
 
 The reserved ranges are bypassed for DNS as well, the queries to a resolver on
 the local network, a home router at `192.168.1.1` or a stub at `127.0.0.53`, are
@@ -78,10 +104,9 @@ not relayed.
 
 ## UDP
 
-`-udp` sends the UDP traffic of the machine through the proxy too, it is off by
-default. A SOCKS5 proxy carries the datagrams in a UDP association, RFC 1928,
-and a HTTP proxy cannot carry them at all, so `-udp` is refused together with a
-HTTP upstream. Without an upstream the datagrams leave the machine directly.
+`-udp` captures the UDP traffic of the machine too, it is off by default. Every
+flow, the datagrams one socket sends to one destination, is forwarded through a
+connection of its own, `Dialer` is asked for it with the `udp` network.
 
 | Platform | UDP |
 | -------- | --- |
@@ -93,9 +118,8 @@ The ports a machine needs to find its way around the local network are never
 redirected, `67` and `68` (DHCP), `137` and `138` (NetBIOS), `1900` (SSDP) and
 `5353` (mDNS). Add more with `-udp-bypass-port`.
 
-On Windows this also captures QUIC, the UDP traffic to port `443`, so browsers
-send their QUIC connections through the proxy as well. Bypass port `443` when
-that is not wanted.
+This also captures QUIC, the UDP traffic to port `443`. Bypass port `443` when
+the dialer cannot carry UDP, browsers fall back to TCP then.
 
 ## How it works
 
@@ -104,11 +128,16 @@ pushed to it by the packet filter of the operating system. The connection keeps
 the address the client asked for, so the proxy can read it back and connect to
 the real destination.
 
-The traffic the proxy creates on behalf of a client is marked, `SO_MARK` on
-Linux and the `TOS` field on macOS, and the rules let marked traffic out
-untouched. Without that mark the proxy would redirect its own connections back
-to itself. Windows has no such mark, there the proxy binds its own connections
-to a local port of a reserved range instead.
+The sockets of the `bypass` package are told apart from the rest, `SO_MARK` on
+Linux and the `TOS` field on macOS, and the rules let their traffic out
+untouched. Without that the proxy would redirect its own connections back to
+itself. Windows has no such mark, there the sockets are bound to a local port
+of a reserved range instead, `40000` to `44999`.
+
+Only the flows the programs of this machine open are captured. What the machine
+answers to a connection another machine opened, a server it runs for one, leaves
+the way it is, and so does a connection that was open before the redirection
+started.
 
 - **macOS**: all rules live in the `tproxy` anchor, only the two hooks of that
   anchor are added to the main ruleset, so the rules the system installed at
@@ -128,15 +157,19 @@ to a local port of a reserved range instead.
   destination are swapped and they are injected back into the inbound path of
   the machine where the proxy receives them. The address of the original
   destination stays the address of the connection, only the port is looked up
-  again, and a connection that was not redirected is refused. Closing the handle
-  puts the traffic back on its normal path.
+  again, and a connection that was not redirected is refused. The bypassed
+  networks are part of the WinDivert filter, a list that is too long for it is
+  matched by `tproxy` itself instead. Closing the handle puts the traffic back
+  on its normal path.
 
 ## Limitations
 
 - Needs root privileges.
 - UDP is not redirected on Linux yet.
 - Only IPv4 is redirected. On a network with IPv6 the connections to a
-  destination that has an IPv6 address do not go through the proxy.
+  destination that has an IPv6 address are not captured.
+- On macOS with `-udp`, what a UDP server on the machine answers to a client
+  on the internet is captured like the flow of a local program.
 - The rules are only removed when `tproxy` is stopped with Ctrl-C, `SIGTERM` or
   `SIGHUP`. A process that is killed leaves them behind and every connection of
   the machine is refused until `tproxy -clean` has run, or `tproxy` runs again.

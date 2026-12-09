@@ -24,7 +24,7 @@ type Dialer interface {
 // the client originally asked for.
 type Server struct {
 	// Dialer opens the connection to the original destination, it has to keep
-	// the traffic of the proxy out of the redirection, as *dialer.Dialer does.
+	// the traffic of the proxy out of the redirection, as a bypass.Dialer does.
 	Dialer Dialer
 
 	// OriginalDestination reports the address a redirected connection was

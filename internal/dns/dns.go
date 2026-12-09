@@ -34,13 +34,13 @@ type Server struct {
 	// Upstream is the address of the DNS server, host:port.
 	Upstream string
 
-	// Dialer opens the connection to the upstream server, it has to mark the
-	// traffic of the proxy so the queries are not redirected back to the relay.
+	// Dialer opens the connection to the upstream server, it has to keep the
+	// traffic of the proxy out of the redirection, as a bypass.Dialer does, so
+	// the queries are not redirected back to the relay.
 	Dialer Dialer
 
 	// OverTCP forwards the queries over TCP instead of UDP, use it when the
-	// dialer goes through a proxy so the queries cannot be tampered with on
-	// the way.
+	// dialer goes through a proxy, which may not carry UDP at all.
 	OverTCP bool
 
 	// Logger reports the queries that could not be answered, it may be nil.

@@ -40,7 +40,7 @@ const (
 // the client originally asked for.
 type PacketServer struct {
 	// Dialer opens the connection to the original destination, it has to keep
-	// the traffic of the proxy out of the redirection, as *dialer.Dialer does.
+	// the traffic of the proxy out of the redirection, as a bypass.Dialer does.
 	// The connection carries datagrams, one write is one datagram.
 	Dialer Dialer
 
@@ -73,8 +73,8 @@ type packetKey struct {
 }
 
 // packetSession is one flow of a client. It is in the table of the server
-// before its connection is open, opening one may take a handshake with the
-// upstream proxy and the datagrams of every other flow must not wait for it.
+// before its connection is open, opening one may take a handshake with a proxy
+// behind the dialer and the datagrams of every other flow must not wait for it.
 type packetSession struct {
 	key    packetKey
 	client *net.UDPAddr

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wzshiming/tproxy/internal/dialer"
+	"github.com/wzshiming/tproxy/bypass"
 )
 
 // TestRedirect checks that a connection to an address that is not bypassed
@@ -105,7 +105,7 @@ func TestDialerBypass(t *testing.T) {
 		t.Fatalf("Redirect: %v", err)
 	}
 
-	d := &dialer.Dialer{
+	d := &bypass.Dialer{
 		Timeout: 5 * time.Second,
 	}
 	// Nothing listens on this address, a connection of the proxy has to fail

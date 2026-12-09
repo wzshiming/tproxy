@@ -51,7 +51,9 @@ func TestAnchorRuleset(t *testing.T) {
 		"table <BYPASS_SNET>",
 		"rdr on $lo inet proto tcp from any to any port 1:65535 -> 127.0.0.1 port 1080",
 		"pass out quick on $dev inet proto { tcp, udp } from any to any tos 0x2e",
-		"pass out on $dev route-to $lo inet proto tcp from any to any port 1:65535 keep state",
+		// Only the packet that opens a connection is redirected, an answer to
+		// a connection another machine opened is not.
+		"pass out on $dev route-to $lo inet proto tcp from any to any port 1:65535 flags S/SA keep state",
 	} {
 		if !strings.Contains(tcpOnly, want) {
 			t.Errorf("the TCP ruleset is missing %q:\n%s", want, tcpOnly)

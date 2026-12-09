@@ -52,7 +52,13 @@ func (pf *Redirector) anchorRuleset(ports spec.Ports) string {
 
 	// Everything else is sent to the loopback interface where the rdr rules
 	// above pick it up.
-	fmt.Fprintf(buf, "pass out on $dev route-to $lo inet proto tcp from any to any port 1:65535 keep state\n")
+	//
+	// Only the packet that opens a connection starts a redirection, the rest
+	// of the connection follows the state it creates. What the machine answers
+	// to a connection another machine opened, and the packets of a connection
+	// that is older than these rules, match no state and leave the way they
+	// are, sending them to the proxy would cut the connection off.
+	fmt.Fprintf(buf, "pass out on $dev route-to $lo inet proto tcp from any to any port 1:65535 flags S/SA keep state\n")
 	switch {
 	case ports.UDP != 0:
 		// The whole UDP range covers the DNS relay as well.

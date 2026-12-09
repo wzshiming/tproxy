@@ -66,7 +66,7 @@ func (r *Redirector) Redirect(ports spec.Ports) error {
 	_ = iptables(rule([]string{"-t", "nat", "-A", chainName}, []string{"-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"})...)
 
 	rules := r.bypassRules()
-	// The proxy marks its own traffic, without this rule its upstream
+	// The proxy marks its own traffic, without this rule its outgoing
 	// connections would be redirected to the proxy again.
 	rules = append(rules, []string{"-m", "mark", "--mark", fmt.Sprintf("0x%x", mark.SocketMark), "-j", "RETURN"})
 	if ports.DNS != 0 {

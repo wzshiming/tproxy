@@ -17,8 +17,8 @@ type Ports struct {
 	// machine alone. It takes precedence over UDP for port 53.
 	//
 	// The queries the relay sends on are kept out of the redirection like the
-	// rest of the traffic of the proxy, by the mark of the dialer package, so
-	// the queries a client sends to the upstream server itself are relayed
-	// like the queries to any other server.
+	// rest of the traffic of the proxy, by the sockets of the bypass package,
+	// so the queries a client sends to the server of the relay itself are
+	// relayed like the queries to any other server.
 	DNS int
 }

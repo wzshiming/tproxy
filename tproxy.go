@@ -1,5 +1,10 @@
-// Package tproxy sends the traffic of the whole machine through a proxy and
-// puts the system back the way it was when it stops.
+// Package tproxy captures the traffic of the whole machine with the packet
+// filter of the system and forwards every flow to the destination it was meant
+// for, through a Dialer of the caller or directly, and puts the system back the
+// way it was when it stops.
+//
+// The connections the forwarding itself opens have to stay out of the
+// redirection, package bypass opens them.
 package tproxy
 
 import (
@@ -7,19 +12,22 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"net/url"
 	"time"
 
-	"github.com/wzshiming/tproxy/internal/dialer"
+	"github.com/wzshiming/tproxy/bypass"
 	"github.com/wzshiming/tproxy/internal/dns"
-	"github.com/wzshiming/tproxy/internal/proxy"
 	"github.com/wzshiming/tproxy/internal/redirect"
 	"github.com/wzshiming/tproxy/internal/relay"
 )
 
-// dialTimeout is the longest a connection to the original destination, or to
-// the upstream proxy, may take to be established.
+// dialTimeout is the longest a connection to the original destination may take
+// to be established when the traffic is forwarded directly.
 const dialTimeout = 30 * time.Second
+
+// Dialer opens the connection to the destination of a captured flow.
+type Dialer interface {
+	DialContext(ctx context.Context, network, address string) (net.Conn, error)
+}
 
 // Options configures Run and Clean.
 type Options struct {
@@ -27,16 +35,26 @@ type Options struct {
 	// default of the platform, see redirect.ListenAddr.
 	Listen string
 
-	// Upstream is the proxy every connection is forwarded to,
-	// socks5://host:port or http://host:port, empty connects directly.
-	Upstream string
+	// Dialer opens the connection to the destination of every captured flow,
+	// the address is the IP address and the port the client asked for. The
+	// network is "tcp" for a connection and "udp" for the datagrams of the UDP
+	// relay, a "udp" connection carries one datagram per Write and per Read.
+	//
+	// The sockets it opens have to stay out of the redirection, or they are
+	// captured in turn and the flow is forwarded to itself. Package bypass
+	// opens such sockets, a Dialer that goes through a proxy has to reach the
+	// proxy through one of them.
+	//
+	// Nil forwards every flow directly, through a bypass.Dialer.
+	Dialer Dialer
 
-	// DNS is the upstream DNS server, e.g. 8.8.8.8, it enables the DNS relay.
-	// Empty leaves the DNS traffic of the machine alone.
+	// DNS is the DNS server every query of the machine is relayed to, e.g.
+	// 8.8.8.8, whichever server the query was sent to. The queries are relayed
+	// over UDP when the traffic is forwarded directly, and over TCP through
+	// Dialer otherwise. Empty leaves the DNS traffic of the machine alone.
 	DNS string
 
-	// UDP relays the UDP traffic of the machine as well, it needs a SOCKS5
-	// upstream, or none at all, a HTTP proxy cannot carry UDP.
+	// UDP relays the UDP traffic of the machine as well.
 	UDP bool
 
 	// UDPBypassPorts are extra UDP ports that are never redirected, they are
@@ -89,21 +107,17 @@ func Run(ctx context.Context, opts Options) error {
 	if err := redirect.CheckPrivileges(); err != nil {
 		return err
 	}
-	if opts.UDP && !proxy.SupportsUDP(opts.Upstream) {
-		return fmt.Errorf("the UDP relay needs a SOCKS5 upstream, %s cannot carry UDP", redact(opts.Upstream))
-	}
-
 	r, err := redirect.New(opts.Bypass, opts.UDPBypassPorts)
 	if err != nil {
 		return err
 	}
 	opts.logf("using the %s redirect backend", redirect.BackendName)
 
-	// The traffic the proxy makes on behalf of a client is marked so the rules
-	// do not send it back to the proxy.
-	forward, err := proxy.NewDialer(opts.Upstream, &dialer.Dialer{Timeout: dialTimeout})
-	if err != nil {
-		return err
+	// What the proxy sends on behalf of a client must not be sent back to the
+	// proxy, the bypass package keeps it out of the redirection.
+	forward := opts.Dialer
+	if forward == nil {
+		forward = &bypass.Dialer{Timeout: dialTimeout}
 	}
 
 	// The relays stop after the rules are gone, not when ctx is done. A
@@ -164,11 +178,7 @@ func Run(ctx context.Context, opts Options) error {
 		opts.logf("the rules have been removed")
 	}()
 
-	if opts.Upstream == "" {
-		opts.logf("all traffic is redirected to %s", ln.Addr())
-	} else {
-		opts.logf("all traffic is redirected to %s through %s", ln.Addr(), redact(opts.Upstream))
-	}
+	opts.logf("all traffic is redirected to %s", ln.Addr())
 
 	select {
 	case <-ctx.Done():
@@ -201,7 +211,7 @@ func (g *relayGroup) start(name string, serve func(ctx context.Context) error) {
 
 // startUDP starts the UDP relay when opts.UDP is set. It reports the local port
 // of the relay, zero when it is off, it parameterizes the redirection rules.
-func startUDP(relays *relayGroup, opts Options, forward proxy.Dialer, r redirect.Redirector) (port int, stop func(), err error) {
+func startUDP(relays *relayGroup, opts Options, forward Dialer, r redirect.Redirector) (port int, stop func(), err error) {
 	if !opts.UDP {
 		return 0, func() {}, nil
 	}
@@ -231,7 +241,7 @@ func startUDP(relays *relayGroup, opts Options, forward proxy.Dialer, r redirect
 
 // startDNS starts the DNS relay when opts.DNS is set. It reports the local port
 // of the relay, zero when it is off, it parameterizes the redirection rules.
-func startDNS(relays *relayGroup, opts Options, forward proxy.Dialer) (port int, stop func(), err error) {
+func startDNS(relays *relayGroup, opts Options, forward Dialer) (port int, stop func(), err error) {
 	if opts.DNS == "" {
 		return 0, func() {}, nil
 	}
@@ -248,22 +258,13 @@ func startDNS(relays *relayGroup, opts Options, forward proxy.Dialer) (port int,
 	udp := &dns.Server{
 		Upstream: addr,
 		Dialer:   forward,
-		OverTCP:  opts.Upstream != "",
+		OverTCP:  opts.Dialer != nil,
 		Logger:   opts.Logger,
 	}
 	relays.start("DNS", func(ctx context.Context) error { return udp.Serve(ctx, pc) })
 
 	opts.logf("relaying DNS to %s", addr)
 	return portOf(pc.LocalAddr()), func() { pc.Close() }, nil
-}
-
-// redact hides the password of a proxy URL, it ends up in the log.
-func redact(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return "the upstream proxy"
-	}
-	return u.Redacted()
 }
 
 func portOf(addr net.Addr) int {

@@ -39,6 +39,12 @@ var (
 	procDivertChecksum = dll.NewProc("WinDivertHelperCalcChecksums")
 )
 
+// Handle is an open WinDivert handle.
+type Handle = syscall.Handle
+
+// InvalidHandle is what Open returns along with an error.
+const InvalidHandle = syscall.InvalidHandle
+
 // Address is a WINDIVERT_ADDRESS, the bit fields of the flags word are read
 // and written with the methods below.
 type Address struct {
@@ -61,27 +67,27 @@ func (a *Address) SetOutbound(outbound bool) {
 }
 
 // Open captures the packets that match the filter at the network layer.
-func Open(filter string) (syscall.Handle, error) {
+func Open(filter string) (Handle, error) {
 	if err := dll.Load(); err != nil {
-		return syscall.InvalidHandle, fmt.Errorf("WinDivert.dll is required: %w", err)
+		return InvalidHandle, fmt.Errorf("WinDivert.dll is required: %w", err)
 	}
 	name, err := syscall.BytePtrFromString(filter)
 	if err != nil {
-		return syscall.InvalidHandle, err
+		return InvalidHandle, err
 	}
 	args := []uintptr{uintptr(unsafe.Pointer(name)), uintptr(layerNetwork), uintptr(priority)}
 	args = append(args, uint64Arg(0)...)
 	handle, _, errno := procDivertOpen.Call(args...)
-	if syscall.Handle(handle) == syscall.InvalidHandle {
+	if Handle(handle) == InvalidHandle {
 		if errno == errAccessDenied {
-			return syscall.InvalidHandle, fmt.Errorf("redirecting the traffic needs Administrator privileges")
+			return InvalidHandle, fmt.Errorf("redirecting the traffic needs Administrator privileges")
 		}
-		return syscall.InvalidHandle, fmt.Errorf("failed to open WinDivert with the filter %q: %w", filter, errno)
+		return InvalidHandle, fmt.Errorf("failed to open WinDivert with the filter %q: %w", filter, errno)
 	}
-	return syscall.Handle(handle), nil
+	return Handle(handle), nil
 }
 
-func Recv(handle syscall.Handle, packet []byte, addr *Address) (int, error) {
+func Recv(handle Handle, packet []byte, addr *Address) (int, error) {
 	var recvLen uint32
 	ok, _, errno := procDivertRecv.Call(uintptr(handle), uintptr(unsafe.Pointer(&packet[0])),
 		uintptr(len(packet)), uintptr(unsafe.Pointer(&recvLen)), uintptr(unsafe.Pointer(addr)))
@@ -91,7 +97,7 @@ func Recv(handle syscall.Handle, packet []byte, addr *Address) (int, error) {
 	return int(recvLen), nil
 }
 
-func Send(handle syscall.Handle, packet []byte, addr *Address) error {
+func Send(handle Handle, packet []byte, addr *Address) error {
 	ok, _, errno := procDivertSend.Call(uintptr(handle), uintptr(unsafe.Pointer(&packet[0])),
 		uintptr(len(packet)), 0, uintptr(unsafe.Pointer(addr)))
 	if ok == 0 {
@@ -114,7 +120,7 @@ func CalcChecksums(packet []byte, addr *Address) error {
 
 // Shutdown stops new packets from being queued, Recv fails once the queue is
 // empty so the loop that reads it can stop.
-func Shutdown(handle syscall.Handle) error {
+func Shutdown(handle Handle) error {
 	ok, _, errno := procDivertShut.Call(uintptr(handle), shutdownBoth)
 	if ok == 0 {
 		return errno
@@ -122,7 +128,7 @@ func Shutdown(handle syscall.Handle) error {
 	return nil
 }
 
-func Close(handle syscall.Handle) error {
+func Close(handle Handle) error {
 	ok, _, errno := procDivertClose.Call(uintptr(handle))
 	if ok == 0 {
 		return errno
