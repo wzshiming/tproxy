@@ -192,6 +192,38 @@ func TestE2EInbound(t *testing.T) {
 
 	// The proxy was never asked to forward what the servers answered.
 	expectNoDestination(t, fwd.destinations, 0)
+
+	// What the same socket sends on its own is the flow of a program of this
+	// machine, and it is redirected. That it gets to the proxy at all shows
+	// that the handle that takes the packets off the wire is behind the one of
+	// the proxy, and that the answers above passed the proxy to get there.
+	destination, err := net.ResolveUDPAddr("udp4", testDestinationUDP)
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr: %v", err)
+	}
+	opened := []byte("hello-outbound-udp")
+	if _, err := packetServer.WriteTo(opened, destination); err != nil {
+		t.Fatalf("failed to send a datagram from the socket of the UDP server: %v", err)
+	}
+	expectDestination(t, fwd.destinations, testDestinationUDP)
+	packetServer.SetReadDeadline(time.Now().Add(10 * time.Second))
+	buf := make([]byte, 1024)
+	n, from, err := packetServer.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("the datagram the socket of the UDP server sent on its own was not answered: %v", err)
+	}
+	if from.String() != testDestinationUDP || !bytes.Equal(buf[:n], opened) {
+		t.Fatalf("the answer is %q from %s, want the echo of %q from %s", buf[:n], from, opened, testDestinationUDP)
+	}
+	for _, left := range leaving.drain() {
+		if left.packet[9] != syscall.IPPROTO_UDP {
+			// The TCP server repeats itself until the reset gets to it.
+			continue
+		}
+		if header := left.packet[ipHeaderLen(left.packet):]; binary.BigEndian.Uint16(header[2:4]) == uint16(destination.Port) {
+			t.Fatal("a datagram the proxy redirects left the machine as well")
+		}
+	}
 }
 
 // tap is a WinDivert handle of the test, the packets that match its filter
@@ -252,6 +284,21 @@ func (tp *tap) next(t *testing.T, proto byte, what string) tapped {
 			}
 		case <-timeout:
 			t.Fatalf("%s did not leave the machine", what)
+		}
+	}
+}
+
+// drain returns the packets that left the machine and were not looked at yet.
+func (tp *tap) drain() []tapped {
+	var left []tapped
+	for {
+		select {
+		case got := <-tp.packets:
+			if len(got.packet) >= 20 && len(got.packet) >= ipHeaderLen(got.packet)+8 {
+				left = append(left, got)
+			}
+		default:
+			return left
 		}
 	}
 }
