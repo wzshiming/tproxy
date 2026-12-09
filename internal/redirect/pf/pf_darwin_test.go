@@ -252,19 +252,21 @@ func TestInsertAnchorsElsewhere(t *testing.T) {
 		base, want []string
 	}{
 		{
+			// No /etc/pf.conf at all.
 			name: "empty",
 			base: []string{``},
-			want: []string{``, `nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy-inbound"`, `anchor "tproxy"`},
+			want: []string{`nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy-inbound"`, `anchor "tproxy"`, ``},
 		},
 		{
 			name: "filter rules only",
-			base: []string{`block in all`, `pass out all`},
-			want: []string{`nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy-inbound"`, `block in all`, `pass out all`, `anchor "tproxy"`},
+			base: []string{`block in all`, `pass out all`, ``},
+			want: []string{`nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy-inbound"`, `block in all`, `pass out all`, `anchor "tproxy"`, ``},
 		},
 		{
+			// The last line has no newline, pfctl wants one.
 			name: "translation and filter rules",
 			base: []string{`set skip on lo1`, `nat on en0 from 10.0.0.0/8 to any -> (en0)`, `pass in quick on en0 proto tcp to port 22`, `block in on en0`},
-			want: []string{`set skip on lo1`, `nat on en0 from 10.0.0.0/8 to any -> (en0)`, `nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy-inbound"`, `pass in quick on en0 proto tcp to port 22`, `block in on en0`, `anchor "tproxy"`},
+			want: []string{`set skip on lo1`, `nat on en0 from 10.0.0.0/8 to any -> (en0)`, `nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy-inbound"`, `pass in quick on en0 proto tcp to port 22`, `block in on en0`, `anchor "tproxy"`, ``},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {

@@ -290,13 +290,13 @@ started.
 - Needs root privileges.
 - Only IPv4 is redirected. On a network with IPv6 the connections to a
   destination that has an IPv6 address are not captured.
-- A UDP server on the machine has to answer while the datagram of its client is
-  remembered: for 30 seconds on Linux and two minutes once the flow went back
-  and forth for a while, for a minute on macOS, 30 seconds once the client sent
-  a second datagram that is not answered yet, and for 3 minutes on Windows. A
-  later answer is captured like the flow of a local program. On macOS a rule
-  that passes the datagrams of the client with `no state` leaves the answers
-  without a state as well.
+- A UDP server on the machine has to answer while the packet filter remembers
+  the datagram of its client, a later answer is captured like the flow of a
+  local program. That is 30 seconds on Linux, two minutes once the flow went
+  back and forth; a minute on macOS, 30 seconds after a second datagram that
+  is not answered yet; and 3 minutes on Windows. On macOS a rule of the
+  firewall that passes the datagrams of the client with `no state` leaves the
+  answers without a state as well.
 - A UDP socket only hears from the addresses it sent to. What another address
   sends to the socket of the proxy is dropped, the packet filter has no flow
   that would carry it back to the program, so a peer has to be sent to before

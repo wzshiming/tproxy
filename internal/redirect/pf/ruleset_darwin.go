@@ -184,7 +184,12 @@ func insertAnchors(base string) string {
 		}
 	}
 
+	// The hooks go before the line a ruleset that ends with a newline ends
+	// with, pfctl refuses a last line without one.
 	anchorPos := len(lines)
+	if lines[len(lines)-1] == "" {
+		anchorPos--
+	}
 	if loadAt >= 0 {
 		anchorPos = loadAt
 	}
@@ -202,6 +207,9 @@ func insertAnchors(base string) string {
 	lines = slices.Insert(lines, anchorPos, anchorLine)
 	lines = slices.Insert(lines, inboundPos, inboundLine)
 	lines = slices.Insert(lines, rdrPos, natLine, rdrLine)
+	if lines[len(lines)-1] != "" {
+		lines = append(lines, "")
+	}
 	return strings.Join(lines, "\n")
 }
 
