@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/windivert"
 	"golang.org/x/sys/windows"
 )
@@ -123,7 +122,7 @@ func TestE2EInbound(t *testing.T) {
 	}
 
 	fwd := startForwarder(t)
-	runTProxy(t, tproxy.Options{Dialer: fwd, UDP: true, Verbose: true})
+	runTProxy(t, testOptions{Dialer: fwd, UDP: true, Verbose: true})
 
 	// What a program of this machine opens to the address of the client is
 	// captured all the while.

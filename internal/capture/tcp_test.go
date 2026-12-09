@@ -1,4 +1,4 @@
-package relay
+package capture
 
 import (
 	"context"
@@ -10,102 +10,10 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/wzshiming/tproxy/flow"
+	"github.com/wzshiming/tproxy/handler/tcp"
 )
-
-func TestTunnel(t *testing.T) {
-	leftClient, leftTunnel := net.Pipe()
-	rightTunnel, rightClient := net.Pipe()
-	defer leftClient.Close()
-	defer rightClient.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- tunnel(ctx, leftTunnel, rightTunnel) }()
-
-	assertTransferred(t, leftClient, rightClient, "left to right")
-	assertTransferred(t, rightClient, leftClient, "right to left")
-
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("tunnel returned %v, want context.Canceled", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("tunnel did not stop after cancellation")
-	}
-}
-
-// TestTunnelHalfClose checks that a side that is done sending still receives
-// the answer, the end of its data is passed on without closing the tunnel.
-func TestTunnelHalfClose(t *testing.T) {
-	client, clientSide := tcpPair(t)
-	serverSide, server := tcpPair(t)
-
-	done := make(chan error, 1)
-	go func() { done <- tunnel(context.Background(), clientSide, serverSide) }()
-
-	// The server only answers once it has seen the end of the request.
-	answered := make(chan error, 1)
-	go func() {
-		request, err := io.ReadAll(server)
-		if err != nil {
-			answered <- err
-			return
-		}
-		_, err = server.Write(append([]byte("answer to "), request...))
-		server.Close()
-		answered <- err
-	}()
-
-	if _, err := io.WriteString(client, "request"); err != nil {
-		t.Fatalf("WriteString: %v", err)
-	}
-	if err := client.CloseWrite(); err != nil {
-		t.Fatalf("CloseWrite: %v", err)
-	}
-	client.SetReadDeadline(time.Now().Add(5 * time.Second))
-	got, err := io.ReadAll(client)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
-	if string(got) != "answer to request" {
-		t.Fatalf("the client received %q, want the answer of the server", got)
-	}
-	if err := <-answered; err != nil {
-		t.Fatalf("the server failed: %v", err)
-	}
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("tunnel returned %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("tunnel did not stop after both sides were done")
-	}
-}
-
-// TestTunnelWithoutHalfClose checks that a connection that cannot shut down a
-// single direction still ends the tunnel when the other side is done.
-func TestTunnelWithoutHalfClose(t *testing.T) {
-	leftClient, leftTunnel := net.Pipe()
-	rightTunnel, rightClient := net.Pipe()
-	defer rightClient.Close()
-
-	done := make(chan error, 1)
-	go func() { done <- tunnel(context.Background(), leftTunnel, rightTunnel) }()
-
-	leftClient.Close()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("tunnel returned %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("tunnel did not stop after one side was closed")
-	}
-}
 
 // TestServerKeepsAccepting checks that a failing Accept does not end the
 // server, the rules of the system keep sending the traffic to it.
@@ -136,8 +44,8 @@ func TestServerKeepsAccepting(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	proxy := &Server{
-		Dialer: &net.Dialer{},
+	proxy := &TCP{
+		Handler: &tcp.Handler{Dialer: &net.Dialer{}},
 		OriginalDestination: func(*net.TCPConn) (net.Addr, error) {
 			return destination.Addr(), nil
 		},
@@ -172,7 +80,7 @@ func TestServerReportsClosedListener(t *testing.T) {
 		t.Fatalf("Listen: %v", err)
 	}
 	done := make(chan error, 1)
-	proxy := &Server{Logger: log.New(io.Discard, "", 0)}
+	proxy := &TCP{Handler: flow.RejectHandler(), Logger: log.New(io.Discard, "", 0)}
 	go func() { done <- proxy.Serve(context.Background(), ln) }()
 
 	ln.Close()
@@ -198,7 +106,7 @@ func TestServerLooksThroughWrappers(t *testing.T) {
 		t.Fatalf("Listen: %v", err)
 	}
 	ln := &wrappingListener{Listener: inner, wrap: func(conn net.Conn) net.Conn {
-		// Two wrappers, the relay has to look through all of them.
+		// Two wrappers, the capture has to look through all of them.
 		return &wrappedConn{Conn: &wrappedConn{Conn: conn}}
 	}}
 
@@ -229,8 +137,8 @@ func TestServerLooksThroughWrappers(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	clients := make(chan net.Addr, 1)
-	proxy := &Server{
-		Dialer: &net.Dialer{},
+	proxy := &TCP{
+		Handler: &tcp.Handler{Dialer: &net.Dialer{}},
 		OriginalDestination: func(conn *net.TCPConn) (net.Addr, error) {
 			clients <- conn.RemoteAddr()
 			return destination.Addr(), nil
@@ -298,7 +206,7 @@ func TestServerRefusesOpaqueConnections(t *testing.T) {
 	}}
 
 	done := make(chan error, 1)
-	proxy := &Server{Logger: log.New(io.Discard, "", 0)}
+	proxy := &TCP{Handler: flow.RejectHandler(), Logger: log.New(io.Discard, "", 0)}
 	go func() { done <- proxy.Serve(context.Background(), ln) }()
 
 	conn, err := net.DialTimeout("tcp", inner.Addr().String(), 5*time.Second)
@@ -338,7 +246,7 @@ func TestTCPConnOf(t *testing.T) {
 	if got := tcpConnOf(&wrappedConn{}); got != nil {
 		t.Fatalf("tcpConnOf of a wrapper of nothing returned %v", got)
 	}
-	// A wrapper that hands out itself must not hang the relay.
+	// A wrapper that hands out itself must not hang the capture.
 	loop := &wrappedConn{}
 	loop.Conn = loop
 	if got := tcpConnOf(loop); got != nil {
@@ -426,7 +334,7 @@ func TestServerStopsWithContext(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	proxy := &Server{Logger: log.New(io.Discard, "", 0)}
+	proxy := &TCP{Handler: flow.RejectHandler(), Logger: log.New(io.Discard, "", 0)}
 	go func() {
 		proxy.Serve(ctx, listener)
 		close(done)
@@ -457,5 +365,105 @@ func assertTransferred(t *testing.T, src net.Conn, dst net.Conn, message string)
 	}
 	if err := <-writeErr; err != nil {
 		t.Fatalf("WriteString: %v", err)
+	}
+}
+
+// serveTCP serves a TCP capture of h on a listener of its own, whose
+// connections are taken for connections to dst.
+func serveTCP(t *testing.T, h flow.Handler, dst net.Addr, answerTimeout time.Duration) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	capture := &TCP{
+		Handler:             h,
+		OriginalDestination: func(*net.TCPConn) (net.Addr, error) { return dst, nil },
+		AnswerTimeout:       answerTimeout,
+		Logger:              log.New(io.Discard, "", 0),
+	}
+	go func() {
+		defer close(done)
+		capture.Serve(ctx, ln)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return ln
+}
+
+// TestTCPFlow checks what a handler is told about a captured connection, and
+// that the conn it accepts is the connection of the client.
+func TestTCPFlow(t *testing.T) {
+	dst := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 443}
+	type seen struct{ network, target, client string }
+	flows := make(chan seen, 1)
+	ln := serveTCP(t, flow.HandlerFunc(func(ctx context.Context, f flow.Flow) {
+		flows <- seen{f.Network(), f.Target().String(), f.Client().String()}
+		conn, err := f.Accept()
+		if err != nil {
+			return
+		}
+		if _, ok := conn.(interface{ CloseWrite() error }); !ok {
+			t.Errorf("the conn of a tcp flow has no CloseWrite")
+		}
+		io.Copy(conn, conn)
+	}), dst, 0)
+
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	assertTransferred(t, conn, conn, "echoed by the handler")
+
+	got := <-flows
+	want := seen{"tcp", dst.String(), conn.LocalAddr().String()}
+	if got != want {
+		t.Fatalf("the handler was served %+v, want %+v", got, want)
+	}
+}
+
+// TestTCPReject checks that a rejected flow resets the client.
+func TestTCPReject(t *testing.T) {
+	ln := serveTCP(t, flow.RejectHandler(), &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 80}, 0)
+	assertReset(t, ln)
+}
+
+// TestTCPAnswerTimeout checks that a flow the handler leaves unanswered is
+// rejected, and the ctx of the handler ended.
+func TestTCPAnswerTimeout(t *testing.T) {
+	ended := make(chan struct{})
+	ln := serveTCP(t, flow.HandlerFunc(func(ctx context.Context, f flow.Flow) {
+		<-ctx.Done()
+		close(ended)
+		if _, err := f.Accept(); err == nil {
+			t.Errorf("a flow that timed out was accepted")
+		}
+	}), &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 80}, 100*time.Millisecond)
+	assertReset(t, ln)
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ctx of the handler did not end")
+	}
+}
+
+// assertReset dials ln and checks that the connection is reset.
+func assertReset(t *testing.T, ln net.Listener) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err = conn.Read(make([]byte, 1))
+	if !isReset(err) {
+		t.Fatalf("Read returned %v, want the connection reset", err)
 	}
 }

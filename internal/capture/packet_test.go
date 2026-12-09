@@ -1,4 +1,4 @@
-package relay
+package capture
 
 import (
 	"context"
@@ -10,7 +10,30 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/wzshiming/tproxy/flow"
+	"github.com/wzshiming/tproxy/handler/udp"
 )
+
+// PacketServer is a UDP capture served by the UDP handler, the way the command
+// assembles them: the handler forwards the datagrams through Dialer, every
+// destination over a connection of its own, or through one socket of
+// ListenConfig for every session.
+type PacketServer struct {
+	Packet
+	Dialer       flow.Dialer
+	ListenConfig flow.ListenConfig
+	Flow         func(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error)
+	IdleTimeout  time.Duration
+	flowCheck    time.Duration
+}
+
+func (s *PacketServer) Serve(ctx context.Context, pc net.PacketConn) error {
+	s.Packet.Handler = &udp.Handler{Dialer: s.Dialer, ListenConfig: s.ListenConfig, Idle: s.IdleTimeout}
+	s.Packet.Flow = s.Flow
+	s.Packet.flowCheck = s.flowCheck
+	return s.Packet.Serve(ctx, pc)
+}
 
 // startPacketServer runs a relay in front of two fake destinations, it reports
 // the address of the relay and the destination every session was opened for.
@@ -157,9 +180,9 @@ func TestPacketServerIdle(t *testing.T) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		server.mut.Lock()
+		server.mu.Lock()
 		open := len(server.sessions)
-		server.mut.Unlock()
+		server.mu.Unlock()
 		if open == 0 {
 			break
 		}
@@ -180,7 +203,7 @@ func TestPacketServerIdle(t *testing.T) {
 // TestPacketServerLostFlow checks the answer of a destination that comes after
 // the packet filter forgot the flow. The address the client was seen at means
 // nothing then, or it is the address of another flow: the answer is dropped
-// and the session ends. An answer that is merely late still arrives.
+// and the session forgets the destination. An answer that is merely late still arrives.
 func TestPacketServerLostFlow(t *testing.T) {
 	for _, test := range []struct {
 		name string
@@ -258,12 +281,15 @@ func TestPacketServerLostFlow(t *testing.T) {
 			if err == nil {
 				t.Fatalf("the client received %q for a flow that is gone", buf[:n])
 			}
-			server.mut.Lock()
-			open := len(server.sessions)
-			server.mut.Unlock()
-			if open != 0 {
-				t.Fatalf("%d sessions are open, the one without a flow should have ended", open)
+			// The session of the client carries its other destinations on,
+			// it only forgot this one.
+			server.mu.Lock()
+			for _, s := range server.sessions {
+				if _, _, ok := s.lookup(dst.AddrPort()); ok {
+					t.Errorf("the session still answers from %s, a flow that is gone", dst)
+				}
 			}
+			server.mu.Unlock()
 
 			// The client is heard again as soon as it sends.
 			quiet.Store(false)
@@ -395,8 +421,9 @@ func TestPacketServerSlowDial(t *testing.T) {
 	}
 }
 
-// TestPacketServerEvicts checks that a new flow is served when the table of
-// sessions is full, the flow that was quiet for the longest time makes room.
+// TestPacketServerEvicts checks that a new client is served when the table of
+// sessions is full, the session that was quiet for the longest time makes
+// room and its handler sees its conn closed.
 func TestPacketServerEvicts(t *testing.T) {
 	echo := startEcho(t, "echo:")
 
@@ -406,21 +433,14 @@ func TestPacketServerEvicts(t *testing.T) {
 	}
 	relay := pc.(*net.UDPConn)
 
-	// Every datagram is meant for another destination, they are all answered
-	// by the same echo server.
+	const limit = 4
 	var mut sync.Mutex
-	next := 0
 	var first net.Conn
 	server := &PacketServer{
-		Flow: func(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error) {
-			mut.Lock()
-			defer mut.Unlock()
-			next++
-			to := netip.AddrFrom4([4]byte{1, 2, byte(next >> 8), byte(next)})
-			return remote.AddrPort(), netip.AddrPortFrom(to, 9000), nil
-		},
+		Packet: Packet{MaxSessions: limit},
+		Flow:   flowTo(echo),
 		Dialer: dialFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
-			conn, err := net.Dial(network, echo.String())
+			conn, err := net.Dial(network, address)
 			mut.Lock()
 			if first == nil {
 				first = conn
@@ -433,25 +453,34 @@ func TestPacketServerEvicts(t *testing.T) {
 	defer cancel()
 	go server.Serve(ctx, relay)
 
-	client := newClient(t)
-	for i := range maxSessions + 20 {
+	for i := range limit + 3 {
+		client := newClient(t)
 		if got := roundTripPacket(t, client, relay, "ping"); got != "echo:ping" {
-			t.Fatalf("flow %d: the answer is %q, want %q", i, got, "echo:ping")
+			t.Fatalf("client %d: the answer is %q, want %q", i, got, "echo:ping")
 		}
 	}
 
-	server.mut.Lock()
+	server.mu.Lock()
 	open := len(server.sessions)
-	server.mut.Unlock()
-	if open != maxSessions {
-		t.Fatalf("%d sessions are open, want the %d the table holds", open, maxSessions)
+	server.mu.Unlock()
+	if open != limit {
+		t.Fatalf("%d sessions are open, want the %d the table holds", open, limit)
 	}
-	// The first flow was the quietest one, its connection is closed.
+	// The first session was the quietest one, its handler closed what it
+	// dialled.
 	mut.Lock()
 	conn := first
 	mut.Unlock()
-	if _, err := conn.Write([]byte("late")); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("writing to the evicted session returned %v, want net.ErrClosed", err)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, err := conn.Write([]byte("late"))
+		if errors.Is(err, net.ErrClosed) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("writing to the evicted session returned %v, want net.ErrClosed", err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -638,9 +667,9 @@ func TestPacketServerListen(t *testing.T) {
 		t.Fatalf("the destinations saw the client at %s and %s, want both at %s", seenByFirst, seenBySecond, want)
 	}
 
-	server.mut.Lock()
+	server.mu.Lock()
 	open := len(server.sessions)
-	server.mut.Unlock()
+	server.mu.Unlock()
 	if open != 1 {
 		t.Fatalf("%d sessions are open, want 1", open)
 	}
@@ -856,9 +885,9 @@ func TestPacketServerListenIdle(t *testing.T) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		server.mut.Lock()
+		server.mu.Lock()
 		open := len(server.sessions)
-		server.mut.Unlock()
+		server.mu.Unlock()
 		if open == 0 {
 			break
 		}
@@ -918,9 +947,9 @@ func TestPacketServerListenFails(t *testing.T) {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		server.mut.Lock()
+		server.mu.Lock()
 		open := len(server.sessions)
-		server.mut.Unlock()
+		server.mu.Unlock()
 		if open == 0 {
 			break
 		}

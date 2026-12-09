@@ -4,10 +4,12 @@ import (
 	"github.com/wzshiming/tproxy/internal/redirect/pf"
 )
 
-// BackendName is the mechanism that redirects the traffic, the rules are
-// managed with the pf(4) packet filter on macOS.
-const BackendName = "pf"
+// DefaultBackend is the backend of the platform, the rules are managed with
+// the pf(4) packet filter on macOS.
+const DefaultBackend = "pf"
 
-func newBackend(bypassRoutes []string, bypassPorts []int) (Redirector, error) {
-	return pf.New(bypassRoutes, bypassPorts)
+func init() {
+	Register(DefaultBackend, func(bypassRoutes []string, bypassPorts []int) (Redirector, error) {
+		return pf.New(bypassRoutes, bypassPorts)
+	})
 }

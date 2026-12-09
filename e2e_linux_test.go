@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/bypass"
 )
 
@@ -110,7 +109,7 @@ func TestE2EUDPDirect(t *testing.T) {
 		servePacketDestination(t)
 		return
 	case "machine":
-		sendDirect(t, tproxy.Options{UDP: true, Verbose: true}, true)
+		sendDirect(t, testOptions{UDP: true, Verbose: true}, true)
 		return
 	}
 
@@ -127,7 +126,7 @@ func TestE2EUDPDirectDialer(t *testing.T) {
 		servePacketDestination(t)
 		return
 	case "machine":
-		sendDirect(t, tproxy.Options{Dialer: bypass.NewDialer(), UDP: true, Verbose: true}, false)
+		sendDirect(t, testOptions{Dialer: bypass.NewDialer(), UDP: true, Verbose: true}, false)
 		return
 	}
 
@@ -357,7 +356,7 @@ func serveDestination(t *testing.T) {
 // captured in turn never arrives at all.
 func dialDirect(t *testing.T) {
 	requirePrivileges(t)
-	runTProxy(t, tproxy.Options{Verbose: true})
+	runTProxy(t, testOptions{Verbose: true})
 
 	conn := dialDestination(t, testDestinationAddr)
 	seen := greetedEcho(t, conn)
@@ -377,7 +376,7 @@ func dialBeforeProxy(t *testing.T) {
 		t.Fatalf("the destination saw %s before the proxy started, the client is %s", seen, older.LocalAddr())
 	}
 
-	runTProxy(t, tproxy.Options{Verbose: true})
+	runTProxy(t, testOptions{Verbose: true})
 
 	// The connection still reaches the destination it was opened to, the
 	// proxy never saw it open and could not carry it on.
@@ -401,7 +400,7 @@ func serveInbound(t *testing.T) {
 	requirePrivileges(t)
 
 	fwd := startForwarder(t)
-	runTProxy(t, tproxy.Options{Dialer: fwd, Verbose: true})
+	runTProxy(t, testOptions{Dialer: fwd, Verbose: true})
 
 	ln, err := net.Listen("tcp", machineServerAddr)
 	if err != nil {
@@ -532,7 +531,7 @@ func servePacketDestination(t *testing.T) {
 // destination sees: a socket the proxy opened, not the one of the client.
 // oneSocket says whether the proxy sends everything a socket of a client sends
 // through the same socket.
-func sendDirect(t *testing.T, opts tproxy.Options, oneSocket bool) {
+func sendDirect(t *testing.T, opts testOptions, oneSocket bool) {
 	requirePrivileges(t)
 	requireUDPSupport(t)
 	trackFlows(t)
@@ -601,7 +600,7 @@ func servePacketInbound(t *testing.T) {
 	requireUDPSupport(t)
 
 	fwd := startForwarder(t)
-	runTProxy(t, tproxy.Options{Dialer: fwd, UDP: true, Verbose: true})
+	runTProxy(t, testOptions{Dialer: fwd, UDP: true, Verbose: true})
 
 	pc, err := net.ListenPacket("udp", machineServerAddr)
 	if err != nil {

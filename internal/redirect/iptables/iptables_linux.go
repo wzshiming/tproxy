@@ -62,6 +62,11 @@ func (r *Redirector) Redirect(ports spec.Ports) error {
 		if err := r.trackFlows(ports.UDP); err != nil {
 			return err
 		}
+	} else if ports.DNS != 0 {
+		// The DNS relay reads the server a query was sent to from the
+		// connection tracking where it can, and answers from the servers it
+		// is configured with where it cannot.
+		_ = r.trackFlows(ports.DNS)
 	}
 
 	if err := r.cleanup(); err != nil {
