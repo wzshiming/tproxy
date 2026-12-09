@@ -236,6 +236,14 @@ func TestE2EUDP(t *testing.T) {
 		t.Fatalf("the answer is %q, want the echoed datagram", answer)
 	}
 	expectDestination(t, fwd.destinations, testDestinationUDP)
+
+	// A datagram that does not fit into one packet of the network. It is
+	// redirected before it would be split up, and reaches the relay whole.
+	large := bytes.Repeat([]byte("0123456789abcdef"), 250) // 4000 bytes
+	if answer := roundTripUDP(t, testDestinationUDP, large); !bytes.Equal(answer, large) {
+		t.Fatalf("the answer to the large datagram has %d bytes, want the %d that were sent", len(answer), len(large))
+	}
+	expectDestination(t, fwd.destinations, testDestinationUDP)
 }
 
 // TestE2EUDPBypassPort checks that the ports the machine needs to find its way

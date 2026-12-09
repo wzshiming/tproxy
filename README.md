@@ -260,6 +260,9 @@ started.
   destination that has an IPv6 address are not captured.
 - On macOS with `-udp`, what a UDP server on the machine answers to a client
   on the internet is captured like the flow of a local program.
+- A UDP socket only hears from the destinations it sent to. Every flow has a
+  connection of its own, and nothing takes what another address sends to the
+  socket, the way a full cone NAT would.
 - The rules are only removed when `tproxy` is stopped with Ctrl-C, `SIGTERM` or
   `SIGHUP`. A process that is killed leaves them behind and every connection of
   the machine is refused until `tproxy -clean` has run, or `tproxy` runs again.
