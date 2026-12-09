@@ -13,9 +13,12 @@ import (
 const (
 	bypassTableName = "BYPASS_SNET"
 	anchorName      = "tproxy"
-	pfConfPath      = "/etc/pf.conf"
-	loopbackDev     = "lo0"
-	localHost       = "127.0.0.1"
+	// inboundAnchorName holds the rule that keeps track of the UDP flows
+	// other machines open, it is hooked in before every other filter rule.
+	inboundAnchorName = "tproxy-inbound"
+	pfConfPath        = "/etc/pf.conf"
+	loopbackDev       = "lo0"
+	localHost         = "127.0.0.1"
 
 	// flowSources are the addresses the UDP flows seem to come from, a
 	// redirected datagram reaches the relay from one of them. They are on the
@@ -31,8 +34,8 @@ const (
 // traffic is first sent to the loopback interface with route-to and is then
 // redirected to the proxy by a rdr rule on lo0.
 //
-// All rules live in their own anchor, the main ruleset only gets the hooks of
-// that anchor so the rules the system installed at startup keep working.
+// All rules live in their own anchors, the main ruleset only gets the hooks of
+// them so the rules the system installed at startup keep working.
 type Redirector struct {
 	mut         sync.Mutex
 	bypassCidrs []string
@@ -68,6 +71,9 @@ func (pf *Redirector) Redirect(ports spec.Ports) error {
 	if err := pfctl(pf.anchorRuleset(ports), "-a", anchorName, "-f", "-"); err != nil {
 		return fmt.Errorf("failed to load the %q anchor: %w", anchorName, err)
 	}
+	if err := pfctl(pf.inboundRuleset(ports), "-a", inboundAnchorName, "-f", "-"); err != nil {
+		return fmt.Errorf("failed to load the %q anchor: %w", inboundAnchorName, err)
+	}
 	if pf.token == "" {
 		token, err := enablePacketFilter()
 		if err != nil {
@@ -84,8 +90,10 @@ func (pf *Redirector) Close() error {
 	defer pf.mut.Unlock()
 
 	var errs []error
-	if err := pfctl("", "-a", anchorName, "-F", "all"); err != nil {
-		errs = append(errs, err)
+	for _, anchor := range []string{anchorName, inboundAnchorName} {
+		if err := pfctl("", "-a", anchor, "-F", "all"); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if _, err := os.Stat(pfConfPath); err == nil {
 		// Restoring the shipped configuration also drops the anchor hooks.

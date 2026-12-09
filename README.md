@@ -254,6 +254,13 @@ started.
   one would be dropped. So a `nat` rule gives every UDP flow a source of its
   own on its way to `lo0`, an address of `127.64.0.0/10` and a port, which is
   where the relay sees the flow come from.
+
+  A datagram has nothing that marks the first one of a flow, the way a `SYN`
+  does for a connection. So with `-udp` the datagrams that come in on the
+  interface create a state, and what a UDP server of the machine answers
+  follows it out. The rule lives in the `tproxy-inbound` anchor, which is
+  hooked in before every other filter rule and is not `quick`: the rules of
+  the system still decide what is passed and what is blocked.
 - **Linux**: the rules live in the `SNET` chain of the `nat` table, which is
   hooked into `OUTPUT`, and the bypassed networks are kept in the `BYPASS_SNET`
   ipset when `ipset` is installed and the kernel supports it. The addresses of
@@ -283,12 +290,13 @@ started.
 - Needs root privileges.
 - Only IPv4 is redirected. On a network with IPv6 the connections to a
   destination that has an IPv6 address are not captured.
-- On macOS with `-udp`, what a UDP server on the machine answers to a client
-  on the internet is captured like the flow of a local program.
-- On Linux and Windows a UDP server on the machine has to answer while the
-  datagram of its client is remembered, for 30 seconds on Linux, two minutes
-  once the flow went back and forth for a while, and for 3 minutes on Windows.
-  A later answer is captured like the flow of a local program.
+- A UDP server on the machine has to answer while the datagram of its client is
+  remembered: for 30 seconds on Linux and two minutes once the flow went back
+  and forth for a while, for a minute on macOS, 30 seconds once the client sent
+  a second datagram that is not answered yet, and for 3 minutes on Windows. A
+  later answer is captured like the flow of a local program. On macOS a rule
+  that passes the datagrams of the client with `no state` leaves the answers
+  without a state as well.
 - A UDP socket only hears from the addresses it sent to. What another address
   sends to the socket of the proxy is dropped, the packet filter has no flow
   that would carry it back to the program, so a peer has to be sent to before

@@ -201,7 +201,7 @@ func TestMainRuleset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mainRuleset: %v", err)
 	}
-	for _, want := range []string{`nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy"`} {
+	for _, want := range []string{`nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy"`, `anchor "tproxy-inbound"`} {
 		if got := countLine(strings.Split(ruleset, "\n"), want); got != 1 {
 			t.Fatalf("the main ruleset has %d lines %s, want 1:\n%s", got, want, ruleset)
 		}
@@ -228,6 +228,7 @@ func TestInsertAnchors(t *testing.T) {
 		`nat-anchor "tproxy"`,
 		`rdr-anchor "tproxy"`,
 		`dummynet-anchor "com.apple/*"`,
+		`anchor "tproxy-inbound"`,
 		`anchor "com.apple/*"`,
 		`anchor "tproxy"`,
 		`load anchor "com.apple" from "/etc/pf.anchors/com.apple"`,
@@ -239,6 +240,72 @@ func TestInsertAnchors(t *testing.T) {
 	}
 	if again := insertAnchors(got); again != want {
 		t.Fatalf("the anchors were added twice:\n%s", again)
+	}
+}
+
+// TestInsertAnchorsElsewhere checks the hooks in rulesets of other shapes:
+// every filter rule of the system comes after the inbound anchor and before
+// the tproxy anchor, and the translation anchors come before both.
+func TestInsertAnchorsElsewhere(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		base, want []string
+	}{
+		{
+			name: "empty",
+			base: []string{``},
+			want: []string{``, `nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy-inbound"`, `anchor "tproxy"`},
+		},
+		{
+			name: "filter rules only",
+			base: []string{`block in all`, `pass out all`},
+			want: []string{`nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy-inbound"`, `block in all`, `pass out all`, `anchor "tproxy"`},
+		},
+		{
+			name: "translation and filter rules",
+			base: []string{`set skip on lo1`, `nat on en0 from 10.0.0.0/8 to any -> (en0)`, `pass in quick on en0 proto tcp to port 22`, `block in on en0`},
+			want: []string{`set skip on lo1`, `nat on en0 from 10.0.0.0/8 to any -> (en0)`, `nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy-inbound"`, `pass in quick on en0 proto tcp to port 22`, `block in on en0`, `anchor "tproxy"`},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			want := strings.Join(test.want, "\n")
+			got := insertAnchors(strings.Join(test.base, "\n"))
+			if got != want {
+				t.Fatalf("insertAnchors:\n%s\nwant:\n%s", got, want)
+			}
+			if again := insertAnchors(got); again != want {
+				t.Fatalf("the anchors were added twice:\n%s", again)
+			}
+			checkRuleset(t, got)
+		})
+	}
+}
+
+// TestInboundRuleset checks the rule that keeps track of the UDP flows other
+// machines open: it is only there with the UDP traffic, and it creates a state
+// without deciding anything.
+func TestInboundRuleset(t *testing.T) {
+	pf := &Redirector{bypassCidrs: cidr.Whitelist(), eni: "en0"}
+	const rule = "pass in on $dev inet proto udp from any to ($dev) keep state"
+
+	for _, ports := range []spec.Ports{{TCP: 1080}, {TCP: 1080, DNS: 1053}} {
+		ruleset := pf.inboundRuleset(ports)
+		if strings.Contains(ruleset, "pass") {
+			t.Errorf("the inbound ruleset for %+v passes something:\n%s", ports, ruleset)
+		}
+		checkRuleset(t, ruleset, "-a", inboundAnchorName)
+	}
+	for _, ports := range []spec.Ports{{UDP: 1081}, {TCP: 1080, UDP: 1081, DNS: 1053}} {
+		ruleset := pf.inboundRuleset(ports)
+		if !strings.Contains(ruleset, rule+"\n") {
+			t.Errorf("the inbound ruleset for %+v is missing %q:\n%s", ports, rule, ruleset)
+		}
+		// A quick rule would decide over the rules that come after it, a
+		// block of the firewall among them.
+		if strings.Contains(ruleset, "quick") {
+			t.Errorf("the inbound ruleset for %+v decides over the rules after it:\n%s", ports, ruleset)
+		}
+		checkRuleset(t, ruleset, "-a", inboundAnchorName)
 	}
 }
 

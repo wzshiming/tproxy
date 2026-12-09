@@ -98,6 +98,32 @@ func (pf *Redirector) anchorRuleset(ports spec.Ports) string {
 	return buf.String()
 }
 
+// inboundRuleset returns the rules of the anchor that is hooked in before every
+// other filter rule.
+//
+// A datagram has no flags that tell the first one of a flow apart, the rules
+// of anchorRuleset send every datagram of the machine to lo0 that no state
+// lets out. What a UDP server of the machine answers to a client on the
+// network would be sent to the relay, and reach the client from another
+// address. So the datagrams that come in on the interface create a state, the
+// answers follow it and leave the way they are.
+//
+// The rule creates the state and decides nothing else: it is the first filter
+// rule pf sees and it is not quick, so the last rule that matches a datagram
+// still decides what becomes of it, and passes it with a state of its own or
+// none. Only a datagram no other rule matches is passed with this state
+// instead of without one, which is what pf does with it otherwise. Only the
+// datagrams to an address of the interface are kept track of, a broadcast is
+// nobody's flow.
+func (pf *Redirector) inboundRuleset(ports spec.Ports) string {
+	buf := &strings.Builder{}
+	fmt.Fprintf(buf, "dev = %q\n", pf.eni)
+	if ports.UDP != 0 {
+		fmt.Fprintf(buf, "pass in on $dev inet proto udp from any to ($dev) keep state\n")
+	}
+	return buf.String()
+}
+
 // bypassPortList formats the bypassed ports as a pf port list, it is empty when
 // there is nothing to bypass.
 func (pf *Redirector) bypassPortList() string {
@@ -121,18 +147,21 @@ func mainRuleset() (string, error) {
 	return insertAnchors(string(base)), nil
 }
 
-// insertAnchors hooks the tproxy anchor into the given main ruleset, pf wants
-// the translation anchors to come after the other translation rules and before
-// the first filter rule.
+// insertAnchors hooks the anchors of tproxy into the given main ruleset, pf
+// wants the translation anchors to come after the other translation rules and
+// before the first filter rule. The filter rules of the inbound anchor come
+// before every other filter rule, and the ones of the tproxy anchor after
+// them.
 func insertAnchors(base string) string {
 	natLine := fmt.Sprintf("nat-anchor %q", anchorName)
 	rdrLine := fmt.Sprintf("rdr-anchor %q", anchorName)
 	anchorLine := fmt.Sprintf("anchor %q", anchorName)
+	inboundLine := fmt.Sprintf("anchor %q", inboundAnchorName)
 
 	lines := []string{}
 	for line := range strings.SplitSeq(base, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == natLine || trimmed == rdrLine || trimmed == anchorLine {
+		if trimmed == natLine || trimmed == rdrLine || trimmed == anchorLine || trimmed == inboundLine {
 			continue
 		}
 		lines = append(lines, line)
@@ -159,14 +188,19 @@ func insertAnchors(base string) string {
 	if loadAt >= 0 {
 		anchorPos = loadAt
 	}
-	rdrPos := anchorPos
+	inboundPos := anchorPos
+	if filterAt >= 0 {
+		inboundPos = min(filterAt, anchorPos)
+	}
+	rdrPos := inboundPos
 	if rdrAt >= 0 {
-		rdrPos = min(rdrAt, anchorPos)
-	} else if filterAt >= 0 {
-		rdrPos = min(filterAt, anchorPos)
+		rdrPos = min(rdrAt, inboundPos)
 	}
 
+	// From the last line to the first, a line inserted at the position of an
+	// earlier one goes before it.
 	lines = slices.Insert(lines, anchorPos, anchorLine)
+	lines = slices.Insert(lines, inboundPos, inboundLine)
 	lines = slices.Insert(lines, rdrPos, natLine, rdrLine)
 	return strings.Join(lines, "\n")
 }
