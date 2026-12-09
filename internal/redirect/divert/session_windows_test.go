@@ -152,7 +152,7 @@ func TestRewriteLeavesInboundConnections(t *testing.T) {
 	expectPassed(t, session, tcpPacket(testLocal, testRemote, 3389, 61000, tcpSYN|tcpACK), true)
 	expectPassed(t, session, tcpPacket(testLocal, testRemote, 3389, 61000, tcpACK), true)
 	expectPassed(t, session, tcpPacket(testLocal, testRemote, 3389, 61000, tcpFIN|tcpACK), true)
-	if _, ok := redirected.lookup(syscall.IPPROTO_TCP, testRemote[:], 3389); ok {
+	if _, _, ok := redirected.lookup(syscall.IPPROTO_TCP, testRemote[:], 3389); ok {
 		t.Fatal("the answer to an inbound connection was recorded as the flow of a client")
 	}
 
@@ -254,8 +254,8 @@ func TestRewriteUDPSeveralPorts(t *testing.T) {
 			udpPacket(testRemote, testLocal, 50000, 1081))
 	}
 	for port, want := range map[uint16]uint16{50000: 3478, seen: 3479} {
-		if got, ok := redirected.lookup(syscall.IPPROTO_UDP, testRemote[:], port); !ok || got != want {
-			t.Fatalf("the flow from port %d was meant for port %d, %v, want %d", port, got, ok, want)
+		if got, client, ok := redirected.lookup(syscall.IPPROTO_UDP, testRemote[:], port); !ok || got != want || client != 50000 {
+			t.Fatalf("the flow from port %d was meant for port %d and sent from port %d, %v, want %d and 50000", port, got, client, ok, want)
 		}
 	}
 }

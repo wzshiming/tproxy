@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wzshiming/tproxy"
+	"github.com/wzshiming/tproxy/bypass"
 )
 
 // The tests of this file need a second machine: a destination that answers for
@@ -99,15 +100,34 @@ func TestE2EOlderConnection(t *testing.T) {
 
 // TestE2EUDPDirect is TestE2EDirect for the datagrams: a captured flow is
 // forwarded to the destination it was meant for, which answers for real, and
-// the answer comes back from the address the client sent to. It also checks
-// what becomes of a socket that keeps sending when the proxy stops.
+// the answer comes back from the address the client sent to. Every destination
+// of a socket sees the socket behind the same address, like it would without
+// the proxy. It also checks what becomes of a socket that keeps sending when
+// the proxy stops.
 func TestE2EUDPDirect(t *testing.T) {
 	switch os.Getenv(sideEnv) {
 	case "destination":
 		servePacketDestination(t)
 		return
 	case "machine":
-		sendDirect(t)
+		sendDirect(t, tproxy.Options{UDP: true, Verbose: true}, true)
+		return
+	}
+
+	side := twoMachines(t)
+	runSides(t, side(networkNS, "destination"), side(machineNS, "machine"))
+}
+
+// TestE2EUDPDirectDialer is TestE2EUDPDirect with a Dialer, the one that
+// forwards directly: every destination of a socket is a connection of its own
+// then, and sees the socket behind another address.
+func TestE2EUDPDirectDialer(t *testing.T) {
+	switch os.Getenv(sideEnv) {
+	case "destination":
+		servePacketDestination(t)
+		return
+	case "machine":
+		sendDirect(t, tproxy.Options{Dialer: bypass.NewDialer(), UDP: true, Verbose: true}, false)
 		return
 	}
 
@@ -489,28 +509,34 @@ func greetedPacket(t *testing.T, socket *net.UDPConn, server string, payload []b
 	return ""
 }
 
+// testDestinationOtherUDP is a second port of the test destination.
+const testDestinationOtherUDP = "1.2.3.4:9054"
+
 // servePacketDestination is the test destination for the datagrams, answering
-// for real.
+// for real on two ports.
 func servePacketDestination(t *testing.T) {
-	pc, err := net.ListenPacket("udp", testDestinationUDP)
-	if err != nil {
-		t.Fatalf("failed to listen for UDP on %s: %v", testDestinationUDP, err)
+	for _, address := range []string{testDestinationUDP, testDestinationOtherUDP} {
+		pc, err := net.ListenPacket("udp", address)
+		if err != nil {
+			t.Fatalf("failed to listen for UDP on %s: %v", address, err)
+		}
+		defer pc.Close()
+		go serveGreetingPacket(pc)
 	}
-	defer pc.Close()
-	go serveGreetingPacket(pc)
 
 	serveUntilDone()
 }
 
 // sendDirect is the machine whose datagrams are captured. They reach the
 // destination either way, what tells a captured flow apart is the address the
-// destination sees: the socket the proxy opened for the flow, not the one of
-// the client.
-func sendDirect(t *testing.T) {
+// destination sees: a socket the proxy opened, not the one of the client.
+// oneSocket says whether the proxy sends everything a socket of a client sends
+// through the same socket.
+func sendDirect(t *testing.T, opts tproxy.Options, oneSocket bool) {
 	requirePrivileges(t)
 	requireUDPSupport(t)
 	trackFlows(t)
-	stop := runTProxy(t, tproxy.Options{UDP: true, Verbose: true})
+	stop := runTProxy(t, opts)
 
 	socket, err := net.ListenUDP("udp4", nil)
 	if err != nil {
@@ -532,12 +558,39 @@ func sendDirect(t *testing.T) {
 		t.Fatalf("the large datagram reached the destination from %s, the flow goes through %s", again, seen)
 	}
 
+	// The socket turns to another destination, which is how a program finds
+	// out what its address looks like from the outside.
+	other := greetedPacket(t, socket, testDestinationOtherUDP, []byte("hello-other"))
+	switch {
+	case other == own:
+		t.Fatalf("the other destination saw the client itself at %s, the datagram was not captured", other)
+	case oneSocket && other != seen:
+		t.Fatalf("the destinations saw the client at %s and at %s, want the same address", seen, other)
+	case !oneSocket && other == seen:
+		t.Fatalf("both destinations saw the client at %s, want a connection for each", seen)
+	}
+	if again := greetedPacket(t, socket, testDestinationUDP, []byte("hello-again")); again != seen {
+		t.Fatalf("the destination saw the client at %s, then at %s", seen, again)
+	}
+
+	// Another socket of the machine is another client.
+	second, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		t.Fatalf("failed to open the second socket: %v", err)
+	}
+	defer second.Close()
+	if third := greetedPacket(t, second, testDestinationUDP, []byte("hello-second")); third == seen || third == other {
+		t.Fatalf("the destination saw two sockets of the machine at %s", third)
+	}
+
 	// The proxy stops and the socket goes on. The kernel would keep sending
 	// its datagrams to the relay for as long as the socket keeps the flow
 	// alive, they have to leave the machine the way they are instead.
 	stop()
-	if after := greetedPacket(t, socket, testDestinationUDP, []byte("hello-after")); after != own {
-		t.Fatalf("the destination saw %s after the proxy stopped, want the client itself at %s", after, own)
+	for _, destination := range []string{testDestinationUDP, testDestinationOtherUDP} {
+		if after := greetedPacket(t, socket, destination, []byte("hello-after")); after != own {
+			t.Fatalf("%s saw %s after the proxy stopped, want the client itself at %s", destination, after, own)
+		}
 	}
 }
 

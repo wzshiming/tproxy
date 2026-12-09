@@ -12,34 +12,35 @@ import (
 // relayHost is where a REDIRECT rule sends what the machine itself sends.
 var relayHost = netip.AddrFrom4([4]byte{127, 0, 0, 1})
 
-// OriginalPacketDestination implements the backend interface of the redirect
-// package. The kernel is asked for the flow whose answers go from the socket
-// of the relay to the address the datagram was received from, and tells where
-// that flow was going before it was redirected.
-func (r *Redirector) OriginalPacketDestination(local, remote *net.UDPAddr) (*net.UDPAddr, error) {
+// PacketFlow implements the backend interface of the redirect package. The
+// kernel is asked for the flow whose answers go from the socket of the relay
+// to the address the datagram was received from, and tells what that flow was
+// before it was redirected: the socket of the client and the address it sent
+// to.
+func (r *Redirector) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error) {
 	flows := r.flows.Load()
 	if flows == nil {
-		return nil, errors.New("the UDP traffic is not redirected")
+		return client, dst, errors.New("the UDP traffic is not redirected")
 	}
-	relay, client := addrPort(local), addrPort(remote)
-	if !relay.IsValid() || !client.IsValid() {
-		return nil, fmt.Errorf("the datagram from %s to %s is not an IPv4 datagram", remote, local)
+	relay, from := addrPort(local), addrPort(remote)
+	if !relay.IsValid() || !from.IsValid() {
+		return client, dst, fmt.Errorf("the datagram from %s to %s is not an IPv4 datagram", remote, local)
 	}
 
-	orig, err := flows.original(flowTuple{proto: syscall.IPPROTO_UDP, src: relay, dst: client})
+	orig, err := flows.original(flowTuple{proto: syscall.IPPROTO_UDP, src: relay, dst: from})
 	if errors.Is(err, syscall.ENOENT) {
-		return nil, fmt.Errorf("the kernel does not know the flow of the datagram from %s", remote)
+		return client, dst, fmt.Errorf("the kernel does not know the flow of the datagram from %s", remote)
 	}
 	if err != nil {
-		return nil, err
+		return client, dst, err
 	}
 	// The kernel tracks every flow, a datagram that was sent to the relay
 	// itself gets the address of the relay back. Forwarding it would send the
 	// relay its own datagrams, over and over.
 	if orig.dst == relay {
-		return nil, fmt.Errorf("the datagram from %s was not redirected", remote)
+		return client, dst, fmt.Errorf("the datagram from %s was not redirected", remote)
 	}
-	return net.UDPAddrFromAddrPort(orig.dst), nil
+	return orig.src, orig.dst, nil
 }
 
 // trackFlows opens the connection tracking of the kernel for the relay on

@@ -69,14 +69,18 @@ err := tproxy.Run(ctx, tproxy.Options{
 	// a UDP flow, the address is the IP and the port the client asked for.
 	// Nil forwards directly.
 	Dialer: dialer,
-	UDP:    true,
+	// Called with "udp4" and ":0" for every UDP socket of the machine, what
+	// the socket sends leaves through the one that is returned. Nil forwards
+	// the datagrams through Dialer, or directly when that is nil as well.
+	ListenConfig: packets,
+	UDP:          true,
 })
 ```
 
-Whatever the dialer does, the sockets it opens have to stay out of the
-redirection, or they are captured in turn and the flow is forwarded to itself.
-Package `bypass` opens such sockets, a dialer that sends the traffic through a
-proxy has to reach that proxy through one of them:
+Whatever they do, the sockets they open have to stay out of the redirection, or
+they are captured in turn and the flow is forwarded to itself. Package `bypass`
+opens such sockets, a dialer that sends the traffic through a proxy has to
+reach that proxy through one of them:
 
 ```go
 direct := bypass.NewDialer()       // DialContext, for connections
@@ -169,7 +173,8 @@ flows of the other one go on, and the last one removes the rules.
 This fits a server that is handed a listener, a packet socket and the network
 its targets are reached through, a `Serve(ctx, ln, upstream)` and a
 `ServePacket(ctx, pc, upstream)`: `upstream` is the `Dialer` when it has a
-`DialContext`, and it has to open its sockets with package `bypass`.
+`DialContext` and the `ListenConfig` when it has a `ListenPacket`, and it has
+to open its sockets with package `bypass`.
 
 ## DNS
 
@@ -188,9 +193,21 @@ not relayed.
 
 ## UDP
 
-`-udp` captures the UDP traffic of the machine too, it is off by default. Every
-flow, the datagrams one socket sends to one destination, is forwarded through a
-connection of its own, `Dialer` is asked for it with the `udp` network.
+`-udp` captures the UDP traffic of the machine too, it is off by default.
+
+Whatever one socket of the machine sends leaves through one socket of the
+proxy, to every destination. They all see the program behind the same address
+and port, the way they would without the proxy: a program that asks a STUN
+server what its address looks like and hands the answer to a peer gets what it
+expects. The answers come back from the address they were sent from, and the
+socket is closed once nothing went through it for a minute.
+
+As a library, `Options.ListenConfig` opens these sockets, `ListenPacket` is
+called once for every socket of the machine and the datagrams are written to it
+with the address the client sent to. With a `Dialer` and no `ListenConfig`,
+every flow, the datagrams one socket sends to one destination, is forwarded
+through a connection of its own instead, `Dialer` is asked for it with the
+`udp` network.
 
 | Platform | UDP |
 | -------- | --- |
@@ -272,9 +289,12 @@ started.
   datagram of its client is remembered, for 30 seconds on Linux, two minutes
   once the flow went back and forth for a while, and for 3 minutes on Windows.
   A later answer is captured like the flow of a local program.
-- A UDP socket only hears from the destinations it sent to. Every flow has a
-  connection of its own, and nothing takes what another address sends to the
-  socket, the way a full cone NAT would.
+- A UDP socket only hears from the addresses it sent to. What another address
+  sends to the socket of the proxy is dropped, the packet filter has no flow
+  that would carry it back to the program, so a peer has to be sent to before
+  it can be heard, the way it is behind a port restricted NAT.
+- On Windows a socket is known by its port alone, two sockets that are bound
+  to the same port on two addresses of the machine share a socket of the proxy.
 - The rules are only removed when `tproxy` is stopped with Ctrl-C, `SIGTERM` or
   `SIGHUP`. A process that is killed leaves them behind and every connection of
   the machine is refused until `tproxy -clean` has run, or `tproxy` runs again.

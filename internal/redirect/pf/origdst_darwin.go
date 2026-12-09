@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"syscall"
@@ -13,6 +14,7 @@ import (
 
 const (
 	// https://github.com/apple/darwin-xnu/blob/master/bsd/net/pfvar.h#L158
+	_PF_IN  = 1
 	_PF_OUT = 2
 	// https://github.com/apple/darwin-xnu/blob/master/bsd/net/pfvar.h#L2096
 	_DIOCNATLOOK = 3226747927
@@ -34,23 +36,46 @@ func (pf *Redirector) OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
 	return originalDestination(conn)
 }
 
-// OriginalPacketDestination implements the backend interface of the redirect
-// package, pf keeps the state of a translated UDP flow just like a TCP one.
-func (pf *Redirector) OriginalPacketDestination(local, remote *net.UDPAddr) (*net.UDPAddr, error) {
+// PacketFlow implements the backend interface of the redirect package, pf
+// keeps the state of a translated UDP flow just like a TCP one. A datagram has
+// two of them: the nat rule gave it the source the relay sees, and the rdr
+// rule sent it to the relay.
+func (pf *Redirector) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error) {
+	from := addrPort(remote.IP, remote.Port)
+	if !from.IsValid() {
+		return client, dst, fmt.Errorf("the datagram from %s is not an IPv4 datagram", remote)
+	}
 	// The rdr rules translate to localHost whatever address the relay is bound
 	// to, the address of a wildcard socket would find no state.
-	dst := net.ParseIP(localHost)
+	relay := netip.AddrPortFrom(netip.MustParseAddr(localHost), uint16(local.Port))
 
-	var err error
+	// The state of the rdr rule is known by the two ends the relay sees, and
+	// tells the destination that was translated away.
+	found := false
 	for _, variant := range udpExtFilters {
-		var ip net.IP
-		var port int
-		ip, port, err = natLook(syscall.IPPROTO_UDP, variant, remote.IP, remote.Port, dst, local.Port)
+		var look natLookup
+		look, err = natLook(_PF_OUT, syscall.IPPROTO_UDP, variant, from, relay)
 		if err == nil {
-			return &net.UDPAddr{IP: ip, Port: port}, nil
+			dst, found = look.dst, true
+			break
 		}
 	}
-	return nil, fmt.Errorf("pf has no state for the datagram from %s: %w", remote, err)
+	if !found {
+		return client, dst, fmt.Errorf("pf has no state for the datagram from %s: %w", remote, err)
+	}
+
+	// The state of the nat rule is known by the source it gave the flow and
+	// the destination, and tells the socket the flow really comes from.
+	for _, variant := range udpExtFilters {
+		look, err := natLook(_PF_IN, syscall.IPPROTO_UDP, variant, from, dst)
+		if err == nil && look.src.IsValid() {
+			return look.src, dst, nil
+		}
+	}
+	// A flow whose source was not translated comes from where the relay sees
+	// it come from. Should pf not find the state of one that was, every flow
+	// of the socket is taken for a socket of its own.
+	return from, dst, nil
 }
 
 // originalDestination reads the address back from the state pf keeps for the
@@ -65,55 +90,65 @@ func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 		return nil, errors.New("failed to get local address")
 	}
 
-	ip, port, err := natLook(syscall.IPPROTO_TCP, 0, ra.IP, ra.Port, la.IP, la.Port)
+	src, dst := addrPort(ra.IP, ra.Port), addrPort(la.IP, la.Port)
+	if !src.IsValid() || !dst.IsValid() {
+		return nil, fmt.Errorf("the connection from %s to %s is not an IPv4 connection", ra, la)
+	}
+	look, err := natLook(_PF_OUT, syscall.IPPROTO_TCP, 0, src, dst)
 	if err != nil {
 		return nil, err
 	}
-	return &net.TCPAddr{IP: ip, Port: port}, nil
+	return net.TCPAddrFromAddrPort(look.dst), nil
 }
 
-// natLook asks pf which address the flow from src to dst was translated away
-// from. variant only matters for UDP, it selects the state to look for.
-func natLook(proto, variant uint8, srcIP net.IP, srcPort int, dstIP net.IP, dstPort int) (net.IP, int, error) {
+// natLookup is what pf answers about a translated flow: the source and the
+// destination it had on the other side of the translation.
+type natLookup struct {
+	src, dst netip.AddrPort
+}
+
+// natLook asks pf for the state of the IPv4 flow from src to dst, as a packet
+// of the given direction carries them once it is translated: _PF_OUT finds the
+// state by the two ends a redirected flow has behind the translation and
+// returns the destination it was translated away from, _PF_IN finds it by the
+// source a nat rule gave the flow and returns the source it had before.
+// variant only matters for UDP, it selects the state to look for.
+func natLook(direction, proto, variant uint8, src, dst netip.AddrPort) (natLookup, error) {
 	f, err := getDevFd()
 	if err != nil {
-		return nil, 0, err
+		return natLookup{}, err
 	}
 	fd := f.Fd()
 
 	pnl := new(pfioc_natlook)
-	pnl.direction = _PF_OUT
+	pnl.direction = direction
 	pnl.proto = proto
 	pnl.proto_variant = variant
+	pnl.af = syscall.AF_INET
 
-	if srcIP.To4() != nil {
-		copy(pnl.saddr[:4], srcIP.To4())
-		copy(pnl.daddr[:4], dstIP.To4())
-		pnl.af = syscall.AF_INET
-	} else if srcIP.To16() != nil {
-		copy(pnl.saddr[:], srcIP)
-		copy(pnl.daddr[:], dstIP)
-		pnl.af = syscall.AF_INET6
-	} else {
-		return nil, 0, fmt.Errorf("the traffic from %s has no known address family", srcIP)
-	}
-
-	binary.BigEndian.PutUint16(pnl.sxport[:2], uint16(srcPort))
-	binary.BigEndian.PutUint16(pnl.dxport[:2], uint16(dstPort))
+	saddr, daddr := src.Addr().As4(), dst.Addr().As4()
+	copy(pnl.saddr[:4], saddr[:])
+	copy(pnl.daddr[:4], daddr[:])
+	binary.BigEndian.PutUint16(pnl.sxport[:2], src.Port())
+	binary.BigEndian.PutUint16(pnl.dxport[:2], dst.Port())
 
 	if err := ioctl(fd, _DIOCNATLOOK, unsafe.Pointer(pnl)); err != nil {
-		return nil, 0, err
+		return natLookup{}, err
 	}
+	return natLookup{
+		src: netip.AddrPortFrom(netip.AddrFrom4([4]byte(pnl.rsaddr[:4])), binary.BigEndian.Uint16(pnl.rsxport[:2])),
+		dst: netip.AddrPortFrom(netip.AddrFrom4([4]byte(pnl.rdaddr[:4])), binary.BigEndian.Uint16(pnl.rdxport[:2])),
+	}, nil
+}
 
-	var ip net.IP
-	if pnl.af == syscall.AF_INET {
-		ip = make(net.IP, net.IPv4len)
-		copy(ip, pnl.rdaddr[:4])
-	} else {
-		ip = make(net.IP, net.IPv6len)
-		copy(ip, pnl.rdaddr[:])
+// addrPort returns the IPv4 address and the port of a socket address, the
+// result is not valid for anything else.
+func addrPort(ip net.IP, port int) netip.AddrPort {
+	addr, ok := netip.AddrFromSlice(ip.To4())
+	if !ok || port <= 0 || port > 65535 {
+		return netip.AddrPort{}
 	}
-	return ip, int(binary.BigEndian.Uint16(pnl.rdxport[:2])), nil
+	return netip.AddrPortFrom(addr, uint16(port))
 }
 
 // pfDev is the opened /dev/pf, it is shared by every lookup and stays open

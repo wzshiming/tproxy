@@ -247,13 +247,13 @@ func (t *flowTable) answer(proto uint8, addr []byte, port uint16, flags uint8, n
 }
 
 // lookup returns the port a client asked for when it opened the flow the
-// relay sees coming from port of addr.
-func (t *flowTable) lookup(proto uint8, addr []byte, port uint16) (uint16, bool) {
+// relay sees coming from port of addr, and the port the client sends from.
+func (t *flowTable) lookup(proto uint8, addr []byte, port uint16) (dstPort, client uint16, ok bool) {
 	t.mut.Lock()
 	defer t.mut.Unlock()
 
 	entry, ok := t.live(key(proto, addr, port), time.Now())
-	return entry.port, ok
+	return entry.port, entry.client, ok
 }
 
 // receive records a datagram that came in on localPort from remotePort of

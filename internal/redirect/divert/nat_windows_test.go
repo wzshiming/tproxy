@@ -77,7 +77,7 @@ func TestFlowTableTCP(t *testing.T) {
 
 	table.open(tcp, addr, 40002, 443, now)
 	table.reset()
-	if _, ok := table.lookup(tcp, addr, 40002); ok {
+	if _, _, ok := table.lookup(tcp, addr, 40002); ok {
 		t.Fatal("reset left a flow behind")
 	}
 }
@@ -153,8 +153,10 @@ func TestFlowTableUDPSeveralPorts(t *testing.T) {
 		if got, ok := table.forward(udp, addr, 50000, dstPort, 0, now); !ok || got != seen {
 			t.Fatalf("forward to port %d = %d, %v, want %d, true", dstPort, got, ok, seen)
 		}
-		if got, ok := table.lookup(udp, addr, seen); !ok || got != dstPort {
-			t.Fatalf("lookup of port %d = %d, %v, want %d, true", seen, got, ok, dstPort)
+		// The relay is told the port of the socket for both of its flows,
+		// whichever port it sees them come from.
+		if got, client, ok := table.lookup(udp, addr, seen); !ok || got != dstPort || client != 50000 {
+			t.Fatalf("lookup of port %d = %d, %d, %v, want %d, 50000, true", seen, got, client, ok, dstPort)
 		}
 		if got, client, ok := table.answer(udp, addr, seen, 0, now); !ok || got != dstPort || client != 50000 {
 			t.Fatalf("answer to port %d = %d, %d, %v, want %d, 50000, true", seen, got, client, ok, dstPort)

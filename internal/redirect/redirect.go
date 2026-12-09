@@ -6,6 +6,7 @@ package redirect
 
 import (
 	"net"
+	"net/netip"
 
 	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
@@ -27,10 +28,14 @@ type Redirector interface {
 	// the connection was redirected to the proxy.
 	OriginalDestination(conn *net.TCPConn) (net.Addr, error)
 
-	// OriginalPacketDestination returns the address the client wanted to reach
-	// before the datagram it sent was redirected to the relay listening on
-	// local, remote is the address the datagram was received from.
-	OriginalPacketDestination(local, remote *net.UDPAddr) (*net.UDPAddr, error)
+	// PacketFlow returns the flow of a datagram that was redirected to the
+	// relay listening on local, remote is the address the datagram was
+	// received from: dst is the address the client wanted to reach, and client
+	// names the socket the datagram was sent from. A socket has the same name
+	// in every flow it opens, whatever address the relay receives the flow
+	// from, and no other socket has it. Its address is not set where only the
+	// port of the socket is known.
+	PacketFlow(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error)
 
 	// Close removes every rule installed by Redirect and restores the state the
 	// system was in before. It is idempotent.

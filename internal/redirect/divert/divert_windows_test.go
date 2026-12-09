@@ -87,7 +87,7 @@ func TestRedirectReplacesTheLoop(t *testing.T) {
 	if stopped(second) {
 		t.Fatal("the loop that replaced the first one is not running")
 	}
-	if port, ok := redirected.lookup(syscall.IPPROTO_TCP, destination, 50000); !ok || port != 443 {
+	if port, _, ok := redirected.lookup(syscall.IPPROTO_TCP, destination, 50000); !ok || port != 443 {
 		t.Fatalf("the flow of the first loop is %d, %v after it was replaced, want it kept", port, ok)
 	}
 
@@ -111,7 +111,7 @@ func TestRedirectReplacesTheLoop(t *testing.T) {
 	if !stopped(third) || w.session != nil {
 		t.Fatal("the loop is still running after Close")
 	}
-	if _, ok := redirected.lookup(syscall.IPPROTO_TCP, destination, 50000); ok {
+	if _, _, ok := redirected.lookup(syscall.IPPROTO_TCP, destination, 50000); ok {
 		t.Fatal("the flows are still known after Close")
 	}
 }

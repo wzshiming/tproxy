@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"syscall"
 )
 
@@ -12,19 +13,21 @@ func (w *Redirector) OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
 	return originalDestination(conn)
 }
 
-// OriginalPacketDestination implements the backend interface of the redirect
-// package, local is not needed because the reflection keeps the address of the
-// destination as the address of the client.
-func (w *Redirector) OriginalPacketDestination(local, remote *net.UDPAddr) (*net.UDPAddr, error) {
-	ip := remote.IP.To4()
-	if ip == nil {
-		return nil, fmt.Errorf("the datagram from %s is not IPv4", remote)
-	}
-	port, ok := redirected.lookup(syscall.IPPROTO_UDP, ip, uint16(remote.Port))
+// PacketFlow implements the backend interface of the redirect package, local
+// is not needed because the reflection keeps the address of the destination
+// as the address the flow comes from. The socket of the client is known by its
+// port, the address it sends from is not kept.
+func (w *Redirector) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error) {
+	ip, ok := netip.AddrFromSlice(remote.IP.To4())
 	if !ok {
-		return nil, fmt.Errorf("the datagram from %s was not redirected", remote)
+		return client, dst, fmt.Errorf("the datagram from %s is not IPv4", remote)
 	}
-	return &net.UDPAddr{IP: ip, Port: int(port)}, nil
+	addr := ip.As4()
+	port, from, ok := redirected.lookup(syscall.IPPROTO_UDP, addr[:], uint16(remote.Port))
+	if !ok {
+		return client, dst, fmt.Errorf("the datagram from %s was not redirected", remote)
+	}
+	return netip.AddrPortFrom(netip.IPv4Unspecified(), from), netip.AddrPortFrom(ip, port), nil
 }
 
 // originalDestination looks the port up in the table the reflection fills, the
@@ -40,7 +43,7 @@ func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 	if ip == nil {
 		return nil, fmt.Errorf("the connection from %s is not IPv4", ra)
 	}
-	port, ok := redirected.lookup(syscall.IPPROTO_TCP, ip, uint16(ra.Port))
+	port, _, ok := redirected.lookup(syscall.IPPROTO_TCP, ip, uint16(ra.Port))
 	if !ok {
 		return nil, fmt.Errorf("the connection from %s was not redirected", ra)
 	}

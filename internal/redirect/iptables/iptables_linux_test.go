@@ -293,7 +293,7 @@ func TestIPTablesUDPUnsupported(t *testing.T) {
 			if _, err := os.Stat(iptablesLog); err == nil {
 				t.Fatalf("the rejected Redirect changed the rules:\n%s", readTestLog(t, iptablesLog))
 			}
-			if _, err := rules.OriginalPacketDestination(udpAddr("127.0.0.1:1081"), udpAddr("192.168.1.5:40000")); err == nil {
+			if _, _, err := rules.PacketFlow(udpAddr("127.0.0.1:1081"), udpAddr("192.168.1.5:40000")); err == nil {
 				t.Fatal("a datagram was placed without the kernel")
 			}
 
@@ -305,9 +305,9 @@ func TestIPTablesUDPUnsupported(t *testing.T) {
 	}
 }
 
-// TestIPTablesOriginalPacketDestination checks what the relay is told about
-// the datagrams it receives.
-func TestIPTablesOriginalPacketDestination(t *testing.T) {
+// TestIPTablesPacketFlow checks what the relay is told about the datagrams it
+// receives.
+func TestIPTablesPacketFlow(t *testing.T) {
 	installFakeNetfilter(t)
 	relay := netip.MustParseAddrPort("127.0.0.1:1081")
 	known := map[flowTuple]flowTuple{
@@ -322,13 +322,16 @@ func TestIPTablesOriginalPacketDestination(t *testing.T) {
 
 	rules := &Redirector{}
 	local := net.UDPAddrFromAddrPort(relay)
-	if _, err := rules.OriginalPacketDestination(local, udpAddr("192.168.1.5:40000")); err == nil {
+	if _, _, err := rules.PacketFlow(local, udpAddr("192.168.1.5:40000")); err == nil {
 		t.Fatal("a datagram was placed before the UDP traffic was redirected")
 	}
 	if err := rules.Redirect(spec.Ports{UDP: int(relay.Port())}); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 
+	// The two flows of the socket are told apart by where they come from, and
+	// both name the socket itself.
+	const socket = "192.168.1.5:40000"
 	for remote, want := range map[string]string{
 		"192.168.1.5:40000": "8.8.8.8:443",
 		"192.168.1.5:1024":  "8.8.4.4:443",
@@ -336,7 +339,7 @@ func TestIPTablesOriginalPacketDestination(t *testing.T) {
 		"192.168.1.5:40001": "",
 		"[2001:db8::1]:53":  "",
 	} {
-		dst, err := rules.OriginalPacketDestination(local, udpAddr(remote))
+		client, dst, err := rules.PacketFlow(local, udpAddr(remote))
 		switch {
 		case want == "" && err == nil:
 			t.Errorf("the datagram from %s was placed at %s, want an error", remote, dst)
@@ -344,21 +347,21 @@ func TestIPTablesOriginalPacketDestination(t *testing.T) {
 			t.Logf("the datagram from %s: %v", remote, err)
 		case err != nil:
 			t.Errorf("the datagram from %s: %v", remote, err)
-		case dst.String() != want:
-			t.Errorf("the datagram from %s was placed at %s, want %s", remote, dst, want)
+		case dst.String() != want || client.String() != socket:
+			t.Errorf("the datagram from %s was sent from %s to %s, want from %s to %s", remote, client, dst, socket, want)
 		}
 	}
 
 	// The address of the relay as a socket on both address families has it.
 	mapped := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(relay.Port())}
-	if dst, err := rules.OriginalPacketDestination(mapped, &net.UDPAddr{IP: net.IPv4(192, 168, 1, 5), Port: 40000}); err != nil || dst.String() != "8.8.8.8:443" {
+	if _, dst, err := rules.PacketFlow(mapped, &net.UDPAddr{IP: net.IPv4(192, 168, 1, 5), Port: 40000}); err != nil || dst.String() != "8.8.8.8:443" {
 		t.Errorf("the datagram to %s was placed at %v, %v", mapped, dst, err)
 	}
 
 	if err := rules.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if _, err := rules.OriginalPacketDestination(local, udpAddr("192.168.1.5:40000")); err == nil {
+	if _, _, err := rules.PacketFlow(local, udpAddr("192.168.1.5:40000")); err == nil {
 		t.Fatal("a datagram was placed after the rules were removed")
 	}
 }

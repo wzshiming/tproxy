@@ -36,6 +36,12 @@ type Dialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }
 
+// ListenConfig opens the socket the datagrams of a client leave through, a
+// net.ListenConfig is one and so is a bypass.ListenConfig.
+type ListenConfig interface {
+	ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error)
+}
+
 // Options configures Run, Serve, ServePacket and Clean.
 type Options struct {
 	// Listen is the address Run listens on, and the address Run and Serve open
@@ -52,8 +58,30 @@ type Options struct {
 	// opens such sockets, a Dialer that goes through a proxy has to reach the
 	// proxy through one of them.
 	//
-	// Nil forwards every flow directly, through a bypass.Dialer.
+	// Nil forwards every connection directly, through a bypass.Dialer, and
+	// leaves the datagrams to ListenConfig.
 	Dialer Dialer
+
+	// ListenConfig opens the sockets the UDP relay forwards through, one for
+	// every socket of a client: ListenPacket is called with the "udp4" network
+	// and the address ":0" when a socket of the machine sends its first
+	// datagram. Whatever that socket sends leaves through the one that was
+	// opened for it, with WriteTo and the address the client sent to, so every
+	// destination sees the client behind the same address, the way it would
+	// without the proxy. What ReadFrom returns goes back to the client when it
+	// comes from an address the client sent to, with that address as its
+	// source, and is dropped otherwise. The socket is closed once nothing went
+	// through it for a minute.
+	//
+	// The sockets have to stay out of the redirection like the ones of Dialer,
+	// a bypass.ListenConfig opens such sockets. The TCP connections and the
+	// DNS queries do not use it.
+	//
+	// When it is nil, the datagrams are forwarded through Dialer, every
+	// destination of a client over a "udp" connection of its own. When Dialer
+	// is nil as well, they are forwarded directly through a
+	// bypass.ListenConfig.
+	ListenConfig ListenConfig
 
 	// DNS is the DNS server every query of the machine is relayed to, e.g.
 	// 8.8.8.8, whichever server the query was sent to. The queries are relayed
@@ -180,8 +208,8 @@ func Serve(ctx context.Context, ln net.Listener, opts Options) error {
 
 // ServePacket is Serve for the UDP traffic, with a socket of the caller: the
 // UDP traffic of the machine is redirected to pc and forwarded from there
-// until ctx is done, every flow through a "udp" connection of Options.Dialer.
-// The TCP traffic is left alone.
+// until ctx is done, through the sockets of Options.ListenConfig or the "udp"
+// connections of Options.Dialer. The TCP traffic is left alone.
 //
 // A program that serves the connections and the datagrams separately calls
 // Serve and ServePacket at the same time. The machine has one set of rules,
@@ -230,6 +258,12 @@ func serve(ctx context.Context, opts Options, ln net.Listener, pc net.PacketConn
 	forward := opts.Dialer
 	if forward == nil {
 		forward = &bypass.Dialer{Timeout: dialTimeout}
+	}
+	// The datagrams of a client leave through one socket when nothing says
+	// otherwise, the way they leave the machine without the proxy.
+	packets := opts.ListenConfig
+	if packets == nil && opts.Dialer == nil {
+		packets = bypass.NewListenConfig()
 	}
 
 	var ports redirect.Ports
@@ -303,10 +337,11 @@ func serve(ctx context.Context, opts Options, ln net.Listener, pc net.PacketConn
 	}
 	if pc != nil {
 		udp := &relay.PacketServer{
-			Dialer:              forward,
-			OriginalDestination: rules.OriginalPacketDestination,
-			Logger:              opts.Logger,
-			Verbose:             opts.Verbose,
+			Dialer:       forward,
+			ListenConfig: packets,
+			Flow:         rules.PacketFlow,
+			Logger:       opts.Logger,
+			Verbose:      opts.Verbose,
 		}
 		relays.start("UDP", func(ctx context.Context) error { return udp.Serve(ctx, pc) })
 	}

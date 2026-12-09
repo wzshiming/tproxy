@@ -7,7 +7,9 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,8 +32,10 @@ func (f *fakeRules) OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
 	return net.ResolveTCPAddr("tcp", fakeDestination)
 }
 
-func (f *fakeRules) OriginalPacketDestination(local, remote *net.UDPAddr) (*net.UDPAddr, error) {
-	return net.ResolveUDPAddr("udp", fakePacketDestination)
+// PacketFlow tells the relay that every datagram was meant for the same
+// destination, the client is the socket the datagram was received from.
+func (f *fakeRules) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error) {
+	return remote.AddrPort(), netip.MustParseAddrPort(fakePacketDestination), nil
 }
 
 // waitRedirects returns the ports of the n-th call of Redirect, once it was
@@ -391,4 +395,108 @@ func TestServeRefused(t *testing.T) {
 	dialer.expect(t, "udp "+fakePacketDestination)
 	echoed(t, dialLoopback(t, "udp", first.DNS), "who-is-example")
 	dialer.expect(t, "tcp "+fakeDNSServer)
+}
+
+// echoListen is a ListenConfig whose sockets are on no network, every
+// destination answers with the datagram it was sent. It records what it was
+// asked for and where its sockets sent to.
+type echoListen struct {
+	asked chan string
+}
+
+func (l *echoListen) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	l.asked <- "listen " + network + " " + address
+	return &echoSocket{asked: l.asked, inbox: make(chan echoPacket, 16), done: make(chan struct{})}, nil
+}
+
+func (l *echoListen) expect(t *testing.T, want string) {
+	t.Helper()
+	select {
+	case got := <-l.asked:
+		if got != want {
+			t.Fatalf("the ListenConfig saw %q, want %q", got, want)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the ListenConfig did not see %q", want)
+	}
+}
+
+type echoPacket struct {
+	payload []byte
+	from    net.Addr
+}
+
+type echoSocket struct {
+	asked chan string
+	inbox chan echoPacket
+	done  chan struct{}
+	once  sync.Once
+}
+
+func (s *echoSocket) WriteTo(p []byte, addr net.Addr) (int, error) {
+	s.asked <- "send " + addr.String()
+	s.inbox <- echoPacket{payload: bytes.Clone(p), from: addr}
+	return len(p), nil
+}
+
+func (s *echoSocket) ReadFrom(p []byte) (int, net.Addr, error) {
+	select {
+	case packet := <-s.inbox:
+		return copy(p, packet.payload), packet.from, nil
+	case <-s.done:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+func (s *echoSocket) Close() error {
+	s.once.Do(func() { close(s.done) })
+	return nil
+}
+
+func (s *echoSocket) LocalAddr() net.Addr                { return &net.UDPAddr{IP: net.IPv4zero} }
+func (s *echoSocket) SetDeadline(t time.Time) error      { return nil }
+func (s *echoSocket) SetReadDeadline(t time.Time) error  { return nil }
+func (s *echoSocket) SetWriteDeadline(t time.Time) error { return nil }
+
+// TestServeListenConfig checks which way the datagrams go when the options
+// carry a ListenConfig: through a socket of it for every client, while the
+// connections and the DNS queries keep going through the Dialer.
+func TestServeListenConfig(t *testing.T) {
+	fake := useFakeMachine(t)
+	dialer := startEchoDialer(t)
+	listen := &echoListen{asked: make(chan string, 64)}
+	ln, pc := listenBoth(t)
+	opts := Options{Dialer: dialer, ListenConfig: listen, DNS: fakeDNSServer, Logger: log.New(testWriter{t}, "", 0)}
+
+	call := startServe(t, opts, ln, pc)
+	ports := fake.waitRedirects(t, 1)
+
+	socket := dialLoopback(t, "udp", ports.UDP)
+	echoed(t, socket, "hello-packet")
+	listen.expect(t, "listen udp4 :0")
+	listen.expect(t, "send "+fakePacketDestination)
+	// The socket is kept for the client.
+	echoed(t, socket, "hello-again")
+	listen.expect(t, "send "+fakePacketDestination)
+	// Another client gets another one.
+	echoed(t, dialLoopback(t, "udp", ports.UDP), "hello-other")
+	listen.expect(t, "listen udp4 :0")
+	listen.expect(t, "send "+fakePacketDestination)
+
+	echoed(t, dialLoopback(t, "tcp", ports.TCP), "hello-stream")
+	dialer.expect(t, "tcp "+fakeDestination)
+	echoed(t, dialLoopback(t, "udp", ports.DNS), "who-is-example")
+	dialer.expect(t, "tcp "+fakeDNSServer)
+
+	call.cancel()
+	if err := call.wait(t); err != nil {
+		t.Fatalf("the call returned %v", err)
+	}
+	select {
+	case got := <-dialer.asked:
+		t.Fatalf("the dialer was asked for %q as well", got)
+	case got := <-listen.asked:
+		t.Fatalf("the ListenConfig saw %q as well", got)
+	default:
+	}
 }

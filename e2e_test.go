@@ -23,6 +23,7 @@ import (
 	"net"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -286,62 +287,10 @@ func TestE2EUDPSeveralDestinations(t *testing.T) {
 	fwd := startForwarder(t)
 	runTProxy(t, tproxy.Options{Dialer: fwd, UDP: true, Verbose: true, Bypass: routes[:len(routes)-1]})
 
-	socket, err := net.ListenUDP("udp4", nil)
-	if err != nil {
-		t.Fatalf("failed to open the socket of the client: %v", err)
-	}
-	defer socket.Close()
-
-	// exchange sends a datagram to each of the destinations and waits for the
-	// answers. A datagram may be lost, it is sent again like a client would.
-	// The forwarder echoes, so the answer tells where its datagram was sent.
+	socket := listenClientUDP(t)
 	exchange := func(round string, destinations ...string) {
 		t.Helper()
-		pending := map[string]string{}
-		for _, dst := range destinations {
-			pending[dst] = round + " to " + dst
-		}
-		buf := make([]byte, 2048)
-		for attempt := 0; attempt < 3 && len(pending) > 0; attempt++ {
-			for _, dst := range destinations {
-				payload, ok := pending[dst]
-				if !ok {
-					continue
-				}
-				addr, err := net.ResolveUDPAddr("udp4", dst)
-				if err != nil {
-					t.Fatalf("%q is not a UDP address: %v", dst, err)
-				}
-				if _, err := socket.WriteToUDP([]byte(payload), addr); err != nil {
-					t.Errorf("%s: failed to send the datagram to %s: %v", round, dst, err)
-				}
-			}
-			socket.SetReadDeadline(time.Now().Add(3 * time.Second))
-			for len(pending) > 0 {
-				n, from, err := socket.ReadFromUDP(buf)
-				if err != nil {
-					if !isTimeout(err) {
-						t.Fatalf("%s: failed to read an answer: %v", round, err)
-					}
-					break
-				}
-				answer := string(buf[:n])
-				if !strings.HasSuffix(answer, " to "+from.String()) {
-					t.Errorf("%s: the answer %q came from %s", round, answer, from)
-					continue
-				}
-				// The answer to an earlier attempt is as good as the one to
-				// the last, and the one to an earlier round is late.
-				if pending[from.String()] == answer {
-					delete(pending, from.String())
-				}
-			}
-		}
-		for _, dst := range destinations {
-			if _, ok := pending[dst]; ok {
-				t.Errorf("%s: no answer from %s", round, dst)
-			}
-		}
+		exchangeUDP(t, socket, round, destinations...)
 	}
 
 	exchange("first", testDestinationUDP)
@@ -378,6 +327,285 @@ func TestE2EUDPSeveralDestinations(t *testing.T) {
 		for _, args := range [][]string{{"-v", "-s", "states"}, {"-s", "info"}} {
 			out, _ := exec.Command("pfctl", args...).CombinedOutput()
 			t.Logf("pfctl %s:\n%s", strings.Join(args, " "), out)
+		}
+	}
+}
+
+// listenClientUDP opens the socket of a client of the tests.
+func listenClientUDP(t *testing.T) *net.UDPConn {
+	t.Helper()
+	socket, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		t.Fatalf("failed to open the socket of the client: %v", err)
+	}
+	t.Cleanup(func() { socket.Close() })
+	return socket
+}
+
+// exchangeUDP sends a datagram from a socket to each of the destinations and
+// waits for the answers. A datagram may be lost, it is sent again like a
+// client would. The destinations of the tests echo, so the answer tells where
+// its datagram was sent, and it has to come from that address.
+func exchangeUDP(t *testing.T, socket *net.UDPConn, round string, destinations ...string) {
+	t.Helper()
+	pending := map[string]string{}
+	for _, dst := range destinations {
+		pending[dst] = round + " to " + dst
+	}
+	buf := make([]byte, 2048)
+	for attempt := 0; attempt < 3 && len(pending) > 0; attempt++ {
+		for _, dst := range destinations {
+			payload, ok := pending[dst]
+			if !ok {
+				continue
+			}
+			addr, err := net.ResolveUDPAddr("udp4", dst)
+			if err != nil {
+				t.Fatalf("%q is not a UDP address: %v", dst, err)
+			}
+			if _, err := socket.WriteToUDP([]byte(payload), addr); err != nil {
+				t.Errorf("%s: failed to send the datagram to %s: %v", round, dst, err)
+			}
+		}
+		socket.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for len(pending) > 0 {
+			n, from, err := socket.ReadFromUDP(buf)
+			if err != nil {
+				if !isTimeout(err) {
+					t.Fatalf("%s: failed to read an answer: %v", round, err)
+				}
+				break
+			}
+			answer := string(buf[:n])
+			if !strings.HasSuffix(answer, " to "+from.String()) {
+				t.Errorf("%s: the answer %q came from %s", round, answer, from)
+				continue
+			}
+			// The answer to an earlier attempt is as good as the one to
+			// the last, and the one to an earlier round is late.
+			if pending[from.String()] == answer {
+				delete(pending, from.String())
+			}
+		}
+	}
+	for _, dst := range destinations {
+		if _, ok := pending[dst]; ok {
+			t.Errorf("%s: no answer from %s", round, dst)
+		}
+	}
+}
+
+// packetNetwork is the ListenConfig of the tests. Its sockets are on no
+// network at all: a destination answers what it is sent with the same
+// datagram, so it does not have to exist, and a test makes any address send to
+// a socket.
+type packetNetwork struct {
+	mut     sync.Mutex
+	asked   []string
+	sockets []*packetSocket
+}
+
+func (n *packetNetwork) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	socket := &packetSocket{
+		inbox:  make(chan packetFrom, 64),
+		done:   make(chan struct{}),
+		sentTo: map[string]int{},
+	}
+	n.mut.Lock()
+	defer n.mut.Unlock()
+	n.asked = append(n.asked, network+" "+address)
+	n.sockets = append(n.sockets, socket)
+	return socket, nil
+}
+
+// opened returns the sockets that were opened so far and what was asked for.
+func (n *packetNetwork) opened() ([]*packetSocket, []string) {
+	n.mut.Lock()
+	defer n.mut.Unlock()
+	return append([]*packetSocket(nil), n.sockets...), append([]string(nil), n.asked...)
+}
+
+type packetFrom struct {
+	payload []byte
+	from    net.Addr
+}
+
+// packetSocket is a socket of a packetNetwork.
+type packetSocket struct {
+	inbox chan packetFrom
+	done  chan struct{}
+	close sync.Once
+
+	mut    sync.Mutex
+	sentTo map[string]int
+}
+
+func (s *packetSocket) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if s.closed() {
+		return 0, net.ErrClosed
+	}
+	s.mut.Lock()
+	s.sentTo[addr.String()]++
+	s.mut.Unlock()
+	s.deliver(p, addr)
+	return len(p), nil
+}
+
+// deliver makes the socket receive a datagram from an address.
+func (s *packetSocket) deliver(payload []byte, from net.Addr) {
+	select {
+	case s.inbox <- packetFrom{payload: bytes.Clone(payload), from: from}:
+	default:
+		// Lost, like a datagram that does not fit into the buffer of a socket.
+	}
+}
+
+func (s *packetSocket) ReadFrom(p []byte) (int, net.Addr, error) {
+	select {
+	case packet := <-s.inbox:
+		return copy(p, packet.payload), packet.from, nil
+	case <-s.done:
+		return 0, nil, net.ErrClosed
+	}
+}
+
+// destinations returns the addresses the socket sent to.
+func (s *packetSocket) destinations() []string {
+	s.mut.Lock()
+	defer s.mut.Unlock()
+	var destinations []string
+	for dst := range s.sentTo {
+		destinations = append(destinations, dst)
+	}
+	slices.Sort(destinations)
+	return destinations
+}
+
+func (s *packetSocket) closed() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *packetSocket) Close() error {
+	s.close.Do(func() { close(s.done) })
+	return nil
+}
+
+func (s *packetSocket) LocalAddr() net.Addr                { return &net.UDPAddr{IP: net.IPv4zero} }
+func (s *packetSocket) SetDeadline(t time.Time) error      { return nil }
+func (s *packetSocket) SetReadDeadline(t time.Time) error  { return nil }
+func (s *packetSocket) SetWriteDeadline(t time.Time) error { return nil }
+
+// TestE2EUDPListenConfig checks Options.ListenConfig: whatever a socket of the
+// machine sends leaves through one socket of the ListenConfig, to every
+// destination, and the next socket of the machine gets another one. What such
+// a socket receives reaches the client from the address that sent it, unless
+// the client never sent there.
+func TestE2EUDPListenConfig(t *testing.T) {
+	requirePrivileges(t)
+	requireUDPSupport(t)
+
+	const (
+		otherPort    = "1.2.3.4:9054"
+		otherAddress = "1.2.3.5:9053"
+		stranger     = "1.2.3.5:9054"
+	)
+	routes := bypassAllExcept(t, testDestination)
+	// The Dialer is there for the connections, no datagram goes through it.
+	fwd := startForwarder(t)
+	network := &packetNetwork{}
+	stop := runTProxy(t, tproxy.Options{
+		Dialer:       fwd,
+		ListenConfig: network,
+		UDP:          true,
+		Verbose:      true,
+		Bypass:       routes[:len(routes)-1],
+	})
+
+	socket := listenClientUDP(t)
+	exchangeUDP(t, socket, "first", testDestinationUDP)
+	exchangeUDP(t, socket, "other port", otherPort)
+	exchangeUDP(t, socket, "other address", otherAddress)
+	exchangeUDP(t, socket, "all at once", testDestinationUDP, otherPort, otherAddress)
+	if t.Failed() {
+		return
+	}
+
+	sockets, asked := network.opened()
+	if len(sockets) != 1 {
+		t.Fatalf("the datagrams of one socket left through %d sockets, want 1", len(sockets))
+	}
+	if asked[0] != "udp4 :0" {
+		t.Errorf("the socket was asked for with %q, want %q", asked[0], "udp4 :0")
+	}
+	want := []string{testDestinationUDP, otherPort, otherAddress}
+	slices.Sort(want)
+	if got := sockets[0].destinations(); !slices.Equal(got, want) {
+		t.Errorf("the socket sent to %v, want %v", got, want)
+	}
+
+	// A destination sends on its own, and so does an address the client never
+	// sent to. The second one has nothing to carry it back and is dropped,
+	// the datagrams are relayed in the order the socket received them.
+	udpAddr := func(address string) *net.UDPAddr {
+		addr, err := net.ResolveUDPAddr("udp4", address)
+		if err != nil {
+			t.Fatalf("%q is not a UDP address: %v", address, err)
+		}
+		return addr
+	}
+	buf := make([]byte, 2048)
+	pushed := false
+	for attempt := 0; attempt < 3 && !pushed; attempt++ {
+		sockets[0].deliver([]byte("unsolicited"), udpAddr(stranger))
+		sockets[0].deliver([]byte("pushed"), udpAddr(otherPort))
+		socket.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for !pushed {
+			n, from, err := socket.ReadFromUDP(buf)
+			if err != nil {
+				if !isTimeout(err) {
+					t.Fatalf("failed to read what the destination sent: %v", err)
+				}
+				break
+			}
+			switch got := string(buf[:n]); {
+			case got == "pushed" && from.String() == otherPort:
+				pushed = true
+			case strings.Contains(got, " to "):
+				// A late echo of the rounds before.
+			default:
+				t.Fatalf("the client received %q from %s", got, from)
+			}
+		}
+	}
+	if !pushed {
+		t.Errorf("the client did not receive what %s sent on its own", otherPort)
+	}
+	socket.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	if n, from, err := socket.ReadFromUDP(buf); err == nil {
+		t.Errorf("the client received %q from %s after the last datagram", buf[:n], from)
+	}
+
+	// Another socket of the machine.
+	second := listenClientUDP(t)
+	exchangeUDP(t, second, "second socket", testDestinationUDP, otherPort)
+	sockets, _ = network.opened()
+	if len(sockets) != 2 {
+		t.Fatalf("the datagrams of two sockets left through %d sockets, want 2", len(sockets))
+	}
+	if got, want := sockets[1].destinations(), []string{testDestinationUDP, otherPort}; !slices.Equal(got, want) {
+		t.Errorf("the second socket sent to %v, want %v", got, want)
+	}
+	expectNoDestination(t, fwd.destinations, 0)
+
+	stop()
+	for i, socket := range sockets {
+		if !socket.closed() {
+			t.Errorf("socket %d is still open after the proxy stopped", i)
 		}
 	}
 }
