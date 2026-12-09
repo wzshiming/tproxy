@@ -15,9 +15,10 @@ go install github.com/wzshiming/tproxy/cmd/tproxy@latest
 ```
 
 On Windows the [WinDivert](https://reqrypt.org/windivert.html) library is used
-to redirect the traffic, put `WinDivert.dll` and `WinDivert64.sys` next to
-`tproxy.exe`. The driver is installed on demand and is removed again on the
-next reboot. A redirected connection arrives at the proxy as inbound traffic,
+to redirect the traffic, through [wzshiming/windivert](https://github.com/wzshiming/windivert),
+which embeds `WinDivert.dll` and its driver into `tproxy.exe`, nothing has to
+be put next to it. The driver is installed on demand and is removed again on
+the next reboot. A redirected connection arrives at the proxy as inbound traffic,
 so the firewall has to let `tproxy.exe` accept incoming connections.
 
 ## Usage

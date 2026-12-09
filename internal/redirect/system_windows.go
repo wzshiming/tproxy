@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"net"
 
-	"github.com/wzshiming/tproxy/internal/windivert"
+	"github.com/wzshiming/tproxy/internal/redirect/divert"
 )
 
 // ListenAddr is the address the transparent proxy has to listen on for the
@@ -48,10 +48,5 @@ func CheckPacketAddr(addr net.Addr) error {
 // system, redirecting the traffic needs Administrator privileges and the
 // WinDivert driver, which is installed on demand by the first handle.
 func CheckPrivileges() error {
-	// The filter matches nothing, so the traffic of the machine is left alone.
-	handle, err := windivert.Open("false")
-	if err != nil {
-		return err
-	}
-	return windivert.Close(handle)
+	return divert.CheckPrivileges()
 }

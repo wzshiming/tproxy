@@ -5,7 +5,7 @@ import (
 
 	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
-	"github.com/wzshiming/tproxy/internal/windivert"
+	"github.com/wzshiming/windivert"
 )
 
 // Redirector redirects the traffic with WinDivert.
@@ -53,9 +53,9 @@ func (w *Redirector) Redirect(ports spec.Ports) error {
 	w.mut.Lock()
 	defer w.mut.Unlock()
 
-	priority := windivert.DefaultPriority
+	priority := defaultPriority
 	if w.session != nil {
-		if w.session.priority > windivert.LowestPriority {
+		if w.session.priority > lowestPriority {
 			priority = w.session.priority - 1
 		} else {
 			// No handle fits below the loop that runs, it has to stop first.
@@ -97,21 +97,21 @@ func (w *Redirector) Redirect(ports spec.Ports) error {
 // takes a filter of a limited size though, and a long list of networks does
 // not fit into it. The handle is opened without them then and the networks are
 // returned, the loop has to let their traffic through itself.
-func (w *Redirector) open(ports spec.Ports, priority int16) (windivert.Handle, []cidr.Range, error) {
+func (w *Redirector) open(ports spec.Ports, priority int16) (*windivert.Handle, []cidr.Range, error) {
 	bypass, err := cidr.Merge(w.bypassCidrs)
 	if err != nil {
-		return windivert.InvalidHandle, nil, err
+		return nil, nil, err
 	}
-	handle, err := windivert.OpenAt(w.filter(ports, bypass), priority)
+	handle, err := openHandle(w.filter(ports, bypass), priority)
 	if err == nil || len(bypass) == 0 {
 		return handle, nil, err
 	}
 
 	// Whatever the reason was, the filter without the networks fails for it
 	// as well when the networks were not the problem.
-	handle, retryErr := windivert.OpenAt(w.filter(ports, nil), priority)
+	handle, retryErr := openHandle(w.filter(ports, nil), priority)
 	if retryErr != nil {
-		return windivert.InvalidHandle, nil, err
+		return nil, nil, err
 	}
 	return handle, bypass, nil
 }

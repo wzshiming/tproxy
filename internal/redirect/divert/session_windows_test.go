@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/wzshiming/tproxy/internal/cidr"
-	"github.com/wzshiming/tproxy/internal/windivert"
+	"github.com/wzshiming/windivert"
 )
 
 var (
