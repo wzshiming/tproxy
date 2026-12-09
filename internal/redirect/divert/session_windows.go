@@ -140,7 +140,7 @@ func (s *divertSession) rewrite(packet []byte, addr *windivert.Address, now time
 	if s.isAnswer(proto, srcPort) {
 		// An answer of the proxy, the client is waiting for it on the address
 		// it asked for in the first place.
-		port, ok := redirected.answer(proto, dst, dstPort, flags, now)
+		port, client, ok := redirected.answer(proto, dst, dstPort, flags, now)
 		if !ok {
 			// Nothing was redirected to this address, the connection was not
 			// opened by a client of the proxy.
@@ -148,6 +148,7 @@ func (s *divertSession) rewrite(packet []byte, addr *windivert.Address, now time
 		}
 		reflect(src, dst, addr)
 		binary.BigEndian.PutUint16(header[0:2], port)
+		binary.BigEndian.PutUint16(header[2:4], client)
 		return actionReflect
 	}
 
@@ -156,28 +157,32 @@ func (s *divertSession) rewrite(packet []byte, addr *windivert.Address, now time
 		return actionPass
 	}
 
-	switch {
-	case proto == syscall.IPPROTO_TCP && flags&(tcpSYN|tcpACK) == tcpSYN:
+	// seen is the port the relay sees the flow come from, the port of the
+	// client unless the table had to give the flow another one.
+	var seen uint16
+	if proto == syscall.IPPROTO_TCP && flags&(tcpSYN|tcpACK) == tcpSYN {
 		// A client opens a connection, this is where its redirection starts.
-		redirected.open(proto, dst, srcPort, dstPort, now)
-	case redirected.forward(proto, dst, srcPort, dstPort, flags, now):
-	case proto == syscall.IPPROTO_TCP:
+		seen = redirected.open(proto, dst, srcPort, dstPort, now)
+	} else if port, ok := redirected.forward(proto, dst, srcPort, dstPort, flags, now); ok {
+		seen = port
+	} else if proto == syscall.IPPROTO_TCP {
 		// The connection was not opened by a client while the redirection was
 		// active. The packet answers a connection another machine opened to
 		// this one, or it belongs to a connection that is older than the
 		// redirection.
 		return actionPass
-	case redirected.answersReceived(dst, dstPort, srcPort, now):
+	} else if redirected.answersReceived(dst, dstPort, srcPort, now) {
 		// The datagram answers one another machine sent first.
 		return actionPass
-	default:
+	} else {
 		// The first datagram of a flow of a client.
-		redirected.open(proto, dst, srcPort, dstPort, now)
+		seen = redirected.open(proto, dst, srcPort, dstPort, now)
 	}
 
 	// The destination the client asked for is kept so the proxy can read it
 	// back, only the port has to be remembered, the table does that.
 	reflect(src, dst, addr)
+	binary.BigEndian.PutUint16(header[0:2], seen)
 	binary.BigEndian.PutUint16(header[2:4], localPort)
 	return actionReflect
 }

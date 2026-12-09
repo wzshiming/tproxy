@@ -259,6 +259,121 @@ func TestE2EUDPBypassPort(t *testing.T) {
 	expectNoDestination(t, fwd.destinations, 2*time.Second)
 }
 
+// TestE2EUDPSeveralDestinations checks a socket that talks to several
+// destinations at once, which only a UDP socket does: a STUN client asks two
+// ports of its server, a resolver asks two servers. Every answer has to come
+// from the address its datagram was sent to, and every destination is a flow
+// of its own for the Dialer.
+func TestE2EUDPSeveralDestinations(t *testing.T) {
+	requirePrivileges(t)
+	requireUDPSupport(t)
+
+	const (
+		otherPort    = "1.2.3.4:9054"
+		otherAddress = "1.2.3.5:9053"
+	)
+	// The address next to the test destination is redirected as well, the
+	// last route is the one that would leave it alone.
+	routes := bypassAllExcept(t, testDestination)
+	fwd := startForwarder(t)
+	runTProxy(t, tproxy.Options{Dialer: fwd, UDP: true, Verbose: true, Bypass: routes[:len(routes)-1]})
+
+	socket, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		t.Fatalf("failed to open the socket of the client: %v", err)
+	}
+	defer socket.Close()
+
+	// exchange sends a datagram to each of the destinations and waits for the
+	// answers. A datagram may be lost, it is sent again like a client would.
+	// The forwarder echoes, so the answer tells where its datagram was sent.
+	exchange := func(round string, destinations ...string) {
+		t.Helper()
+		pending := map[string]string{}
+		for _, dst := range destinations {
+			pending[dst] = round + " to " + dst
+		}
+		buf := make([]byte, 2048)
+		for attempt := 0; attempt < 3 && len(pending) > 0; attempt++ {
+			for _, dst := range destinations {
+				payload, ok := pending[dst]
+				if !ok {
+					continue
+				}
+				addr, err := net.ResolveUDPAddr("udp4", dst)
+				if err != nil {
+					t.Fatalf("%q is not a UDP address: %v", dst, err)
+				}
+				if _, err := socket.WriteToUDP([]byte(payload), addr); err != nil {
+					t.Errorf("%s: failed to send the datagram to %s: %v", round, dst, err)
+				}
+			}
+			socket.SetReadDeadline(time.Now().Add(3 * time.Second))
+			for len(pending) > 0 {
+				n, from, err := socket.ReadFromUDP(buf)
+				if err != nil {
+					if !isTimeout(err) {
+						t.Fatalf("%s: failed to read an answer: %v", round, err)
+					}
+					break
+				}
+				answer := string(buf[:n])
+				if !strings.HasSuffix(answer, " to "+from.String()) {
+					t.Errorf("%s: the answer %q came from %s", round, answer, from)
+					continue
+				}
+				// The answer to an earlier attempt is as good as the one to
+				// the last, and the one to an earlier round is late.
+				if pending[from.String()] == answer {
+					delete(pending, from.String())
+				}
+			}
+		}
+		for _, dst := range destinations {
+			if _, ok := pending[dst]; ok {
+				t.Errorf("%s: no answer from %s", round, dst)
+			}
+		}
+	}
+
+	exchange("first", testDestinationUDP)
+	// The first flow is still open when the socket turns to the others, they
+	// share the port of the client, and the address or the port they go to.
+	exchange("other port", otherPort)
+	exchange("other address", otherAddress)
+	exchange("all at once", testDestinationUDP, otherPort, otherAddress)
+	exchange("backwards", otherAddress, otherPort, testDestinationUDP)
+
+	// Every destination is one flow, which is found again every time.
+	asked := map[string]int{}
+	for more := true; more; {
+		select {
+		case dst := <-fwd.destinations:
+			asked[dst]++
+		default:
+			more = false
+		}
+	}
+	for _, dst := range []string{testDestinationUDP, otherPort, otherAddress} {
+		if asked[dst] != 1 {
+			t.Errorf("the dialer was asked for %s %d times, want once", dst, asked[dst])
+		}
+		delete(asked, dst)
+	}
+	if len(asked) != 0 {
+		t.Errorf("the dialer was asked for other destinations: %v", asked)
+	}
+
+	if t.Failed() && runtime.GOOS == "darwin" {
+		// What the packet filter made of the flows, a flow it could not keep
+		// track of is counted as state-insert.
+		for _, args := range [][]string{{"-v", "-s", "states"}, {"-s", "info"}} {
+			out, _ := exec.Command("pfctl", args...).CombinedOutput()
+			t.Logf("pfctl %s:\n%s", strings.Join(args, " "), out)
+		}
+	}
+}
+
 // requireUDPSupport skips the test on the platforms whose redirect backend
 // cannot redirect UDP yet.
 func requireUDPSupport(t *testing.T) {

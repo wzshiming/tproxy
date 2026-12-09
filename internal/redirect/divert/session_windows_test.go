@@ -211,6 +211,55 @@ func TestRewriteUDPRelay(t *testing.T) {
 		udpPacket(testRemote, testLocal, 50002, 1081))
 }
 
+// TestRewriteUDPSeveralPorts checks a socket that talks to two ports of one
+// address at once. Both flows reach the relay from the address of the
+// destination, they have to come from different ports there, and what the
+// relay answers has to go back to the one socket from the port it belongs to.
+func TestRewriteUDPSeveralPorts(t *testing.T) {
+	defer redirected.reset()
+	session := &divertSession{snetPort: 1080, udpPort: 1081}
+
+	expectReflected(t, session,
+		udpPacket(testLocal, testRemote, 50000, 3478),
+		udpPacket(testRemote, testLocal, 50000, 1081))
+
+	second := udpPacket(testLocal, testRemote, 50000, 3479)
+	if got, outbound := captured(session, second, true); got != actionReflect || outbound {
+		t.Fatalf("rewrite of the second flow = %v, outbound %v, want it reflected", got, outbound)
+	}
+	seen := binary.BigEndian.Uint16(second[20:22])
+	if seen == 50000 {
+		t.Fatal("the two flows reach the relay from the same address and port")
+	}
+	if want := udpPacket(testRemote, testLocal, seen, 1081); !bytes.Equal(second, want) {
+		t.Fatalf("the second flow was not reflected the right way:\n%v\n%v", second, want)
+	}
+
+	// The answers of the relay, to the address and the port it saw each flow
+	// come from.
+	expectReflected(t, session,
+		udpPacket(testLocal, testRemote, 1081, 50000),
+		udpPacket(testRemote, testLocal, 3478, 50000))
+	expectReflected(t, session,
+		udpPacket(testLocal, testRemote, 1081, seen),
+		udpPacket(testRemote, testLocal, 3479, 50000))
+
+	// The flows stay what they are, in whatever order the socket sends.
+	for range 2 {
+		expectReflected(t, session,
+			udpPacket(testLocal, testRemote, 50000, 3479),
+			udpPacket(testRemote, testLocal, seen, 1081))
+		expectReflected(t, session,
+			udpPacket(testLocal, testRemote, 50000, 3478),
+			udpPacket(testRemote, testLocal, 50000, 1081))
+	}
+	for port, want := range map[uint16]uint16{50000: 3478, seen: 3479} {
+		if got, ok := redirected.lookup(syscall.IPPROTO_UDP, testRemote[:], port); !ok || got != want {
+			t.Fatalf("the flow from port %d was meant for port %d, %v, want %d", port, got, ok, want)
+		}
+	}
+}
+
 // TestRewriteLeavesAnswersToReceivedDatagrams checks that what the machine
 // answers to a datagram another machine sent is not taken for the flow of a
 // client, a server on this machine would answer from the socket of the relay

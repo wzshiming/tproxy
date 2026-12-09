@@ -65,9 +65,14 @@ const (
 	finRelay
 )
 
-// flowKey names a flow a client opened. The address is the one of the
-// destination and the port the one the client sends from, that is all a
-// reflected packet carries as its source, see reflect.
+// flowKey names a flow a client opened the way its relay sees it. The address
+// is the one of the destination and the port the one the flow seems to come
+// from, that is all a reflected packet carries as its source, see reflect.
+//
+// The port is the one the client sends from, most of the time. A UDP socket
+// may talk to several ports of one address at once though, and the relay has
+// to tell these flows apart: all but the first one are given a port of their
+// own, see flowTable.open.
 type flowKey struct {
 	proto uint8
 	addr  [4]byte
@@ -76,10 +81,20 @@ type flowKey struct {
 
 type flow struct {
 	// port is the port of the destination the client asked for.
-	port    uint16
+	port uint16
+	// client is the port the client sends from.
+	client  uint16
 	state   flowState
 	fins    uint8
 	expires time.Time
+}
+
+// movedKey names a UDP flow the way its client sends it, for the flows that
+// could not keep the port of the client.
+type movedKey struct {
+	addr    [4]byte
+	client  uint16
+	dstPort uint16
 }
 
 // receivedKey names a conversation another machine started, a datagram that
@@ -100,69 +115,139 @@ type receivedKey struct {
 // asks to open it, was seen leaving. A UDP flow has no such packet, it belongs
 // to a client unless a datagram of the same conversation was received first.
 type flowTable struct {
-	mut      sync.Mutex
-	flows    map[flowKey]flow
+	mut   sync.Mutex
+	flows map[flowKey]flow
+	// moved are the ports of the flows that could not keep the port of their
+	// client.
+	moved    map[movedKey]uint16
 	received map[receivedKey]time.Time
 	swept    time.Time
+	// spare is where the search for the port of the next flow that cannot
+	// keep its own starts.
+	spare uint16
 }
 
 func newFlowTable() *flowTable {
-	return &flowTable{flows: map[flowKey]flow{}, received: map[receivedKey]time.Time{}}
+	return &flowTable{flows: map[flowKey]flow{}, moved: map[movedKey]uint16{}, received: map[receivedKey]time.Time{}}
 }
 
 // open records the flow a client starts from port to dstPort of addr, it is
-// redirected from now on. An earlier flow of the same port to the same address
-// is over, the port would not have been used again otherwise.
-func (t *flowTable) open(proto uint8, addr []byte, port, dstPort uint16, now time.Time) {
+// redirected from now on, and returns the port the relay sees it come from.
+//
+// That is the port of the client, unless a UDP flow from the same port to
+// another port of the same address is still going on. A socket that talks to
+// two ports of one address has two flows the relay could not tell apart, the
+// second one is given a port of its own. An earlier TCP connection from the
+// same port to the same address is over, the port would not have been used
+// again otherwise.
+func (t *flowTable) open(proto uint8, addr []byte, port, dstPort uint16, now time.Time) uint16 {
 	t.mut.Lock()
 	defer t.mut.Unlock()
 
-	entry := flow{port: dstPort, state: flowOpen}
+	entry := flow{port: dstPort, client: port, state: flowOpen}
 	if proto == syscall.IPPROTO_TCP {
 		entry.state = flowOpening
 	}
 	entry.expires = now.Add(ttl(proto, entry.state))
-	t.flows[key(proto, addr, port)] = entry
+
+	seen := port
+	if proto == syscall.IPPROTO_UDP {
+		if known, _, ok := t.find(proto, addr, port, dstPort, now); ok {
+			// The flow is going on, it stays where it is.
+			seen = known
+		} else if _, taken := t.live(key(proto, addr, port), now); taken {
+			if spare, ok := t.sparePort(addr, now); ok {
+				seen = spare
+			}
+			// Without a port to spare the flow takes the place of the other
+			// one, as good as it gets with every port of the address in use.
+		}
+	}
+	t.drop(key(proto, addr, seen))
+	t.flows[key(proto, addr, seen)] = entry
+	if seen != port {
+		t.moved[movedKeyOf(addr, port, dstPort)] = seen
+	}
 	t.sweep(now)
+	return seen
+}
+
+// sparePort finds a port no flow to addr seems to come from. The caller holds
+// the lock.
+func (t *flowTable) sparePort(addr []byte, now time.Time) (uint16, bool) {
+	const first, last = 1024, 65535
+	if t.spare < first {
+		t.spare = first
+	}
+	for range last - first + 1 {
+		port := t.spare
+		if t.spare == last {
+			t.spare = first
+		} else {
+			t.spare++
+		}
+		if _, ok := t.live(key(syscall.IPPROTO_UDP, addr, port), now); !ok {
+			return port, true
+		}
+	}
+	return 0, false
+}
+
+// find returns the port the relay sees the flow come from that a client sends
+// from port to dstPort of addr, and the flow. The caller holds the lock.
+func (t *flowTable) find(proto uint8, addr []byte, port, dstPort uint16, now time.Time) (uint16, flow, bool) {
+	if entry, ok := t.live(key(proto, addr, port), now); ok && entry.client == port && entry.port == dstPort {
+		return port, entry, true
+	}
+	if proto != syscall.IPPROTO_UDP {
+		return 0, flow{}, false
+	}
+	seen, ok := t.moved[movedKeyOf(addr, port, dstPort)]
+	if !ok {
+		return 0, flow{}, false
+	}
+	entry, ok := t.live(key(proto, addr, seen), now)
+	return seen, entry, ok
 }
 
 // forward reports whether a packet a client sends from port to dstPort of addr
-// belongs to a flow that is redirected, and keeps that flow alive. flags are
-// the flags of a TCP packet.
-func (t *flowTable) forward(proto uint8, addr []byte, port, dstPort uint16, flags uint8, now time.Time) bool {
+// belongs to a flow that is redirected, and keeps that flow alive. It returns
+// the port the relay sees the flow come from. flags are the flags of a TCP
+// packet.
+func (t *flowTable) forward(proto uint8, addr []byte, port, dstPort uint16, flags uint8, now time.Time) (uint16, bool) {
 	t.mut.Lock()
 	defer t.mut.Unlock()
 
-	k := key(proto, addr, port)
-	entry, ok := t.live(k, now)
-	if !ok || entry.port != dstPort {
-		return false
+	seen, entry, ok := t.find(proto, addr, port, dstPort, now)
+	if !ok {
+		return 0, false
 	}
-	t.flows[k] = entry.seen(proto, flags, finClient, now)
-	return true
+	t.flows[key(proto, addr, seen)] = entry.seen(proto, flags, finClient, now)
+	return seen, true
 }
 
-// answer returns the port a client asked for when it opened the flow from port
-// to addr, for a packet a relay sends back to it, and keeps that flow alive.
-// flags are the flags of a TCP packet.
-func (t *flowTable) answer(proto uint8, addr []byte, port uint16, flags uint8, now time.Time) (uint16, bool) {
+// answer returns where a packet belongs that a relay sends back to port of
+// addr, the port the relay saw the flow come from: the port the client asked
+// for when it opened the flow, and the port it sends from. It keeps the flow
+// alive. flags are the flags of a TCP packet.
+func (t *flowTable) answer(proto uint8, addr []byte, port uint16, flags uint8, now time.Time) (dstPort, client uint16, ok bool) {
 	t.mut.Lock()
 	defer t.mut.Unlock()
 
 	k := key(proto, addr, port)
 	entry, ok := t.live(k, now)
 	if !ok {
-		return 0, false
+		return 0, 0, false
 	}
 	if entry.state == flowOpening {
 		entry.state = flowOpen
 	}
 	t.flows[k] = entry.seen(proto, flags, finRelay, now)
-	return entry.port, true
+	return entry.port, entry.client, true
 }
 
-// lookup returns the port a client asked for when it opened the flow from port
-// to addr.
+// lookup returns the port a client asked for when it opened the flow the
+// relay sees coming from port of addr.
 func (t *flowTable) lookup(proto uint8, addr []byte, port uint16) (uint16, bool) {
 	t.mut.Lock()
 	defer t.mut.Unlock()
@@ -179,7 +264,7 @@ func (t *flowTable) receive(addr []byte, remotePort, localPort uint16, now time.
 	t.mut.Lock()
 	defer t.mut.Unlock()
 
-	if entry, ok := t.live(key(syscall.IPPROTO_UDP, addr, localPort), now); ok && entry.port == remotePort {
+	if _, _, ok := t.find(syscall.IPPROTO_UDP, addr, localPort, remotePort, now); ok {
 		return
 	}
 	k := receivedKeyOf(addr, remotePort, localPort)
@@ -220,6 +305,7 @@ func (t *flowTable) reset() {
 	defer t.mut.Unlock()
 
 	clear(t.flows)
+	clear(t.moved)
 	clear(t.received)
 	t.swept = time.Time{}
 }
@@ -231,10 +317,23 @@ func (t *flowTable) live(k flowKey, now time.Time) (flow, bool) {
 		return flow{}, false
 	}
 	if !now.Before(entry.expires) {
-		delete(t.flows, k)
+		t.drop(k)
 		return flow{}, false
 	}
 	return entry, true
+}
+
+// drop forgets a flow, and the port it was given when it could not keep the
+// one of its client. The caller holds the lock.
+func (t *flowTable) drop(k flowKey) {
+	entry, ok := t.flows[k]
+	if !ok {
+		return
+	}
+	delete(t.flows, k)
+	if entry.client != k.port {
+		delete(t.moved, movedKeyOf(k.addr[:], entry.client, entry.port))
+	}
 }
 
 // sweep drops the entries that are over, from time to time. The caller holds
@@ -246,7 +345,7 @@ func (t *flowTable) sweep(now time.Time) {
 	t.swept = now
 	for k, entry := range t.flows {
 		if !now.Before(entry.expires) {
-			delete(t.flows, k)
+			t.drop(k)
 		}
 	}
 	for k, expires := range t.received {
@@ -283,6 +382,12 @@ func ttl(proto uint8, state flowState) time.Duration {
 
 func key(proto uint8, addr []byte, port uint16) flowKey {
 	k := flowKey{proto: proto, port: port}
+	copy(k.addr[:], addr)
+	return k
+}
+
+func movedKeyOf(addr []byte, client, dstPort uint16) movedKey {
+	k := movedKey{client: client, dstPort: dstPort}
 	copy(k.addr[:], addr)
 	return k
 }
