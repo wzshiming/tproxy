@@ -78,6 +78,25 @@ func TestE2EInbound(t *testing.T) {
 	runSides(t, side(machineNS, "machine"), side(networkNS, "client"))
 }
 
+// TestE2EOlderConnection checks that a connection that was open before the
+// proxy started goes on the way it was. The machine of the test has no
+// firewall, its kernel only starts to keep track of the connections with the
+// rules of the proxy, and takes the next packet of the connection for the
+// first one then.
+func TestE2EOlderConnection(t *testing.T) {
+	switch os.Getenv(sideEnv) {
+	case "destination":
+		serveDestination(t)
+		return
+	case "machine":
+		dialBeforeProxy(t)
+		return
+	}
+
+	side := twoMachines(t)
+	runSides(t, side(networkNS, "destination"), side(machineNS, "machine"))
+}
+
 // TestE2EUDPDirect is TestE2EDirect for the datagrams: a captured flow is
 // forwarded to the destination it was meant for, which answers for real, and
 // the answer comes back from the address the client sent to. It also checks
@@ -326,6 +345,34 @@ func dialDirect(t *testing.T) {
 		t.Fatalf("the destination saw the client itself at %s, the connection was not captured", seen)
 	}
 	t.Logf("the client is %s, the destination was reached from %s", conn.LocalAddr(), seen)
+}
+
+// dialBeforeProxy is the machine whose traffic is captured, with a connection
+// that is older than the proxy.
+func dialBeforeProxy(t *testing.T) {
+	requirePrivileges(t)
+
+	older := dialDestination(t, testDestinationAddr)
+	if seen := greetedEcho(t, older); seen != older.LocalAddr().String() {
+		t.Fatalf("the destination saw %s before the proxy started, the client is %s", seen, older.LocalAddr())
+	}
+
+	runTProxy(t, tproxy.Options{Verbose: true})
+
+	// The connection still reaches the destination it was opened to, the
+	// proxy never saw it open and could not carry it on.
+	if err := echo(older, []byte("hello-after")); err != nil {
+		t.Fatalf("the connection that was open before the proxy started broke: %v", err)
+	}
+
+	// A new one is captured.
+	conn := dialDestination(t, testDestinationAddr)
+	if seen := greetedEcho(t, conn); seen == conn.LocalAddr().String() {
+		t.Fatalf("the destination saw the client itself at %s, the new connection was not captured", seen)
+	}
+	if err := echo(older, []byte("hello-again")); err != nil {
+		t.Fatalf("the connection that was open before the proxy started broke: %v", err)
+	}
 }
 
 // serveInbound is the machine whose traffic is captured, serving the clients of

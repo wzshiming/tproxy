@@ -38,7 +38,7 @@ func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 		"-t nat -A SNET -m set --match-set BYPASS_SNET dst -j RETURN -m comment --comment tproxy",
 		"-t nat -A SNET -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
 		"-t nat -A SNET -p udp --dport 53 -j REDIRECT --to-ports 1053 -m comment --comment tproxy",
-		"-t nat -A SNET -p tcp -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
+		"-t nat -A SNET -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
 		"-t nat -A OUTPUT -p tcp -j SNET -m comment --comment tproxy",
 		"-t nat -A OUTPUT -p udp --dport 53 -j SNET -m comment --comment tproxy",
 	} {
@@ -122,7 +122,7 @@ func TestIPTablesFallsBackWithoutIPSetSupport(t *testing.T) {
 			iptables := readTestLog(t, iptablesLog)
 			for _, want := range []string{
 				"-t nat -A SNET -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy",
-				"-t nat -A SNET -p tcp -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
+				"-t nat -A SNET -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
 			} {
 				if !strings.Contains(iptables, want) {
 					t.Errorf("iptables log is missing %q:\n%s", want, iptables)
@@ -191,7 +191,7 @@ func TestIPTablesUDP(t *testing.T) {
 			"-t nat -A SNET -p udp --dport 67 -j RETURN -m comment --comment tproxy",
 			"-t nat -A SNET -p udp --dport 5353 -j RETURN -m comment --comment tproxy",
 			"-t nat -A SNET -p udp --dport 53 -j REDIRECT --to-ports 1053 -m comment --comment tproxy",
-			"-t nat -A SNET -p tcp -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
+			"-t nat -A SNET -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
 			"-t nat -A SNET -p udp -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
 			"-t nat -A OUTPUT -p tcp -j SNET -m comment --comment tproxy",
 			"-t nat -A OUTPUT -p udp -j SNET -m comment --comment tproxy",

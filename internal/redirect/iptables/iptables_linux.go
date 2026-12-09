@@ -21,7 +21,11 @@ import (
 // The nat table only sees the packet that opens a flow, the rest of the flow
 // follows what the connection tracking of the kernel remembers of it. What the
 // machine answers to a flow another machine opened never reaches the rules and
-// stays the way it is.
+// stays the way it is, and so does a connection that is older than the rules.
+// A UDP flow that is older is left alone when the kernel was tracking it by
+// then, which a machine with a firewall does, and is redirected from its next
+// datagram on otherwise: nothing tells the first datagram of a flow from the
+// others.
 type Redirector struct {
 	mut         sync.Mutex
 	bypassCidrs []string
@@ -92,7 +96,13 @@ func (r *Redirector) Redirect(ports spec.Ports) error {
 		rules = append(rules, []string{"-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.DNS)})
 	}
 	if ports.TCP != 0 {
-		rules = append(rules, []string{"-p", "tcp", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.TCP)})
+		// Only the packet that opens a connection starts a redirection. The
+		// kernel keeps track of the connections for as long as a rule asks
+		// for it, on a machine without a firewall it starts with these
+		// rules, and takes the next packet of a connection that was open
+		// before for a new flow. Redirecting it would hand the proxy the
+		// middle of a connection, which it could only reset.
+		rules = append(rules, []string{"-p", "tcp", "--syn", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.TCP)})
 	}
 	if ports.UDP != 0 {
 		rules = append(rules, []string{"-p", "udp", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.UDP)})
