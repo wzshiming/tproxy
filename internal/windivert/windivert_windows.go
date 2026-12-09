@@ -13,8 +13,8 @@ const (
 	layerNetwork = 0
 	shutdownBoth = 3
 
-	// priority of the handle, the default is a good middle ground.
-	priority = 0
+	// defaultPriority of a handle, a good middle ground.
+	defaultPriority = 0
 
 	// errAccessDenied is reported by WinDivertOpen when the process does not
 	// have Administrator privileges.
@@ -68,6 +68,13 @@ func (a *Address) SetOutbound(outbound bool) {
 
 // Open captures the packets that match the filter at the network layer.
 func Open(filter string) (Handle, error) {
+	return OpenAt(filter, defaultPriority)
+}
+
+// OpenAt is Open with a priority of its own. A packet passes the handles from
+// the highest priority to the lowest, and what a handle injects is only seen
+// by the handles below it. The priority of Open is 0.
+func OpenAt(filter string, priority int16) (Handle, error) {
 	if err := dll.Load(); err != nil {
 		return InvalidHandle, fmt.Errorf("WinDivert.dll is required: %w", err)
 	}
