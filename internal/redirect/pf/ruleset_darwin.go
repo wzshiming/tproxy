@@ -32,7 +32,9 @@ func (pf *Redirector) anchorRuleset(ports spec.Ports) string {
 	if ports.UDP != 0 && bypassPorts != "" {
 		fmt.Fprintf(buf, "no rdr on $lo inet proto udp from any to any port %s\n", bypassPorts)
 	}
-	fmt.Fprintf(buf, "rdr on $lo inet proto tcp from any to any port 1:65535 -> %s port %d\n", localHost, ports.TCP)
+	if ports.TCP != 0 {
+		fmt.Fprintf(buf, "rdr on $lo inet proto tcp from any to any port 1:65535 -> %s port %d\n", localHost, ports.TCP)
+	}
 	if ports.DNS != 0 {
 		fmt.Fprintf(buf, "rdr on $lo inet proto udp from any to any port 53 -> %s port %d\n", localHost, ports.DNS)
 	}
@@ -58,7 +60,9 @@ func (pf *Redirector) anchorRuleset(ports spec.Ports) string {
 	// to a connection another machine opened, and the packets of a connection
 	// that is older than these rules, match no state and leave the way they
 	// are, sending them to the proxy would cut the connection off.
-	fmt.Fprintf(buf, "pass out on $dev route-to $lo inet proto tcp from any to any port 1:65535 flags S/SA keep state\n")
+	if ports.TCP != 0 {
+		fmt.Fprintf(buf, "pass out on $dev route-to $lo inet proto tcp from any to any port 1:65535 flags S/SA keep state\n")
+	}
 	switch {
 	case ports.UDP != 0:
 		// The whole UDP range covers the DNS relay as well.

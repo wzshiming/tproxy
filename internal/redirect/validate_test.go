@@ -11,6 +11,8 @@ func TestCheckRedirect(t *testing.T) {
 		{name: "tcp only", ports: Ports{TCP: 1080}},
 		{name: "with dns", ports: Ports{TCP: 1080, DNS: 1053}},
 		{name: "with udp", ports: Ports{TCP: 1080, UDP: 1081}},
+		{name: "udp only", ports: Ports{UDP: 1081}},
+		{name: "udp and dns", ports: Ports{UDP: 1081, DNS: 1053}},
 		{name: "lowest ports", ports: Ports{TCP: 1, UDP: 1, DNS: 1}},
 		{name: "highest ports", ports: Ports{TCP: 65535, UDP: 65535, DNS: 65535}},
 		{name: "no port", wantErr: true},

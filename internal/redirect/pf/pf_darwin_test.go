@@ -40,6 +40,7 @@ func TestAnchorRuleset(t *testing.T) {
 		{"with dns", pf.anchorRuleset(spec.Ports{TCP: 1080, DNS: 1053})},
 		{"with udp", pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081})},
 		{"with udp and dns", pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053})},
+		{"udp only", pf.anchorRuleset(spec.Ports{UDP: 1081})},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			checkRuleset(t, test.ruleset, "-a", anchorName)
@@ -105,6 +106,22 @@ func TestAnchorRuleset(t *testing.T) {
 	}
 	if strings.Contains(withUDP, "route-to $lo inet proto udp from any to any port 53 keep state") {
 		t.Fatalf("the UDP ruleset routes DNS to lo0 twice:\n%s", withUDP)
+	}
+
+	// Without a proxy for it the TCP traffic of the machine is left alone.
+	udpOnly := pf.anchorRuleset(spec.Ports{UDP: 1081})
+	for _, want := range []string{
+		"rdr on $lo inet proto udp from any to any port 1:65535 -> 127.0.0.1 port 1081",
+		"pass out on $dev route-to $lo inet proto udp from any to any port 1:65535 keep state",
+	} {
+		if !strings.Contains(udpOnly, want) {
+			t.Errorf("the UDP-only ruleset is missing %q:\n%s", want, udpOnly)
+		}
+	}
+	for _, unwanted := range []string{"rdr on $lo inet proto tcp", "route-to $lo inet proto tcp"} {
+		if strings.Contains(udpOnly, unwanted) {
+			t.Fatalf("the UDP-only ruleset redirects TCP:\n%s", udpOnly)
+		}
 	}
 }
 

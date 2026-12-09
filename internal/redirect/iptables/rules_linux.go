@@ -15,9 +15,10 @@ const (
 
 // jumpRules are the rules that send the traffic of the nat OUTPUT chain into
 // the chain of this package.
-func jumpRules(dns bool) [][]string {
-	rules := [][]string{
-		{"-p", "tcp", "-j", chainName},
+func jumpRules(tcp, dns bool) [][]string {
+	var rules [][]string
+	if tcp {
+		rules = append(rules, []string{"-p", "tcp", "-j", chainName})
 	}
 	if dns {
 		rules = append(rules, []string{"-p", "udp", "--dport", "53", "-j", chainName})

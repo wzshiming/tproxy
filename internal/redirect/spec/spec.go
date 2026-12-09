@@ -6,7 +6,7 @@ package spec
 // Ports are the local ports the traffic of the machine is redirected to.
 type Ports struct {
 	// TCP is the port of the transparent proxy, every outgoing TCP connection
-	// is sent to it.
+	// is sent to it, 0 leaves the TCP traffic of the machine alone.
 	TCP int
 
 	// UDP is the port of the transparent UDP relay, 0 leaves the UDP traffic

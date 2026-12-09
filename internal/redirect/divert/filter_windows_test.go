@@ -102,6 +102,17 @@ func TestFilter(t *testing.T) {
 		t.Fatalf("the filter still captures DNS on its own:\n%s", withUDP)
 	}
 
+	// Without a proxy for it the TCP traffic of the machine is left alone.
+	udpOnly := w.filter(spec.Ports{UDP: 1081}, bypass)
+	if strings.Contains(udpOnly, "tcp") {
+		t.Fatalf("the filter captures TCP without a proxy for it:\n%s", udpOnly)
+	}
+	for _, want := range []string{"udp.SrcPort == 1081", "(inbound and (udp and "} {
+		if !strings.Contains(udpOnly, want) {
+			t.Fatalf("the filter is missing %s:\n%s", want, udpOnly)
+		}
+	}
+
 	// Without the networks the filter names no address at all, the loop
 	// leaves their traffic alone itself.
 	plain := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, nil)

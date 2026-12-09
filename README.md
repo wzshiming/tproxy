@@ -51,7 +51,7 @@ sudo tproxy -clean
 | `-udp`   | Relay the UDP traffic as well                                           |
 | `-udp-bypass-port` | Extra UDP port that is never redirected, may be repeated or comma separated |
 | `-b`     | Extra IP or CIDR that is never redirected, may be repeated or comma separated |
-| `-l`     | Address the transparent proxy listens on, `127.0.0.1:0` by default, `0.0.0.0:0` on Windows. Useful to pick the port, the traffic is redirected to `127.0.0.1` and to the address of the machine on Windows, so another address is refused |
+| `-l`     | Address the transparent proxy listens on, `127.0.0.1:0` by default, `0.0.0.0:0` on Windows. Useful to pick the port, the traffic is redirected to `127.0.0.1` and to the address of the machine on Windows, so another address is refused. With `-udp` the UDP relay is opened on it as well, which has to be `127.0.0.1` itself on macOS |
 | `-clean` | Remove the rules left over by an earlier run and exit                   |
 | `-v`     | Log every connection                                                    |
 
@@ -112,11 +112,63 @@ err = tproxy.Serve(ctx, ln, tproxy.Options{Dialer: dialer})
 - `Serve` closes the listener before it returns. It returns `nil` when the
   context is done, and an error that wraps `net.ErrClosed`, after removing the
   rules, when the listener is closed under it.
-- The sockets of the UDP relay and of the DNS relay are still opened by `Serve`.
+- The socket of the DNS relay is still opened by `Serve`, and the socket of the
+  UDP relay when `Options.UDP` is set.
 
-It fits a server that is handed its listener and the network its targets are
-reached through, a `Serve(ctx, ln, upstream)`: `upstream` is the `Dialer` when
-it has a `DialContext`, and it has to open its sockets with package `bypass`.
+### On a packet socket of the caller
+
+`tproxy.ServePacket` does the same for the UDP traffic, on a socket the caller
+opened. The UDP traffic of the machine is redirected to that socket, and the TCP
+traffic is left alone:
+
+```go
+pc, err := net.ListenPacket("udp", tproxy.ListenAddr)
+if err != nil {
+	return err
+}
+err = tproxy.ServePacket(ctx, pc, tproxy.Options{Dialer: dialer})
+```
+
+- The socket is opened on `tproxy.ListenAddr` as well. Unlike a listener, it
+  must not be bound to every address where that is `127.0.0.1`: the answers have
+  to leave from the address the datagrams were redirected to.
+- The socket may be wrapped, as long as `LocalAddr` and `ReadFrom` report the
+  UDP addresses of the socket underneath.
+- `ServePacket` closes the socket before it returns. It returns `nil` when the
+  context is done, and an error that wraps `net.ErrClosed`, after taking its
+  rules out, when the socket is closed under it.
+- Where the UDP traffic is not redirected, on Linux for now, it changes nothing
+  and returns an error that wraps `errors.ErrUnsupported`.
+
+### Both at once
+
+A server that is handed its listener and its packet socket separately runs
+`Serve` and `ServePacket` at the same time:
+
+```go
+opts := tproxy.Options{Dialer: dialer, DNS: "8.8.8.8"}
+go tproxy.Serve(ctx, ln, opts)
+go tproxy.ServePacket(ctx, pc, opts)
+```
+
+The machine has one set of rules, the two calls share it. Each one adds its
+relay to the rules when it starts and takes it out again when it stops, the
+flows of the other one go on, and the last one removes the rules.
+
+- Both are given the same `Bypass` and `UDPBypassPorts`.
+- `Options.UDP` stays unset, the UDP traffic belongs to `ServePacket`.
+- With the same `DNS` server, the queries are relayed by the call that started
+  first, until it stops.
+- A redirection carries one listener and one packet socket, a second `Serve` or
+  a second `ServePacket` is refused while the first one runs.
+- Where the UDP traffic is not redirected, `ServePacket` returns at once. A
+  server that stops both halves when one of them returns keeps its listener by
+  waiting for the context instead when the error wraps `errors.ErrUnsupported`.
+
+This fits a server that is handed a listener, a packet socket and the network
+its targets are reached through, a `Serve(ctx, ln, upstream)` and a
+`ServePacket(ctx, pc, upstream)`: `upstream` is the `Dialer` when it has a
+`DialContext`, and it has to open its sockets with package `bypass`.
 
 ## DNS
 

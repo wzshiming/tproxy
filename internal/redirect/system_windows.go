@@ -29,6 +29,21 @@ func CheckListenAddr(addr net.Addr) error {
 	return nil
 }
 
+// CheckPacketAddr reports whether the redirected datagrams reach a relay whose
+// socket is bound to addr. A reflected datagram arrives on the address of the
+// machine it was about to leave from, a socket on the loopback interface would
+// never see it.
+func CheckPacketAddr(addr net.Addr) error {
+	udp, ok := addr.(*net.UDPAddr)
+	if !ok {
+		return fmt.Errorf("the UDP relay cannot use a socket on %s", addr)
+	}
+	if udp.IP.IsLoopback() {
+		return fmt.Errorf("the socket of the UDP relay cannot be bound to the loopback address %s, the datagrams are redirected to the address of the machine", addr)
+	}
+	return nil
+}
+
 // CheckPrivileges reports whether the process may change the rules of the
 // system, redirecting the traffic needs Administrator privileges and the
 // WinDivert driver, which is installed on demand by the first handle.

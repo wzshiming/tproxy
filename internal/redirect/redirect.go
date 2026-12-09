@@ -19,7 +19,8 @@ type Ports = spec.Ports
 type Redirector interface {
 	// Redirect starts redirecting all outgoing IPv4 traffic to the local ports
 	// of ports, IPv6 traffic keeps its normal path.
-	// Redirect may be called again, previously installed rules are replaced.
+	// Redirect may be called again, previously installed rules are replaced,
+	// and the flows that were redirected to a port that stays keep going.
 	Redirect(ports Ports) error
 
 	// OriginalDestination returns the address the client wanted to reach before

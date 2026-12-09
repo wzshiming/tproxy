@@ -79,6 +79,66 @@ func TestRewrite(t *testing.T) {
 	}
 }
 
+// TestRewriteWhileReplaced checks the moment a loop is replaced, see
+// Redirector.Redirect. The two loops run at once then, the new one below the
+// old one: what the old one injects or lets through comes by the new one, and
+// the flows the old one opened go on with the new one when it is gone.
+func TestRewriteWhileReplaced(t *testing.T) {
+	defer redirected.reset()
+	old := &divertSession{snetPort: 1080}
+	replacement := &divertSession{snetPort: 1080, udpPort: 1081}
+
+	// The old loop opens a connection. The new loop does not capture what is
+	// reflected, the packets of a connection only match its filter on their
+	// way out.
+	expectReflected(t, old,
+		tcpPacket(testLocal, testRemote, 50000, 443, tcpSYN),
+		tcpPacket(testRemote, testLocal, 50000, 1080, tcpSYN))
+	expectReflected(t, old,
+		tcpPacket(testLocal, testRemote, 1080, 50000, tcpSYN|tcpACK),
+		tcpPacket(testRemote, testLocal, 443, 50000, tcpSYN|tcpACK))
+
+	// What the old loop lets through, the new one lets through as well.
+	for _, loop := range []*divertSession{old, replacement} {
+		expectPassed(t, loop, tcpPacket(testLocal, testRemote, 3389, 61000, tcpSYN|tcpACK), true)
+		expectPassed(t, loop, tcpPacket(testLocal, testRemote, 50001, 443, tcpACK), true)
+	}
+
+	// The old loop is gone, the connection goes on with the new one.
+	expectReflected(t, replacement,
+		tcpPacket(testLocal, testRemote, 50000, 443, tcpACK),
+		tcpPacket(testRemote, testLocal, 50000, 1080, tcpACK))
+	expectReflected(t, replacement,
+		tcpPacket(testLocal, testRemote, 1080, 50000, tcpACK),
+		tcpPacket(testRemote, testLocal, 443, 50000, tcpACK))
+
+	// The other way around the old loop relays the datagrams as well, and the
+	// new loop looks at the datagrams that come in. The ones the old loop
+	// reflects are among them, they must not be taken for the datagrams of
+	// another machine the flow of the client only answers.
+	old, replacement = replacement, &divertSession{udpPort: 1081}
+	expectReflected(t, old,
+		udpPacket(testLocal, testRemote, 50002, 443),
+		udpPacket(testRemote, testLocal, 50002, 1081))
+	expectPassed(t, replacement, udpPacket(testRemote, testLocal, 50002, 1081), false)
+	expectReflected(t, old,
+		udpPacket(testLocal, testRemote, 1081, 50002),
+		udpPacket(testRemote, testLocal, 443, 50002))
+	expectPassed(t, replacement, udpPacket(testRemote, testLocal, 443, 50002), false)
+
+	for _, loop := range []*divertSession{old, replacement} {
+		expectPassed(t, loop, udpPacket(testRemote, testLocal, 61000, 51820), false)
+		expectPassed(t, loop, udpPacket(testLocal, testRemote, 51820, 61000), true)
+	}
+
+	expectReflected(t, replacement,
+		udpPacket(testLocal, testRemote, 50002, 443),
+		udpPacket(testRemote, testLocal, 50002, 1081))
+	expectReflected(t, replacement,
+		udpPacket(testLocal, testRemote, 1081, 50002),
+		udpPacket(testRemote, testLocal, 443, 50002))
+}
+
 // TestRewriteLeavesInboundConnections checks that only the connections a
 // client of this machine opens are sent to the proxy. What the machine answers
 // to a connection another machine opened, and the packets of a connection that

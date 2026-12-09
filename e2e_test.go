@@ -788,50 +788,88 @@ func runTProxy(t *testing.T, opts tproxy.Options) (stop func()) {
 }
 
 // startTProxy is runTProxy for any way of running the proxy, run is tproxy.Run
-// or a call of tproxy.Serve.
+// or a call of tproxy.Serve or tproxy.ServePacket.
 func startTProxy(t *testing.T, opts tproxy.Options, run func(context.Context, tproxy.Options) error) (stop func()) {
 	t.Helper()
 
-	watcher := &logWatcher{t: t, marker: "all traffic is redirected to", ready: make(chan struct{})}
+	c := launchCall(t, opts, run)
+	c.waitReady()
+
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			if c.stop() {
+				requireSystemRestored(t)
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+// redirectedMarker is in the line a call logs once the traffic it serves is
+// redirected to it.
+const redirectedMarker = "traffic is redirected to"
+
+// call is one call of the proxy that runs in the background of a test.
+type call struct {
+	t       *testing.T
+	cancel  context.CancelFunc
+	done    chan error
+	watcher *logWatcher
+	once    sync.Once
+	stopped bool
+}
+
+// launchCall starts a call of the proxy without waiting for it. Every address
+// but the test destination is bypassed unless the test brings networks of its
+// own. The call is stopped at the end of the test at the latest.
+func launchCall(t *testing.T, opts tproxy.Options, run func(context.Context, tproxy.Options) error) *call {
+	t.Helper()
+
+	watcher := &logWatcher{t: t, marker: redirectedMarker, ready: make(chan struct{})}
 	opts.Logger = log.New(watcher, "[e2e] ", log.LstdFlags)
 	if opts.Bypass == nil {
 		opts.Bypass = bypassAllExcept(t, testDestination)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- run(ctx, opts) }()
+	c := &call{t: t, cancel: cancel, done: make(chan error, 1), watcher: watcher}
+	go func() { c.done <- run(ctx, opts) }()
+	t.Cleanup(func() { c.stop() })
+	return c
+}
 
+// waitReady returns once the traffic is redirected to the call.
+func (c *call) waitReady() {
+	c.t.Helper()
 	select {
-	case <-watcher.ready:
-	case err := <-done:
-		cancel()
-		t.Fatalf("Run returned before the redirection was installed: %v", err)
+	case <-c.watcher.ready:
+	case err := <-c.done:
+		c.done <- err
+		c.t.Fatalf("the call returned before the redirection was installed: %v", err)
 	case <-time.After(30 * time.Second):
-		cancel()
-		<-done
-		t.Fatal("the redirection was not installed in time")
+		c.t.Fatal("the redirection was not installed in time")
 	}
+}
 
-	var once sync.Once
-	stop = func() {
-		once.Do(func() {
-			cancel()
-			select {
-			case err := <-done:
-				watcher.mute()
-				if err != nil {
-					t.Errorf("Run: %v", err)
-				}
-			case <-time.After(30 * time.Second):
-				t.Errorf("Run did not return after the context was canceled")
-				return
+// stop shuts the call down and fails the test when it returns an error, it
+// reports whether the call returned at all.
+func (c *call) stop() bool {
+	c.once.Do(func() {
+		c.cancel()
+		select {
+		case err := <-c.done:
+			c.watcher.mute()
+			c.stopped = true
+			if err != nil {
+				c.t.Errorf("the call returned %v", err)
 			}
-			requireSystemRestored(t)
-		})
-	}
-	t.Cleanup(stop)
-	return stop
+		case <-time.After(30 * time.Second):
+			c.t.Errorf("the call did not return after the context was canceled")
+		}
+	})
+	return c.stopped
 }
 
 // logWatcher forwards the log of the proxy to the test and closes ready when

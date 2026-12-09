@@ -3,6 +3,8 @@ package tproxy_test
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -37,6 +39,71 @@ const (
 	// sideReady is what the side that serves prints once the other can start.
 	sideReady = "the side is ready"
 )
+
+// TestE2EServePacketUnsupported checks what a program is told that asks for
+// the UDP traffic on Linux, the iptables backend does not redirect it yet. The
+// answer is the same whatever the socket is and whoever asks, a program that
+// serves the connections as well goes on without the datagrams, and the Serve
+// that runs next to the call is not disturbed.
+func TestE2EServePacketUnsupported(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	servePacket := func(t *testing.T, address string) {
+		t.Helper()
+		pc, err := net.ListenPacket("udp", address)
+		if err != nil {
+			t.Fatalf("failed to listen for UDP on %s: %v", address, err)
+		}
+		err = tproxy.ServePacket(ctx, pc, tproxy.Options{Logger: testLogger(t)})
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("ServePacket returned %v, want an error that wraps errors.ErrUnsupported", err)
+		}
+		t.Logf("ServePacket: %v", err)
+		if _, _, err := pc.ReadFrom(make([]byte, 16)); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("ReadFrom after ServePacket returned: %v, want net.ErrClosed", err)
+		}
+	}
+
+	// This part needs no privileges, nothing is changed.
+	for _, address := range []string{tproxy.ListenAddr, "0.0.0.0:0"} {
+		t.Run("on "+address, func(t *testing.T) {
+			servePacket(t, address)
+		})
+	}
+
+	requirePrivileges(t)
+	requireSystemRestored(t)
+
+	t.Run("Run with UDP", func(t *testing.T) {
+		err := tproxy.Run(ctx, tproxy.Options{UDP: true, Logger: testLogger(t), Bypass: bypassAllExcept(t, testDestination)})
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("Run returned %v, want an error that wraps errors.ErrUnsupported", err)
+		}
+		requireSystemRestored(t)
+	})
+
+	t.Run("next to Serve", func(t *testing.T) {
+		ln, err := net.Listen("tcp", tproxy.ListenAddr)
+		if err != nil {
+			t.Fatalf("failed to listen on %s: %v", tproxy.ListenAddr, err)
+		}
+		fwd := startForwarder(t)
+		startTProxy(t, tproxy.Options{Dialer: fwd}, func(ctx context.Context, opts tproxy.Options) error {
+			return tproxy.Serve(ctx, ln, opts)
+		})
+		conn := dialDestination(t, testDestinationAddr)
+		roundTrip(t, conn, []byte("hello-before"))
+		expectDestination(t, fwd.destinations, testDestinationAddr)
+
+		servePacket(t, tproxy.ListenAddr)
+
+		requireRedirectionInstalled(t)
+		roundTrip(t, conn, []byte("hello-after"))
+		roundTrip(t, dialDestination(t, testDestinationAddr), []byte("hello-new-connection"))
+		expectDestination(t, fwd.destinations, testDestinationAddr)
+	})
+}
 
 // TestE2EDirect checks the default of Options.Dialer, a captured flow is
 // forwarded straight to the destination it was meant for.

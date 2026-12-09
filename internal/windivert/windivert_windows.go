@@ -13,9 +13,6 @@ const (
 	layerNetwork = 0
 	shutdownBoth = 3
 
-	// defaultPriority of a handle, a good middle ground.
-	defaultPriority = 0
-
 	// errAccessDenied is reported by WinDivertOpen when the process does not
 	// have Administrator privileges.
 	errAccessDenied = syscall.Errno(5)
@@ -27,6 +24,15 @@ const (
 	// The bits of the flags word of a WINDIVERT_ADDRESS, the first two bytes
 	// hold the layer and the event.
 	flagOutbound = uint32(1) << 17
+)
+
+const (
+	// DefaultPriority is the priority of the handles of Open, a good middle
+	// ground.
+	DefaultPriority int16 = 0
+
+	// LowestPriority is the last priority a handle can have.
+	LowestPriority int16 = -30000
 )
 
 var (
@@ -68,7 +74,7 @@ func (a *Address) SetOutbound(outbound bool) {
 
 // Open captures the packets that match the filter at the network layer.
 func Open(filter string) (Handle, error) {
-	return OpenAt(filter, defaultPriority)
+	return OpenAt(filter, DefaultPriority)
 }
 
 // OpenAt is Open with a priority of its own. A packet passes the handles from

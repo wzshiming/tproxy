@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/netip"
@@ -91,20 +92,24 @@ type packetSession struct {
 
 // Serve forwards the datagrams received on pc until the context is done, it
 // returns nil then, and the error that closed pc otherwise.
-func (p *PacketServer) Serve(ctx context.Context, pc *net.UDPConn) error {
+//
+// The socket has to be a UDP socket, or a wrapper of one that reports the
+// addresses of the socket it wraps. The original destination is looked up
+// with them, a socket with addresses of another kind ends Serve with an error.
+func (p *PacketServer) Serve(ctx context.Context, pc net.PacketConn) error {
 	stop := context.AfterFunc(ctx, func() { pc.Close() })
 	defer stop()
 	defer p.closeAll()
 
 	local, ok := pc.LocalAddr().(*net.UDPAddr)
 	if !ok {
-		return errors.New("failed to get the address of the relay")
+		return fmt.Errorf("the socket of the relay is bound to the %T %s, want a UDP address", pc.LocalAddr(), pc.LocalAddr())
 	}
 
 	buf := make([]byte, maxPacketSize)
 	var delay time.Duration
 	for {
-		n, remote, err := pc.ReadFromUDP(buf)
+		n, from, err := pc.ReadFrom(buf)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -124,6 +129,13 @@ func (p *PacketServer) Serve(ctx context.Context, pc *net.UDPConn) error {
 			continue
 		}
 		delay = 0
+
+		remote, ok := from.(*net.UDPAddr)
+		if !ok {
+			// No datagram of this socket can be forwarded, and the traffic of
+			// the machine keeps being redirected to it.
+			return fmt.Errorf("the socket of the relay received a datagram from the %T %s, want a UDP address", from, from)
+		}
 		p.forward(ctx, pc, local, remote, buf[:n])
 	}
 }
@@ -131,7 +143,7 @@ func (p *PacketServer) Serve(ctx context.Context, pc *net.UDPConn) error {
 // forward sends one datagram of a client to its destination, opening the
 // session it belongs to when it is the first one. It never waits for the
 // upstream, it runs between two reads of the relay.
-func (p *PacketServer) forward(ctx context.Context, pc *net.UDPConn, local, remote *net.UDPAddr, payload []byte) {
+func (p *PacketServer) forward(ctx context.Context, pc net.PacketConn, local, remote *net.UDPAddr, payload []byte) {
 	dst, err := p.OriginalDestination(local, remote)
 	if err != nil {
 		p.logf("%s: failed to get the original destination: %v", remote, err)
@@ -156,7 +168,7 @@ func (p *PacketServer) forward(ctx context.Context, pc *net.UDPConn, local, remo
 
 // session returns the session of a flow, a flow that was not seen yet gets a
 // new one, its connection is opened in the background.
-func (p *PacketServer) session(ctx context.Context, pc *net.UDPConn, remote, dst *net.UDPAddr) *packetSession {
+func (p *PacketServer) session(ctx context.Context, pc net.PacketConn, remote, dst *net.UDPAddr) *packetSession {
 	key := packetKey{client: remote.AddrPort(), dst: dst.AddrPort()}
 
 	p.mut.Lock()
@@ -203,7 +215,7 @@ func (p *PacketServer) quietest() *packetSession {
 
 // open connects a session to its destination and copies the answers back to
 // the client until the session falls idle.
-func (p *PacketServer) open(ctx context.Context, pc *net.UDPConn, session *packetSession) {
+func (p *PacketServer) open(ctx context.Context, pc net.PacketConn, session *packetSession) {
 	defer p.close(session)
 
 	conn, err := p.Dialer.DialContext(ctx, "udp", session.dst.String())
@@ -240,7 +252,7 @@ func (p *PacketServer) open(ctx context.Context, pc *net.UDPConn, session *packe
 			return
 		}
 		session.touch()
-		if _, err := pc.WriteToUDP(buf[:n], session.client); err != nil {
+		if _, err := pc.WriteTo(buf[:n], session.client); err != nil {
 			return
 		}
 	}

@@ -1,6 +1,7 @@
 package iptables
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -174,8 +175,8 @@ func TestIPTablesRejectsUDP(t *testing.T) {
 	if err == nil {
 		t.Fatal("Redirect should fail when the UDP relay is on")
 	}
-	if !strings.Contains(err.Error(), "TPROXY") {
-		t.Fatalf("Redirect error = %q", err)
+	if !strings.Contains(err.Error(), "TPROXY") || !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("Redirect error = %q, want one that names TPROXY and wraps errors.ErrUnsupported", err)
 	}
 	if _, err := os.Stat(iptablesLog); err == nil {
 		t.Fatalf("the rejected Redirect changed the rules:\n%s", readTestLog(t, iptablesLog))

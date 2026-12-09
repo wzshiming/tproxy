@@ -36,13 +36,16 @@ func New(bypassRoutes []string, bypassPorts []int) (*Redirector, error) {
 	return &Redirector{bypassCidrs: bypassRoutes, ipset: err == nil}, nil
 }
 
+// ErrPacket is why the backend does not redirect the UDP traffic. A REDIRECT
+// rule can send the datagrams to the relay, but the address they were meant to
+// reach cannot be read back from an unconnected UDP socket, that needs the
+// mangle table and TPROXY.
+var ErrPacket = fmt.Errorf("the iptables backend does not redirect UDP yet, it needs TPROXY: %w", errors.ErrUnsupported)
+
 // Redirect installs the rules that send the traffic of the machine to the proxy.
 func (r *Redirector) Redirect(ports spec.Ports) error {
 	if ports.UDP != 0 {
-		// A REDIRECT rule can send the datagrams to the relay, but the address
-		// they were meant to reach cannot be read back from an unconnected UDP
-		// socket, that needs the mangle table and TPROXY.
-		return errors.New("the iptables backend does not redirect UDP yet, it needs TPROXY")
+		return ErrPacket
 	}
 
 	r.mut.Lock()
@@ -72,7 +75,9 @@ func (r *Redirector) Redirect(ports spec.Ports) error {
 	if ports.DNS != 0 {
 		rules = append(rules, []string{"-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.DNS)})
 	}
-	rules = append(rules, []string{"-p", "tcp", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.TCP)})
+	if ports.TCP != 0 {
+		rules = append(rules, []string{"-p", "tcp", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.TCP)})
+	}
 
 	for _, args := range rules {
 		if err := iptables(rule([]string{"-t", "nat", "-A", chainName}, args)...); err != nil {
@@ -80,7 +85,7 @@ func (r *Redirector) Redirect(ports spec.Ports) error {
 		}
 	}
 
-	for _, args := range jumpRules(ports.DNS != 0) {
+	for _, args := range jumpRules(ports.TCP != 0, ports.DNS != 0) {
 		if err := iptables(rule([]string{"-t", "nat", "-A", "OUTPUT"}, args)...); err != nil {
 			return err
 		}
@@ -125,7 +130,7 @@ func (r *Redirector) Close() error {
 // cleanup removes the rules on a best effort basis, most of them are not there
 // when nothing was installed, and then checks that none of them is left.
 func (r *Redirector) cleanup() error {
-	for _, jump := range jumpRules(true) {
+	for _, jump := range jumpRules(true, true) {
 		args := rule([]string{"-t", "nat", "-D", "OUTPUT"}, jump)
 		// The same rule may have been installed more than once by an earlier
 		// run that did not shut down cleanly.
@@ -143,7 +148,7 @@ func (r *Redirector) cleanup() error {
 
 	// A rule that could not be removed keeps sending the traffic of the
 	// machine to a proxy that is gone, the caller has to know.
-	for _, jump := range jumpRules(true) {
+	for _, jump := range jumpRules(true, true) {
 		if iptables(rule([]string{"-t", "nat", "-C", "OUTPUT"}, jump)...) == nil {
 			return fmt.Errorf("failed to remove the jump to the %s chain from the nat OUTPUT chain", chainName)
 		}

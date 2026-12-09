@@ -16,14 +16,17 @@ const dnsPortNumber = 53
 // the networks that are never redirected, without them the loop has to leave
 // their traffic alone itself.
 func (w *Redirector) filter(ports spec.Ports, bypass []cidr.Range) string {
-	outbound := []string{
-		// The answers of the proxy, they are reflected again so the client
-		// sees them coming from the address it asked for.
-		fmt.Sprintf("(tcp and tcp.SrcPort == %d)", ports.TCP),
-		// The traffic of a client. The connections the proxy opens on behalf
-		// of a client leave from a port of the reserved range, see the bypass
-		// package, they must never be redirected again.
-		fmt.Sprintf("(tcp and %s and %s)", notReservedPort("tcp", "Src"), bypassExpr("ip.DstAddr", bypass)),
+	var outbound []string
+	if ports.TCP != 0 {
+		outbound = append(outbound,
+			// The answers of the proxy, they are reflected again so the client
+			// sees them coming from the address it asked for.
+			fmt.Sprintf("(tcp and tcp.SrcPort == %d)", ports.TCP),
+			// The traffic of a client. The connections the proxy opens on
+			// behalf of a client leave from a port of the reserved range, see
+			// the bypass package, they must never be redirected again.
+			fmt.Sprintf("(tcp and %s and %s)", notReservedPort("tcp", "Src"), bypassExpr("ip.DstAddr", bypass)),
+		)
 	}
 	if ports.DNS != 0 {
 		outbound = append(outbound, fmt.Sprintf("(udp and udp.SrcPort == %d)", ports.DNS))

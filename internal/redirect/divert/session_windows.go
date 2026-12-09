@@ -15,7 +15,11 @@ import (
 // divertSession is a single run of the reflection loop, it owns the WinDivert
 // handle that feeds it.
 type divertSession struct {
-	handle   windivert.Handle
+	handle windivert.Handle
+	// priority is the priority of the handle, the loop that replaces this one
+	// starts right below it, see Redirector.Redirect.
+	priority int16
+
 	snetPort uint16
 	udpPort  uint16
 	dnsPort  uint16
