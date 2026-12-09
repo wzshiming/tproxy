@@ -5,6 +5,7 @@ package relay
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -41,6 +42,12 @@ type Server struct {
 
 // Serve forwards the connections received on ln until the context is done, it
 // returns nil then, and the error that closed the listener otherwise.
+//
+// The listener has to accept TCP connections. It may wrap them, a program that
+// keeps track of its connections does, as long as the wrapper hands out what
+// it wraps with a NetConn method, the way tls.Conn does. The original
+// destination is read from the TCP connection, a listener that accepts
+// anything else ends Serve with an error.
 func (p *Server) Serve(ctx context.Context, ln net.Listener) error {
 	stop := context.AfterFunc(ctx, func() { ln.Close() })
 	defer stop()
@@ -68,17 +75,60 @@ func (p *Server) Serve(ctx context.Context, ln net.Listener) error {
 			continue
 		}
 		delay = 0
-		go p.handle(ctx, conn)
+
+		tcpConn := tcpConnOf(conn)
+		if tcpConn == nil {
+			// No connection of this listener can be forwarded, and the traffic
+			// of the machine keeps being redirected to it.
+			conn.Close()
+			return fmt.Errorf("the listener accepted a %T, want a TCP connection or one that hands it out with NetConn", conn)
+		}
+		go p.handle(ctx, conn, tcpConn)
 	}
 }
 
-func (p *Server) handle(ctx context.Context, conn net.Conn) {
-	defer conn.Close()
+// maxWrappers bounds how many wrappers are looked through for the TCP
+// connection, a wrapper that hands out itself must not hang the relay.
+const maxWrappers = 16
 
-	tcpConn, ok := conn.(*net.TCPConn)
-	if !ok {
-		return
+// tcpConnOf returns the TCP connection conn is, or the one it wraps, nil when
+// there is none to be found.
+func tcpConnOf(conn net.Conn) *net.TCPConn {
+	for range maxWrappers {
+		switch c := conn.(type) {
+		case *net.TCPConn:
+			return c
+		case interface{ NetConn() net.Conn }:
+			conn = c.NetConn()
+		default:
+			return nil
+		}
 	}
+	return nil
+}
+
+// halfClosing is a wrapped connection that shuts down its sending half with
+// the TCP connection it wraps.
+type halfClosing struct {
+	net.Conn
+	tcp *net.TCPConn
+}
+
+func (c halfClosing) CloseWrite() error { return c.tcp.CloseWrite() }
+
+// withHalfClose returns conn in a form the tunnel can pass the end of a
+// direction on to. A wrapper that cannot shut down its sending half on its own
+// does it with the TCP connection it wraps, tcpConn.
+func withHalfClose(conn net.Conn, tcpConn *net.TCPConn) net.Conn {
+	if _, ok := conn.(interface{ CloseWrite() error }); ok {
+		return conn
+	}
+	return halfClosing{Conn: conn, tcp: tcpConn}
+}
+
+// handle forwards conn, tcpConn is the TCP connection it is or wraps.
+func (p *Server) handle(ctx context.Context, conn net.Conn, tcpConn *net.TCPConn) {
+	defer conn.Close()
 
 	dst, err := p.OriginalDestination(tcpConn)
 	if err != nil {
@@ -97,7 +147,7 @@ func (p *Server) handle(ctx context.Context, conn net.Conn) {
 		p.logf("%s -> %s", conn.RemoteAddr(), dst)
 	}
 
-	if err := tunnel(ctx, conn, upstream); err != nil && p.Verbose {
+	if err := tunnel(ctx, withHalfClose(conn, tcpConn), upstream); err != nil && p.Verbose {
 		p.logf("%s -> %s: %v", conn.RemoteAddr(), dst, err)
 	}
 }

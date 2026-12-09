@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/wzshiming/tproxy/bypass"
@@ -24,6 +25,12 @@ import (
 // to be established when the traffic is forwarded directly.
 const dialTimeout = 30 * time.Second
 
+// ListenAddr is the address a listener has to be opened on for the redirected
+// traffic to reach it, with a port the system picks: the loopback interface,
+// and every address of the machine on Windows. It is what Run listens on when
+// Options.Listen is empty, and what a listener for Serve is opened with.
+const ListenAddr = redirect.ListenAddr
+
 // Dialer opens the connection to the destination of a captured flow.
 type Dialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
@@ -31,8 +38,9 @@ type Dialer interface {
 
 // Options configures Run and Clean.
 type Options struct {
-	// Listen is the address the transparent proxy listens on, empty picks the
-	// default of the platform, see redirect.ListenAddr.
+	// Listen is the address the transparent proxy listens on, empty is
+	// ListenAddr. Serve is handed the listener of the TCP traffic, it only
+	// opens the UDP relay on this address.
 	Listen string
 
 	// Dialer opens the connection to the destination of every captured flow,
@@ -75,7 +83,7 @@ type Options struct {
 
 func (o Options) listenAddr() string {
 	if o.Listen == "" {
-		return redirect.ListenAddr
+		return ListenAddr
 	}
 	return o.Listen
 }
@@ -103,8 +111,47 @@ func Clean(opts Options) error {
 // until ctx is done, and removes the rules again before it returns. It also
 // returns, with an error, when one of its relays stops on its own, the rules
 // would send the traffic of the machine nowhere then.
+//
+// Run listens on Options.Listen and serves the listener the way Serve does.
 func Run(ctx context.Context, opts Options) error {
 	if err := redirect.CheckPrivileges(); err != nil {
+		return err
+	}
+	listen := opts.listenAddr()
+	ln, err := net.Listen("tcp", listen)
+	if err != nil {
+		return fmt.Errorf("failed to listen on %s: %w", listen, err)
+	}
+	return Serve(ctx, ln, opts)
+}
+
+// Serve is Run with a listener of the caller: the TCP traffic of the machine
+// is redirected to ln and forwarded from there until ctx is done. A program
+// that opens and keeps track of its listeners itself runs the proxy this way.
+//
+// The redirected traffic has to reach the listener, it is opened on
+// ListenAddr, or on the same address with a port of the caller.
+//
+// The connections ln accepts have to be TCP connections. They may be wrapped,
+// as long as the wrapper hands out the connection it wraps with a NetConn
+// method, the way tls.Conn does: the destination a client asked for is read
+// from the TCP connection itself. A listener that accepts anything else ends
+// Serve with an error as soon as it does.
+//
+// Serve always closes ln before it returns, and the relay is done with it by
+// then. It returns nil when ctx is done. When the listener is closed under it,
+// it removes the rules and returns an error that wraps net.ErrClosed, unless
+// ctx is done as well.
+//
+// The sockets of the UDP relay and of the DNS relay are opened by Serve, like
+// Run does.
+func Serve(ctx context.Context, ln net.Listener, opts Options) error {
+	defer ln.Close()
+
+	if err := redirect.CheckPrivileges(); err != nil {
+		return err
+	}
+	if err := redirect.CheckListenAddr(ln.Addr()); err != nil {
 		return err
 	}
 	r, err := redirect.New(opts.Bypass, opts.UDPBypassPorts)
@@ -123,20 +170,12 @@ func Run(ctx context.Context, opts Options) error {
 	// The relays stop after the rules are gone, not when ctx is done. A
 	// connection that is redirected while the proxy shuts down still has to
 	// find its listener, and a caller that never cancels ctx must not be left
-	// with the relays of a Run that failed.
+	// with the relays of a Serve that failed.
 	serveCtx, stopServing := context.WithCancel(context.WithoutCancel(ctx))
-	defer stopServing()
 	relays := &relayGroup{ctx: serveCtx, failed: make(chan error, 3)}
-
-	listen := opts.listenAddr()
-	ln, err := net.Listen("tcp", listen)
-	if err != nil {
-		return fmt.Errorf("failed to listen on %s: %w", listen, err)
-	}
-	defer ln.Close()
-	if err := redirect.CheckListenAddr(ln.Addr()); err != nil {
-		return err
-	}
+	// Nothing reads the listener of the caller any more once Serve returns.
+	defer relays.wait()
+	defer stopServing()
 
 	tcp := &relay.Server{
 		Dialer:              forward,
@@ -182,23 +221,35 @@ func Run(ctx context.Context, opts Options) error {
 
 	select {
 	case <-ctx.Done():
-		opts.logf("shutting down")
-		return nil
 	case err := <-relays.failed:
-		opts.logf("shutting down, %v", err)
-		return err
+		// A caller that is done may close its listener as it cancels ctx, the
+		// relay that stops over it did not fail then.
+		if ctx.Err() == nil {
+			opts.logf("shutting down, %v", err)
+			return err
+		}
 	}
+	opts.logf("shutting down")
+	return nil
 }
 
-// relayGroup runs the relays of a Run and reports the first one that stops on
-// its own.
+// relayGroup runs the relays of a Serve and reports the first one that stops
+// on its own.
 type relayGroup struct {
-	ctx    context.Context
-	failed chan error
+	ctx     context.Context
+	failed  chan error
+	running sync.WaitGroup
+}
+
+// wait returns once every relay has stopped, their context has to be done.
+func (g *relayGroup) wait() {
+	g.running.Wait()
 }
 
 func (g *relayGroup) start(name string, serve func(ctx context.Context) error) {
+	g.running.Add(1)
 	go func() {
+		defer g.running.Done()
 		// A relay returns nil when it stops because its context is done.
 		if err := serve(g.ctx); err != nil {
 			select {

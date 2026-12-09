@@ -82,6 +82,14 @@ func TestE2EHalfClose(t *testing.T) {
 	fwd := startForwarder(t)
 	runTProxy(t, tproxy.Options{Dialer: fwd})
 
+	halfCloseRoundTrip(t)
+	expectDestination(t, fwd.destinations, testDestinationHalfClose)
+}
+
+// halfCloseRoundTrip sends a request to the destination that only answers
+// once the client is done sending, and expects the answer.
+func halfCloseRoundTrip(t *testing.T) {
+	t.Helper()
 	conn := dialDestination(t, testDestinationHalfClose)
 	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
 		t.Fatalf("SetDeadline: %v", err)
@@ -100,7 +108,6 @@ func TestE2EHalfClose(t *testing.T) {
 	if want := append([]byte(halfCloseAnswerPrefix), request...); !bytes.Equal(answer, want) {
 		t.Fatalf("the answer is %d bytes, want the %d bytes of the request behind %q", len(answer), len(request), halfCloseAnswerPrefix)
 	}
-	expectDestination(t, fwd.destinations, testDestinationHalfClose)
 }
 
 // TestE2EDialerFails checks that a flow whose destination cannot be reached is
@@ -475,6 +482,227 @@ func TestE2EManyBypassNetworks(t *testing.T) {
 	expectNoDestination(t, fwd.destinations, 0)
 }
 
+// TestE2EServe checks Serve, the proxy on a listener of the caller. The
+// listener keeps track of its connections by wrapping them, the way the
+// programs that open their listeners themselves do, the proxy has to look
+// through the wrapper for the destination a client asked for.
+func TestE2EServe(t *testing.T) {
+	requirePrivileges(t)
+
+	inner, err := net.Listen("tcp", tproxy.ListenAddr)
+	if err != nil {
+		t.Fatalf("failed to listen on %s: %v", tproxy.ListenAddr, err)
+	}
+	ln := &trackingListener{Listener: inner}
+
+	fwd := startForwarder(t)
+	stop := startTProxy(t, tproxy.Options{Dialer: fwd, Verbose: true}, func(ctx context.Context, opts tproxy.Options) error {
+		return tproxy.Serve(ctx, ln, opts)
+	})
+	requireRedirectionInstalled(t)
+
+	conn := dialDestination(t, testDestinationAddr)
+	roundTrip(t, conn, []byte("hello-serve"))
+	expectDestination(t, fwd.destinations, testDestinationAddr)
+	roundTrip(t, conn, bytes.Repeat([]byte("0123456789abcdef"), 16*1024)) // 256 KiB
+
+	halfCloseRoundTrip(t)
+	expectDestination(t, fwd.destinations, testDestinationHalfClose)
+
+	if got := ln.accepted.Load(); got < 2 {
+		t.Fatalf("the listener of the caller accepted %d connections, want the 2 of the test at least", got)
+	}
+
+	// Serve is done with the listener when it returns, and has closed it.
+	stop()
+	if conn, err := inner.Accept(); err == nil {
+		conn.Close()
+		t.Fatal("the listener is still open after Serve returned")
+	} else if !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Accept: %v, want net.ErrClosed", err)
+	}
+}
+
+// TestE2EServeClosedListener checks that Serve takes the rules down when the
+// listener is closed under it. The traffic of the machine would be sent to a
+// port nothing listens on otherwise.
+func TestE2EServeClosedListener(t *testing.T) {
+	requirePrivileges(t)
+
+	ln, err := net.Listen("tcp", tproxy.ListenAddr)
+	if err != nil {
+		t.Fatalf("failed to listen on %s: %v", tproxy.ListenAddr, err)
+	}
+
+	watcher := &logWatcher{t: t, marker: "all traffic is redirected to", ready: make(chan struct{})}
+	opts := tproxy.Options{
+		Logger: log.New(watcher, "[e2e] ", log.LstdFlags),
+		Bypass: bypassAllExcept(t, testDestination),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- tproxy.Serve(ctx, ln, opts) }()
+	// Whatever happens, the rules do not outlive the test.
+	finished := false
+	t.Cleanup(func() {
+		cancel()
+		if !finished {
+			<-done
+		}
+		watcher.mute()
+	})
+
+	select {
+	case <-watcher.ready:
+	case err := <-done:
+		finished = true
+		t.Fatalf("Serve returned before the redirection was installed: %v", err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the redirection was not installed in time")
+	}
+
+	ln.Close()
+	select {
+	case err := <-done:
+		finished = true
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Serve returned %v, want an error that wraps net.ErrClosed", err)
+		}
+		t.Logf("Serve: %v", err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("Serve kept running without its listener")
+	}
+	requireSystemRestored(t)
+}
+
+// TestE2EServeErrors checks the listeners Serve cannot work with, it has to say
+// so, close them and leave the system the way it was.
+func TestE2EServeErrors(t *testing.T) {
+	requirePrivileges(t)
+
+	// The redirected traffic never reaches a listener on this address.
+	t.Run("unreachable listener", func(t *testing.T) {
+		ln := &fakeListener{addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 1}, closed: make(chan struct{})}
+		if runtime.GOOS != "windows" {
+			ln.addr = &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1).To4(), Port: 1}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		err := tproxy.Serve(ctx, ln, tproxy.Options{Logger: testLogger(t)})
+		if err == nil {
+			t.Fatal("Serve should fail")
+		}
+		t.Logf("Serve: %v", err)
+		select {
+		case <-ln.closed:
+		default:
+			t.Fatal("Serve left the listener open")
+		}
+		requireSystemRestored(t)
+	})
+
+	// The connections of this listener keep the TCP connection to themselves,
+	// none of them can be forwarded. The first one ends Serve, a connection
+	// that was not redirected does as well.
+	t.Run("opaque connections", func(t *testing.T) {
+		inner, err := net.Listen("tcp", tproxy.ListenAddr)
+		if err != nil {
+			t.Fatalf("failed to listen on %s: %v", tproxy.ListenAddr, err)
+		}
+		ln := &trackingListener{Listener: inner, opaque: true}
+
+		watcher := &logWatcher{t: t, marker: "all traffic is redirected to", ready: make(chan struct{})}
+		opts := tproxy.Options{
+			Logger: log.New(watcher, "[e2e] ", log.LstdFlags),
+			Bypass: bypassAllExcept(t, testDestination),
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- tproxy.Serve(ctx, ln, opts) }()
+		defer watcher.mute()
+
+		select {
+		case <-watcher.ready:
+		case err := <-done:
+			t.Fatalf("Serve returned before the redirection was installed: %v", err)
+		}
+
+		host, _, err := net.SplitHostPort(tproxy.ListenAddr)
+		if err != nil {
+			t.Fatalf("SplitHostPort: %v", err)
+		}
+		if ip := net.ParseIP(host); ip == nil || ip.IsUnspecified() {
+			host = "127.0.0.1"
+		}
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(portOf(t, inner.Addr()))), 10*time.Second)
+		if err != nil {
+			t.Fatalf("failed to connect to the listener: %v", err)
+		}
+		defer conn.Close()
+
+		err = <-done
+		if err == nil || ctx.Err() != nil {
+			t.Fatalf("Serve returned %v, want it to say what the listener accepted", err)
+		}
+		t.Logf("Serve: %v", err)
+		requireSystemRestored(t)
+	})
+}
+
+// trackingListener is a listener of a program that keeps track of the
+// connections it accepts, it wraps every one of them.
+type trackingListener struct {
+	net.Listener
+	// opaque connections do not hand out the TCP connection they wrap.
+	opaque   bool
+	accepted atomic.Int64
+}
+
+func (l *trackingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.accepted.Add(1)
+	if l.opaque {
+		return opaqueConn{conn}, nil
+	}
+	return &trackedConn{Conn: conn}, nil
+}
+
+// trackedConn only has the methods of net.Conn, and hands out what it wraps the
+// way tls.Conn does.
+type trackedConn struct {
+	net.Conn
+}
+
+func (c *trackedConn) NetConn() net.Conn { return c.Conn }
+
+type opaqueConn struct {
+	net.Conn
+}
+
+// fakeListener has an address and nothing else, Accept waits for Close.
+type fakeListener struct {
+	addr   net.Addr
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l *fakeListener) Accept() (net.Conn, error) {
+	<-l.closed
+	return nil, net.ErrClosed
+}
+
+func (l *fakeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *fakeListener) Addr() net.Addr { return l.addr }
+
 // TestE2EClean simulates a run that did not shut down cleanly, the rules are
 // installed and never removed, and checks that Clean removes them.
 func TestE2EClean(t *testing.T) {
@@ -556,6 +784,13 @@ func requirePrivileges(t *testing.T) {
 // leaves rules behind, it runs at the end of the test at the latest.
 func runTProxy(t *testing.T, opts tproxy.Options) (stop func()) {
 	t.Helper()
+	return startTProxy(t, opts, tproxy.Run)
+}
+
+// startTProxy is runTProxy for any way of running the proxy, run is tproxy.Run
+// or a call of tproxy.Serve.
+func startTProxy(t *testing.T, opts tproxy.Options, run func(context.Context, tproxy.Options) error) (stop func()) {
+	t.Helper()
 
 	watcher := &logWatcher{t: t, marker: "all traffic is redirected to", ready: make(chan struct{})}
 	opts.Logger = log.New(watcher, "[e2e] ", log.LstdFlags)
@@ -565,7 +800,7 @@ func runTProxy(t *testing.T, opts tproxy.Options) (stop func()) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- tproxy.Run(ctx, opts) }()
+	go func() { done <- run(ctx, opts) }()
 
 	select {
 	case <-watcher.ready:

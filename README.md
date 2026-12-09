@@ -87,6 +87,37 @@ Nothing else is exempt. A proxy client that runs on the same machine as a
 process of its own is captured like every other program, bypass the address of
 its server with `Options.Bypass`.
 
+### On a listener of the caller
+
+`tproxy.Serve` is `Run` on a listener the caller opened, for a program that
+opens and keeps track of its listeners itself. The TCP traffic of the machine is
+redirected to that listener:
+
+```go
+ln, err := net.Listen("tcp", tproxy.ListenAddr)
+if err != nil {
+	return err
+}
+err = tproxy.Serve(ctx, ln, tproxy.Options{Dialer: dialer})
+```
+
+- The redirected traffic has to reach the listener. `tproxy.ListenAddr` is the
+  address for that, `127.0.0.1:0`, and `0.0.0.0:0` on Windows, the port is up to
+  the caller. A listener on another address is refused.
+- The listener may wrap the connections it accepts, as long as the wrapper
+  hands out the TCP connection underneath with a `NetConn() net.Conn` method,
+  the way `tls.Conn` does. The destination a client asked for is read from the
+  TCP connection itself. A listener whose connections are anything else ends
+  `Serve` with an error at the first one, and the rules are removed.
+- `Serve` closes the listener before it returns. It returns `nil` when the
+  context is done, and an error that wraps `net.ErrClosed`, after removing the
+  rules, when the listener is closed under it.
+- The sockets of the UDP relay and of the DNS relay are still opened by `Serve`.
+
+It fits a server that is handed its listener and the network its targets are
+reached through, a `Serve(ctx, ln, upstream)`: `upstream` is the `Dialer` when
+it has a `DialContext`, and it has to open its sockets with package `bypass`.
+
 ## DNS
 
 When a DNS server is given, UDP queries to port 53 are answered by a local
