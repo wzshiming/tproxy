@@ -16,7 +16,7 @@ func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 		ipset:       true,
 	}
 
-	if err := rules.Redirect(spec.Ports{TCP: 1080, DNS: 1053, DNSHost: "1.1.1.1"}); err != nil {
+	if err := rules.Redirect(spec.Ports{TCP: 1080, DNS: 1053}); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	if err := rules.Close(); err != nil {
@@ -28,9 +28,9 @@ func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 
 	iptables := readTestLog(t, iptablesLog)
 	for _, want := range []string{
+		"-t nat -A SNET -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
 		"-t nat -A SNET -m set --match-set BYPASS_SNET dst -j RETURN -m comment --comment tproxy",
 		"-t nat -A SNET -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
-		"-t nat -A SNET -d 1.1.1.1 -j RETURN -m comment --comment tproxy",
 		"-t nat -A SNET -p udp --dport 53 -j REDIRECT --to-ports 1053 -m comment --comment tproxy",
 		"-t nat -A SNET -p tcp -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
 		"-t nat -A OUTPUT -p tcp -j SNET -m comment --comment tproxy",
@@ -39,6 +39,18 @@ func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 		if !strings.Contains(iptables, want) {
 			t.Errorf("iptables log is missing %q:\n%s", want, iptables)
 		}
+	}
+
+	// The mark of the proxy is the only exception that is not a network, no
+	// single server is left out of the redirection.
+	if got := strings.Count(iptables, "-j RETURN"); got != 3 {
+		t.Errorf("the chain has %d exceptions, want 3:\n%s", got, iptables)
+	}
+	// The rules are evaluated in order, the exceptions come first.
+	if !(strings.Index(iptables, "--dst-type LOCAL") < strings.Index(iptables, "--match-set") &&
+		strings.Index(iptables, "--match-set") < strings.Index(iptables, "--mark 0x2e") &&
+		strings.Index(iptables, "--mark 0x2e") < strings.Index(iptables, "-j REDIRECT")) {
+		t.Errorf("the rules are out of order:\n%s", iptables)
 	}
 
 	ipset := readTestLog(t, ipsetLog)
@@ -82,6 +94,75 @@ func TestIPTablesRulesWithoutIPSet(t *testing.T) {
 	}
 }
 
+// TestIPTablesFallsBackWithoutIPSetSupport checks that the plain rules are used
+// when the ipset command is installed but the kernel cannot hold a set, or
+// iptables cannot match one.
+func TestIPTablesFallsBackWithoutIPSetSupport(t *testing.T) {
+	for name, env := range map[string][2]string{
+		"the kernel has no sets":      {"TPROXY_IPSET_BROKEN", "1"},
+		"iptables has no set matches": {"TPROXY_IPTABLES_REFUSE", "--match-set"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			iptablesLog, ipsetLog, _ := installFakeNetfilter(t)
+			t.Setenv(env[0], env[1])
+			rules := &Redirector{
+				bypassCidrs: []string{"10.0.0.0/8", "2001:db8::/32"},
+				ipset:       true,
+			}
+			if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+				t.Fatalf("Redirect: %v", err)
+			}
+
+			iptables := readTestLog(t, iptablesLog)
+			for _, want := range []string{
+				"-t nat -A SNET -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy",
+				"-t nat -A SNET -p tcp -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
+			} {
+				if !strings.Contains(iptables, want) {
+					t.Errorf("iptables log is missing %q:\n%s", want, iptables)
+				}
+			}
+			// The set that could not be used is not left behind.
+			if ipset := readTestLog(t, ipsetLog); !strings.HasSuffix(strings.TrimSpace(ipset), "destroy BYPASS_SNET") {
+				t.Errorf("the unused set was not destroyed:\n%s", ipset)
+			}
+		})
+	}
+}
+
+// TestIPTablesWithoutAddrType checks that the rules are still installed when
+// the kernel cannot match the addresses of the machine itself.
+func TestIPTablesWithoutAddrType(t *testing.T) {
+	iptablesLog, _, _ := installFakeNetfilter(t)
+	t.Setenv("TPROXY_IPTABLES_REFUSE", "addrtype")
+	rules := &Redirector{bypassCidrs: []string{"10.0.0.0/8"}}
+	if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+		t.Fatalf("Redirect: %v", err)
+	}
+	if iptables := readTestLog(t, iptablesLog); !strings.Contains(iptables, "-t nat -A OUTPUT -p tcp -j SNET") {
+		t.Fatalf("the chain was not hooked into OUTPUT:\n%s", iptables)
+	}
+}
+
+// TestIPTablesReportsLeftovers checks that Close says so when a rule could not
+// be removed, the traffic of the machine would still be redirected to a proxy
+// that is gone.
+func TestIPTablesReportsLeftovers(t *testing.T) {
+	dir := t.TempDir()
+	// Every command succeeds, the checks after the cleanup included, as if the
+	// rules could not be removed.
+	script := "#!/bin/sh\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "iptables"), []byte(script), 0o700); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	rules := &Redirector{}
+	if err := rules.Close(); err == nil {
+		t.Fatal("Close should report the rules it could not remove")
+	}
+}
+
 // TestIPTablesRejectsUDP checks that the backend says so instead of installing
 // rules that cannot work, the address a datagram was meant to reach cannot be
 // read back from a REDIRECT rule.
@@ -108,12 +189,17 @@ func installFakeNetfilter(t *testing.T) (iptablesLog, ipsetLog, restoreLog strin
 	ipsetLog = filepath.Join(dir, "ipset.log")
 	restoreLog = filepath.Join(dir, "restore.log")
 
+	// Nothing is ever installed for real, so removing a rule, checking for one
+	// and listing the chain fail like they do on a clean system.
 	iptablesScript := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$*\" >> \"$TPROXY_IPTABLES_LOG\"\n" +
-		"if [ \"$3\" = \"-D\" ]; then exit 1; fi\n"
+		"if [ \"$1\" != \"-w\" ]; then exit 2; fi\n" +
+		"case \"$4\" in -D|-C|-S) exit 1;; esac\n" +
+		"if [ -n \"$TPROXY_IPTABLES_REFUSE\" ]; then case \"$*\" in *\"$TPROXY_IPTABLES_REFUSE\"*) exit 1;; esac; fi\n"
 	ipsetScript := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$*\" >> \"$TPROXY_IPSET_LOG\"\n" +
-		"if [ \"$1\" = \"restore\" ]; then cat >> \"$TPROXY_IPSET_RESTORE_LOG\"; fi\n"
+		"if [ \"$1\" = \"restore\" ]; then cat >> \"$TPROXY_IPSET_RESTORE_LOG\"; fi\n" +
+		"if [ -n \"$TPROXY_IPSET_BROKEN\" ] && [ \"$1\" = \"restore\" ]; then exit 1; fi\n"
 	for name, script := range map[string]string{
 		"iptables": iptablesScript,
 		"ipset":    ipsetScript,

@@ -2,7 +2,6 @@ package redirect
 
 import (
 	"fmt"
-	"net"
 
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
@@ -18,18 +17,6 @@ func checkRedirect(ports spec.Ports) error {
 	}
 	if ports.DNS < 0 || ports.DNS > 65535 {
 		return fmt.Errorf("invalid dns port %d", ports.DNS)
-	}
-	if ports.DNS != 0 && ports.DNSHost == "" {
-		return fmt.Errorf("dns host is required when the dns port is set")
-	}
-	if ports.DNSHost != "" {
-		ip := net.ParseIP(ports.DNSHost)
-		if ip == nil {
-			return fmt.Errorf("dns host %q is not an IP address", ports.DNSHost)
-		}
-		if ip.To4() == nil {
-			return fmt.Errorf("dns host %q is not an IPv4 address, only IPv4 is redirected", ports.DNSHost)
-		}
 	}
 	return nil
 }

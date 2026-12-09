@@ -2,7 +2,6 @@ package divert
 
 import (
 	"fmt"
-	"net"
 	"strings"
 
 	"github.com/wzshiming/tproxy/internal/cidr"
@@ -26,9 +25,8 @@ func (w *Redirector) filter(ports spec.Ports) (string, error) {
 		fmt.Sprintf("(tcp and tcp.SrcPort == %d)", ports.TCP),
 		// The traffic of a client. The connections the proxy opens on behalf
 		// of a client leave from a port of the reserved range, see the dialer
-		// package, they must never be redirected again, and neither is the
-		// traffic to the upstream DNS server.
-		fmt.Sprintf("(tcp and %s and %s and %s)", notReservedPort("tcp"), notAddr(ports.DNSHost), bypass),
+		// package, they must never be redirected again.
+		fmt.Sprintf("(tcp and %s and %s)", notReservedPort("tcp"), bypass),
 	}
 	if ports.DNS != 0 {
 		terms = append(terms, fmt.Sprintf("(udp and udp.SrcPort == %d)", ports.DNS))
@@ -38,13 +36,13 @@ func (w *Redirector) filter(ports spec.Ports) (string, error) {
 		// The whole UDP range covers the queries of the DNS relay as well.
 		terms = append(terms,
 			fmt.Sprintf("(udp and udp.SrcPort == %d)", ports.UDP),
-			fmt.Sprintf("(udp and %s and %s and %s and %s)",
-				notReservedPort("udp"), notAddr(ports.DNSHost), bypass, notBypassPort(w.bypassPorts)),
+			fmt.Sprintf("(udp and %s and %s and %s)",
+				notReservedPort("udp"), bypass, notBypassPort(w.bypassPorts)),
 		)
 	case ports.DNS != 0:
 		terms = append(terms,
-			fmt.Sprintf("(udp and udp.DstPort == %d and %s and %s and %s)",
-				dnsPortNumber, notReservedPort("udp"), notAddr(ports.DNSHost), bypass),
+			fmt.Sprintf("(udp and udp.DstPort == %d and %s and %s)",
+				dnsPortNumber, notReservedPort("udp"), bypass),
 		)
 	}
 	return "outbound and ip and !loopback and (" + strings.Join(terms, " or ") + ")", nil
@@ -86,11 +84,4 @@ func notBypassPort(ports []int) string {
 		tests = append(tests, fmt.Sprintf("udp.DstPort != %d", port))
 	}
 	return "(" + strings.Join(tests, " and ") + ")"
-}
-
-func notAddr(host string) string {
-	if ip := net.ParseIP(host); ip == nil || ip.To4() == nil {
-		return "true"
-	}
-	return fmt.Sprintf("ip.DstAddr != %s", host)
 }

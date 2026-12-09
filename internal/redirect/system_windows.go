@@ -1,6 +1,11 @@
 package redirect
 
-import "github.com/wzshiming/tproxy/internal/windivert"
+import (
+	"fmt"
+	"net"
+
+	"github.com/wzshiming/tproxy/internal/windivert"
+)
 
 // ListenAddr is the address the transparent proxy has to listen on for the
 // redirected traffic to reach it. A redirected connection keeps the address of
@@ -8,6 +13,21 @@ import "github.com/wzshiming/tproxy/internal/windivert"
 // not enough. Only the connections that were redirected can be served, the
 // others have no original destination, see OriginalDestination.
 const ListenAddr = "0.0.0.0:0"
+
+// CheckListenAddr reports whether the redirected traffic reaches a proxy that
+// listens on addr. A reflected packet arrives on the address of the machine it
+// was about to leave from, a proxy on the loopback interface would never see
+// it.
+func CheckListenAddr(addr net.Addr) error {
+	tcp, ok := addr.(*net.TCPAddr)
+	if !ok {
+		return fmt.Errorf("the transparent proxy cannot listen on %s", addr)
+	}
+	if tcp.IP.IsLoopback() {
+		return fmt.Errorf("the transparent proxy cannot listen on the loopback address %s, the traffic is redirected to the address of the machine", addr)
+	}
+	return nil
+}
 
 // CheckPrivileges reports whether the process may change the rules of the
 // system, redirecting the traffic needs Administrator privileges and the

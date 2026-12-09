@@ -117,3 +117,106 @@ func TestHTTPDialerRefused(t *testing.T) {
 		t.Fatalf("DialContext error = %q", err)
 	}
 }
+
+// TestHTTPDialerDefaultPort checks that a proxy given without a port is
+// reached on the port of the protocol.
+func TestHTTPDialerDefaultPort(t *testing.T) {
+	for rawURL, want := range map[string]string{
+		"http://proxy.example":      "proxy.example:80",
+		"http://proxy.example:8080": "proxy.example:8080",
+		"http://[2001:db8::1]":      "[2001:db8::1]:80",
+		"http://[2001:db8::1]:3128": "[2001:db8::1]:3128",
+	} {
+		var dialed string
+		forward := dialFunc(func(network, address string) (net.Conn, error) {
+			dialed = address
+			return nil, errors.New("stop here")
+		})
+		dialer, err := NewDialer(rawURL, forward)
+		if err != nil {
+			t.Fatalf("NewDialer(%q): %v", rawURL, err)
+		}
+		if _, err := dialer.DialContext(context.Background(), "tcp", "example.com:443"); err == nil {
+			t.Fatalf("DialContext through %q should fail", rawURL)
+		}
+		if dialed != want {
+			t.Errorf("the proxy %q was dialed at %q, want %q", rawURL, dialed, want)
+		}
+	}
+}
+
+// TestBufferedConnCloseWrite checks that the end of the data of a client can
+// be passed on through a connection that holds bytes the proxy sent early.
+func TestBufferedConnCloseWrite(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer ln.Close()
+
+	serverErr := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		if _, err := http.ReadRequest(reader); err != nil {
+			serverErr <- err
+			return
+		}
+		// The first bytes of the destination come right behind the response.
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\nearly"); err != nil {
+			serverErr <- err
+			return
+		}
+		// The answer is only sent once the request is complete.
+		request, err := io.ReadAll(reader)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		_, err = io.WriteString(conn, " answer to "+string(request))
+		serverErr <- err
+	}()
+
+	dialer, err := NewDialer("http://"+ln.Addr().String(), &net.Dialer{})
+	if err != nil {
+		t.Fatalf("NewDialer: %v", err)
+	}
+	conn, err := dialer.DialContext(context.Background(), "tcp", "example.com:443")
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// Wait for the early bytes, the connection is only wrapped when they
+	// arrived together with the response.
+	first := make([]byte, len("early"))
+	if _, err := io.ReadFull(conn, first); err != nil {
+		t.Fatalf("ReadFull: %v", err)
+	}
+	if _, err := io.WriteString(conn, "request"); err != nil {
+		t.Fatalf("WriteString: %v", err)
+	}
+	half, ok := conn.(interface{ CloseWrite() error })
+	if !ok {
+		t.Fatalf("%T cannot be half closed", conn)
+	}
+	if err := half.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	rest, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if got := string(first) + string(rest); got != "early answer to request" {
+		t.Fatalf("the client received %q", got)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatalf("the proxy failed: %v", err)
+	}
+}

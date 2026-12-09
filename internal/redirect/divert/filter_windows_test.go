@@ -65,7 +65,7 @@ func TestFilter(t *testing.T) {
 		t.Fatalf("the filter should not mention udp without a dns relay:\n%s", tcpOnly)
 	}
 
-	withDNS, err := w.filter(spec.Ports{TCP: 1080, DNS: 1053, DNSHost: "8.8.8.8"})
+	withDNS, err := w.filter(spec.Ports{TCP: 1080, DNS: 1053})
 	if err != nil {
 		t.Fatalf("filter: %v", err)
 	}
@@ -74,13 +74,17 @@ func TestFilter(t *testing.T) {
 			t.Fatalf("the filter is missing %s:\n%s", want, withDNS)
 		}
 	}
-	// The upstream DNS server is left alone for TCP as well, not only for the
-	// queries of the relay.
-	if got := strings.Count(withDNS, "ip.DstAddr != 8.8.8.8"); got != 2 {
-		t.Fatalf("the filter excludes the dns host %d times, want 2:\n%s", got, withDNS)
+	// The queries of the relay leave from a port of the reserved range like
+	// the rest of the traffic of the proxy, no single server is left out of
+	// the redirection.
+	if strings.Contains(withDNS, "ip.DstAddr !=") {
+		t.Fatalf("the filter leaves a single address out of the redirection:\n%s", withDNS)
+	}
+	if got := strings.Count(withDNS, "udp.SrcPort < 40000 or udp.SrcPort > 44999"); got != 1 {
+		t.Fatalf("the filter lets the queries of the relay out %d times, want 1:\n%s", got, withDNS)
 	}
 
-	withUDP, err := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053, DNSHost: "8.8.8.8"})
+	withUDP, err := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053})
 	if err != nil {
 		t.Fatalf("filter: %v", err)
 	}

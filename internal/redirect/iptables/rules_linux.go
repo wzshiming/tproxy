@@ -34,8 +34,10 @@ func rule(prefix []string, spec []string) []string {
 	return append(args, "-m", "comment", "--comment", ruleComment)
 }
 
+// iptables runs the command, waiting for the lock of the tables when another
+// program is changing them instead of failing on it.
 func iptables(args ...string) error {
-	out, err := exec.Command("iptables", args...).CombinedOutput()
+	out, err := exec.Command("iptables", append([]string{"-w"}, args...)...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("iptables %s: %s: %w", strings.Join(args, " "), bytes.TrimSpace(out), err)
 	}

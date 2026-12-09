@@ -48,34 +48,27 @@ func (r *Redirector) Redirect(ports spec.Ports) error {
 	r.mut.Lock()
 	defer r.mut.Unlock()
 
-	r.cleanup()
-
-	if r.ipset {
-		if err := r.restoreIPSet(); err != nil {
-			return err
-		}
+	if err := r.cleanup(); err != nil {
+		return err
 	}
 
 	if err := iptables("-t", "nat", "-N", chainName); err != nil {
 		return err
 	}
 
-	rules := [][]string{}
 	// Traffic that must reach its destination untouched, the rules are
 	// evaluated in order so they all come before the redirections below.
-	if r.ipset {
-		rules = append(rules, []string{"-m", "set", "--match-set", bypassSetName, "dst", "-j", "RETURN"})
-	} else {
-		for _, network := range cidr.IPv4Only(r.bypassCidrs) {
-			rules = append(rules, []string{"-d", network, "-j", "RETURN"})
-		}
-	}
+	//
+	// The addresses of the machine itself come first, a public address of its
+	// own is in none of the bypassed networks and what the machine says to
+	// itself has no business on the other side of a proxy. The match is not
+	// built into every kernel, the rule is left out when it is refused.
+	_ = iptables(rule([]string{"-t", "nat", "-A", chainName}, []string{"-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"})...)
+
+	rules := r.bypassRules()
 	// The proxy marks its own traffic, without this rule its upstream
 	// connections would be redirected to the proxy again.
 	rules = append(rules, []string{"-m", "mark", "--mark", fmt.Sprintf("0x%x", mark.SocketMark), "-j", "RETURN"})
-	if ports.DNSHost != "" {
-		rules = append(rules, []string{"-d", ports.DNSHost, "-j", "RETURN"})
-	}
 	if ports.DNS != 0 {
 		rules = append(rules, []string{"-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.DNS)})
 	}
@@ -95,17 +88,43 @@ func (r *Redirector) Redirect(ports spec.Ports) error {
 	return nil
 }
 
-// Close removes the rules on a best effort basis, whatever is left over from
-// an earlier run is removed as well.
+// bypassRules returns the rules that let the bypassed networks through. They
+// are a single rule when the networks fit into an ipset, the first of them is
+// already installed then, and a rule for every network otherwise.
+func (r *Redirector) bypassRules() [][]string {
+	if r.ipset {
+		// The command being installed does not mean the kernel has the set
+		// module, or the match that goes with it, a container often has
+		// neither. Plain rules do the same work, only slower.
+		err := r.restoreIPSet()
+		if err == nil {
+			err = iptables(rule([]string{"-t", "nat", "-A", chainName}, []string{"-m", "set", "--match-set", bypassSetName, "dst", "-j", "RETURN"})...)
+		}
+		if err == nil {
+			return nil
+		}
+		_ = exec.Command("ipset", "destroy", bypassSetName).Run()
+	}
+
+	rules := [][]string{}
+	for _, network := range cidr.IPv4Only(r.bypassCidrs) {
+		rules = append(rules, []string{"-d", network, "-j", "RETURN"})
+	}
+	return rules
+}
+
+// Close removes the rules, whatever is left over from an earlier run is removed
+// as well.
 func (r *Redirector) Close() error {
 	r.mut.Lock()
 	defer r.mut.Unlock()
 
-	r.cleanup()
-	return nil
+	return r.cleanup()
 }
 
-func (r *Redirector) cleanup() {
+// cleanup removes the rules on a best effort basis, most of them are not there
+// when nothing was installed, and then checks that none of them is left.
+func (r *Redirector) cleanup() error {
 	for _, jump := range jumpRules(true) {
 		args := rule([]string{"-t", "nat", "-D", "OUTPUT"}, jump)
 		// The same rule may have been installed more than once by an earlier
@@ -121,4 +140,16 @@ func (r *Redirector) cleanup() {
 	if r.ipset {
 		_ = exec.Command("ipset", "destroy", bypassSetName).Run()
 	}
+
+	// A rule that could not be removed keeps sending the traffic of the
+	// machine to a proxy that is gone, the caller has to know.
+	for _, jump := range jumpRules(true) {
+		if iptables(rule([]string{"-t", "nat", "-C", "OUTPUT"}, jump)...) == nil {
+			return fmt.Errorf("failed to remove the jump to the %s chain from the nat OUTPUT chain", chainName)
+		}
+	}
+	if iptables("-t", "nat", "-S", chainName) == nil {
+		return fmt.Errorf("failed to remove the %s chain of the nat table", chainName)
+	}
+	return nil
 }

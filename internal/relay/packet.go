@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log"
@@ -16,13 +17,23 @@ const (
 	// buffer would silently truncate what a client sent.
 	maxPacketSize = 65535
 
-	// maxSessions bounds the datagrams in flight, every session holds a buffer
-	// and a connection to the upstream.
+	// maxSessions bounds the flows that are open at once, every session holds a
+	// buffer and a connection to the upstream. The flow that was quiet for the
+	// longest time makes room for a new one.
 	maxSessions = 256
+
+	// maxPending bounds the datagrams a session keeps while its connection to
+	// the upstream is being opened, the client sends the ones that do not fit
+	// again.
+	maxPending = 16
 
 	// defaultIdleTimeout is how long a session without traffic is kept, the end
 	// of a UDP flow is not visible.
 	defaultIdleTimeout = time.Minute
+
+	// maxReadDelay is the longest the relay waits before it reads again after
+	// a failure.
+	maxReadDelay = time.Second
 )
 
 // PacketServer forwards the datagrams that were redirected to it to the address
@@ -61,44 +72,65 @@ type packetKey struct {
 	dst    netip.AddrPort
 }
 
+// packetSession is one flow of a client. It is in the table of the server
+// before its connection is open, opening one may take a handshake with the
+// upstream proxy and the datagrams of every other flow must not wait for it.
 type packetSession struct {
-	conn   net.Conn
-	client *net.UDPAddr
 	key    packetKey
+	client *net.UDPAddr
+	dst    *net.UDPAddr
 
-	mut  sync.Mutex
-	seen time.Time
+	mut sync.Mutex
+	// conn is nil until the connection to the upstream is open.
+	conn net.Conn
+	// pending are the datagrams that arrived before conn was open.
+	pending [][]byte
+	closed  bool
+	seen    time.Time
 }
 
-// Serve forwards the datagrams received on pc until the context is done.
-func (p *PacketServer) Serve(ctx context.Context, pc *net.UDPConn) {
-	go func() {
-		<-ctx.Done()
-		pc.Close()
-		p.closeAll()
-	}()
+// Serve forwards the datagrams received on pc until the context is done, it
+// returns nil then, and the error that closed pc otherwise.
+func (p *PacketServer) Serve(ctx context.Context, pc *net.UDPConn) error {
+	stop := context.AfterFunc(ctx, func() { pc.Close() })
+	defer stop()
+	defer p.closeAll()
 
 	local, ok := pc.LocalAddr().(*net.UDPAddr)
 	if !ok {
-		p.logf("failed to get the address of the relay")
-		return
+		return errors.New("failed to get the address of the relay")
 	}
 
 	buf := make([]byte, maxPacketSize)
+	var delay time.Duration
 	for {
 		n, remote, err := pc.ReadFromUDP(buf)
 		if err != nil {
-			if ctx.Err() == nil {
-				p.logf("failed to read a datagram: %v", err)
+			if ctx.Err() != nil {
+				return nil
 			}
-			return
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
+			// Anything else passes, the datagrams of the machine keep being
+			// redirected to this relay, giving up would leave them unanswered.
+			delay = min(max(2*delay, 5*time.Millisecond), maxReadDelay)
+			p.logf("failed to read a datagram: %v, retrying in %s", err, delay)
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				return nil
+			}
+			continue
 		}
+		delay = 0
 		p.forward(ctx, pc, local, remote, buf[:n])
 	}
 }
 
 // forward sends one datagram of a client to its destination, opening the
-// session it belongs to when it is the first one.
+// session it belongs to when it is the first one. It never waits for the
+// upstream, it runs between two reads of the relay.
 func (p *PacketServer) forward(ctx context.Context, pc *net.UDPConn, local, remote *net.UDPAddr, payload []byte) {
 	dst, err := p.OriginalDestination(local, remote)
 	if err != nil {
@@ -106,77 +138,100 @@ func (p *PacketServer) forward(ctx context.Context, pc *net.UDPConn, local, remo
 		return
 	}
 
-	session, err := p.session(ctx, pc, remote, dst)
-	if err != nil {
-		p.logf("%s -> %s: %v", remote, dst, err)
+	session := p.session(ctx, pc, remote, dst)
+	if session == nil {
 		return
 	}
-	if _, err := session.conn.Write(payload); err != nil {
+	conn := session.accept(payload)
+	if conn == nil {
+		// The datagram waits for the connection, or the session is closed and
+		// the client sends it again.
+		return
+	}
+	if _, err := conn.Write(payload); err != nil {
 		p.logf("%s -> %s: %v", remote, dst, err)
 		p.close(session)
-		return
 	}
-	session.touch()
 }
 
-// session returns the session of a flow, opening it when the client has not
-// been seen yet.
-func (p *PacketServer) session(ctx context.Context, pc *net.UDPConn, remote, dst *net.UDPAddr) (*packetSession, error) {
+// session returns the session of a flow, a flow that was not seen yet gets a
+// new one, its connection is opened in the background.
+func (p *PacketServer) session(ctx context.Context, pc *net.UDPConn, remote, dst *net.UDPAddr) *packetSession {
 	key := packetKey{client: remote.AddrPort(), dst: dst.AddrPort()}
-
-	p.mut.Lock()
-	session, ok := p.sessions[key]
-	full := !ok && len(p.sessions) >= maxSessions
-	closed := p.closed
-	p.mut.Unlock()
-
-	switch {
-	case ok:
-		return session, nil
-	case closed:
-		return nil, net.ErrClosed
-	case full:
-		return nil, errors.New("too many UDP sessions are open, the client retries on its own")
-	}
-
-	conn, err := p.Dialer.DialContext(ctx, "udp", dst.String())
-	if err != nil {
-		return nil, err
-	}
-	session = &packetSession{conn: conn, client: remote, key: key, seen: time.Now()}
 
 	p.mut.Lock()
 	if p.closed {
 		p.mut.Unlock()
-		conn.Close()
-		return nil, net.ErrClosed
+		return nil
 	}
+	if session, ok := p.sessions[key]; ok {
+		p.mut.Unlock()
+		return session
+	}
+	var evicted *packetSession
+	if len(p.sessions) >= maxSessions {
+		evicted = p.quietest()
+		delete(p.sessions, evicted.key)
+	}
+	session := &packetSession{key: key, client: remote, dst: dst, seen: time.Now()}
 	if p.sessions == nil {
 		p.sessions = map[packetKey]*packetSession{}
 	}
 	p.sessions[key] = session
 	p.mut.Unlock()
 
-	if p.Verbose {
-		p.logf("%s -> %s", remote, dst)
+	if evicted != nil {
+		evicted.close()
 	}
-	go p.receive(pc, session)
-	return session, nil
+	go p.open(ctx, pc, session)
+	return session
 }
 
-// receive copies the answers of the destination back to the client until the
-// session falls idle.
-func (p *PacketServer) receive(pc *net.UDPConn, session *packetSession) {
+// quietest returns the session that saw no traffic for the longest time, the
+// end of a flow is not visible so it is the one most likely to be over. The
+// caller holds the lock of the server.
+func (p *PacketServer) quietest() *packetSession {
+	var quietest *packetSession
+	var seen time.Time
+	for _, session := range p.sessions {
+		if last := session.lastSeen(); quietest == nil || last.Before(seen) {
+			quietest, seen = session, last
+		}
+	}
+	return quietest
+}
+
+// open connects a session to its destination and copies the answers back to
+// the client until the session falls idle.
+func (p *PacketServer) open(ctx context.Context, pc *net.UDPConn, session *packetSession) {
 	defer p.close(session)
+
+	conn, err := p.Dialer.DialContext(ctx, "udp", session.dst.String())
+	if err != nil {
+		if ctx.Err() == nil {
+			p.logf("%s -> %s: %v", session.client, session.dst, err)
+		}
+		return
+	}
+	if err := session.attach(conn); err != nil {
+		conn.Close()
+		if ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+			p.logf("%s -> %s: %v", session.client, session.dst, err)
+		}
+		return
+	}
+	if p.Verbose {
+		p.logf("%s -> %s", session.client, session.dst)
+	}
 
 	idle := p.idleTimeout()
 	buf := make([]byte, maxPacketSize)
 	for {
-		if err := session.conn.SetReadDeadline(session.lastSeen().Add(idle)); err != nil {
+		if err := conn.SetReadDeadline(session.lastSeen().Add(idle)); err != nil {
 			p.logf("%s: failed to set the deadline of a UDP session: %v", session.client, err)
 			return
 		}
-		n, err := session.conn.Read(buf)
+		n, err := conn.Read(buf)
 		if err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) && time.Since(session.lastSeen()) < idle {
 				// The client kept sending while this read was waiting.
@@ -191,6 +246,7 @@ func (p *PacketServer) receive(pc *net.UDPConn, session *packetSession) {
 	}
 }
 
+// close ends a session, the next datagram of its flow opens a new one.
 func (p *PacketServer) close(session *packetSession) {
 	p.mut.Lock()
 	if p.sessions[session.key] == session {
@@ -198,7 +254,7 @@ func (p *PacketServer) close(session *packetSession) {
 	}
 	p.mut.Unlock()
 
-	session.conn.Close()
+	session.close()
 }
 
 func (p *PacketServer) closeAll() {
@@ -209,7 +265,7 @@ func (p *PacketServer) closeAll() {
 	p.mut.Unlock()
 
 	for _, session := range sessions {
-		session.conn.Close()
+		session.close()
 	}
 }
 
@@ -223,6 +279,57 @@ func (p *PacketServer) idleTimeout() time.Duration {
 func (p *PacketServer) logf(format string, args ...any) {
 	if p.Logger != nil {
 		p.Logger.Printf(format, args...)
+	}
+}
+
+// accept takes a datagram of the client. It returns the connection to write it
+// to, nil when the datagram was kept for a connection that is not open yet or
+// when it was dropped.
+func (s *packetSession) accept(payload []byte) net.Conn {
+	s.mut.Lock()
+	defer s.mut.Unlock()
+
+	if s.closed {
+		return nil
+	}
+	s.seen = time.Now()
+	if s.conn == nil {
+		if len(s.pending) < maxPending {
+			s.pending = append(s.pending, bytes.Clone(payload))
+		}
+		return nil
+	}
+	return s.conn
+}
+
+// attach hands the open connection to the session and sends the datagrams that
+// were waiting for it, in the order they arrived.
+func (s *packetSession) attach(conn net.Conn) error {
+	s.mut.Lock()
+	defer s.mut.Unlock()
+
+	if s.closed {
+		return net.ErrClosed
+	}
+	for _, payload := range s.pending {
+		if _, err := conn.Write(payload); err != nil {
+			return err
+		}
+	}
+	s.pending = nil
+	s.conn = conn
+	return nil
+}
+
+func (s *packetSession) close() {
+	s.mut.Lock()
+	conn := s.conn
+	s.closed = true
+	s.pending = nil
+	s.mut.Unlock()
+
+	if conn != nil {
+		conn.Close()
 	}
 }
 

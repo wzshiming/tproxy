@@ -46,6 +46,11 @@ const (
 	testDestinationDNS  = "1.2.3.4:53"
 	testDestinationUDP  = "1.2.3.4:9053"
 
+	// testDestinationHalfClose is the destination the fake upstream proxy only
+	// answers once the client is done sending, see upstream.handle.
+	testDestinationHalfClose = "1.2.3.4:7001"
+	halfCloseAnswerPrefix    = "answer:"
+
 	socks5Connect   = 1
 	socks5Associate = 3
 )
@@ -101,6 +106,87 @@ func TestE2EHTTPAuth(t *testing.T) {
 
 	conn := dialDestination(t, testDestinationAddr)
 	roundTrip(t, conn, []byte("hello-http-auth"))
+	expectDestination(t, up.destinations, testDestinationAddr)
+}
+
+// TestE2EHalfClose checks that a client that shuts down its half of the
+// connection after its request still receives the answer. The destination only
+// answers once it has seen the end of the request, so the end has to be passed
+// on through the proxy without closing the connection.
+func TestE2EHalfClose(t *testing.T) {
+	requirePrivileges(t)
+
+	for _, scheme := range []string{"socks5", "http"} {
+		t.Run(scheme, func(t *testing.T) {
+			up := startUpstream(t, scheme, "", "")
+			stop := runTProxy(t, tproxy.Options{Upstream: up.URL()})
+			defer stop()
+
+			conn := dialDestination(t, testDestinationHalfClose)
+			if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
+				t.Fatalf("SetDeadline: %v", err)
+			}
+			request := bytes.Repeat([]byte("request "), 1024)
+			if _, err := conn.Write(request); err != nil {
+				t.Fatalf("failed to send the request: %v", err)
+			}
+			if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatalf("failed to shut down the sending half: %v", err)
+			}
+			answer, err := io.ReadAll(conn)
+			if err != nil {
+				t.Fatalf("failed to read the answer: %v", err)
+			}
+			if want := append([]byte(halfCloseAnswerPrefix), request...); !bytes.Equal(answer, want) {
+				t.Fatalf("the answer is %d bytes, want the %d bytes of the request behind %q", len(answer), len(request), halfCloseAnswerPrefix)
+			}
+			expectDestination(t, up.destinations, testDestinationHalfClose)
+		})
+	}
+}
+
+// TestE2ENotRedirected checks that a connection that was made to the
+// transparent proxy itself, instead of being redirected to it, is refused. It
+// has no original destination, forwarding it would connect the proxy to itself
+// over and over.
+func TestE2ENotRedirected(t *testing.T) {
+	requirePrivileges(t)
+
+	// The port has to be known to connect to it, the address is the one the
+	// platform listens on.
+	host, _, err := net.SplitHostPort(redirect.ListenAddr)
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	probe, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		t.Fatalf("failed to pick a port: %v", err)
+	}
+	port := strconv.Itoa(portOf(t, probe.Addr()))
+	probe.Close()
+
+	up := startUpstream(t, "socks5", "", "")
+	runTProxy(t, tproxy.Options{Upstream: up.URL(), Listen: net.JoinHostPort(host, port)})
+
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", port), 10*time.Second)
+	if err != nil {
+		t.Fatalf("failed to dial the transparent proxy: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	conn.Write([]byte("hello-proxy"))
+	if n, err := conn.Read(make([]byte, 64)); err == nil {
+		t.Fatalf("the connection that was not redirected was answered with %d bytes", n)
+	}
+	select {
+	case dst := <-up.destinations:
+		t.Fatalf("the connection that was not redirected was forwarded to %s", dst)
+	case <-time.After(time.Second):
+	}
+
+	// The proxy still serves the connections that are redirected.
+	redirected := dialDestination(t, testDestinationAddr)
+	roundTrip(t, redirected, []byte("hello-redirected"))
 	expectDestination(t, up.destinations, testDestinationAddr)
 }
 
@@ -270,6 +356,29 @@ func TestE2EDNSOverProxy(t *testing.T) {
 		t.Fatalf("the DNS answer is %q, want the echoed query %q", answer, query)
 	}
 	expectDestination(t, up.destinations, dnsUpstream)
+}
+
+// TestE2EDNSToUpstreamServer checks that a query a client sends to the
+// upstream DNS server itself is relayed like the query to any other server,
+// a machine is often configured with the very server its relay forwards to.
+// Only the queries of the relay leave untouched, they are marked.
+func TestE2EDNSToUpstreamServer(t *testing.T) {
+	requirePrivileges(t)
+
+	up := startUpstream(t, "socks5", "", "")
+	runTProxy(t, tproxy.Options{Upstream: up.URL(), DNS: testDestinationDNS})
+
+	query := []byte("who-is-example-upstream")
+	answer := queryDNS(t, query)
+	if !bytes.Equal(answer, query) {
+		t.Fatalf("the DNS answer is %q, want the echoed query %q", answer, query)
+	}
+	expectDestination(t, up.destinations, testDestinationDNS)
+
+	// The server is not left out of the TCP redirection either.
+	conn := dialDestination(t, testDestinationDNS)
+	roundTrip(t, conn, []byte("hello-dns-over-tcp"))
+	expectDestination(t, up.destinations, testDestinationDNS)
 }
 
 // TestE2EBypass checks that the traffic to a bypassed address, the loopback
@@ -561,6 +670,17 @@ func (u *upstream) handle(conn net.Conn) {
 		return
 	}
 	u.destinations <- dst
+	if dst == testDestinationHalfClose {
+		// This destination answers once the client is done sending, the proxy
+		// has to pass the end of the request on to get an answer at all.
+		request, err := io.ReadAll(buffered)
+		if err != nil {
+			u.t.Errorf("the %s upstream failed to read the request: %v", u.scheme, err)
+			return
+		}
+		conn.Write(append([]byte(halfCloseAnswerPrefix), request...))
+		return
+	}
 	io.Copy(conn, buffered)
 }
 

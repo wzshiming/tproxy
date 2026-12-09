@@ -14,24 +14,23 @@ import (
 func TestParseAddr(t *testing.T) {
 	for _, test := range []struct {
 		input    string
-		wantHost string
 		wantAddr string
 		wantErr  bool
 	}{
-		{input: "8.8.8.8", wantHost: "8.8.8.8", wantAddr: "8.8.8.8:53"},
-		{input: "8.8.8.8:5353", wantHost: "8.8.8.8", wantAddr: "8.8.8.8:5353"},
-		{input: "2001:4860:4860::8888", wantHost: "2001:4860:4860::8888", wantAddr: "[2001:4860:4860::8888]:53"},
-		{input: "[2001:4860:4860::8888]:5353", wantHost: "2001:4860:4860::8888", wantAddr: "[2001:4860:4860::8888]:5353"},
+		{input: "8.8.8.8", wantAddr: "8.8.8.8:53"},
+		{input: "8.8.8.8:5353", wantAddr: "8.8.8.8:5353"},
+		{input: "2001:4860:4860::8888", wantAddr: "[2001:4860:4860::8888]:53"},
+		{input: "[2001:4860:4860::8888]:5353", wantAddr: "[2001:4860:4860::8888]:5353"},
 		{input: "dns.example.com", wantErr: true},
 		{input: "", wantErr: true},
 	} {
-		host, addr, err := ParseAddr(test.input)
+		addr, err := ParseAddr(test.input)
 		if (err != nil) != test.wantErr {
 			t.Errorf("ParseAddr(%q) = %v", test.input, err)
 			continue
 		}
-		if err == nil && (host != test.wantHost || addr != test.wantAddr) {
-			t.Errorf("ParseAddr(%q) = %q, %q, want %q, %q", test.input, host, addr, test.wantHost, test.wantAddr)
+		if err == nil && addr != test.wantAddr {
+			t.Errorf("ParseAddr(%q) = %q, want %q", test.input, addr, test.wantAddr)
 		}
 	}
 }

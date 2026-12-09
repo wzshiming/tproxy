@@ -32,7 +32,9 @@ func TestNewDialer(t *testing.T) {
 		})
 	}
 
-	for _, rawURL := range []string{"://", "http:///missing-host", "unknown://127.0.0.1:1"} {
+	// A HTTP proxy is spoken to in the clear, a proxy that expects TLS is
+	// refused instead of being sent the credentials unencrypted.
+	for _, rawURL := range []string{"://", "http:///missing-host", "unknown://127.0.0.1:1", "https://127.0.0.1:8443"} {
 		t.Run(rawURL, func(t *testing.T) {
 			if _, err := NewDialer(rawURL, forward); err == nil {
 				t.Fatalf("NewDialer(%q) should fail", rawURL)

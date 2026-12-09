@@ -31,7 +31,10 @@ type PacketDialer interface {
 
 // NewDialer returns the dialer that reaches its destination through the
 // upstream proxy at rawURL, socks5://host:port or http://host:port, the
-// credentials may be given as socks5://user:password@host:port.
+// credentials may be given as socks5://user:password@host:port. The port
+// defaults to 1080 for a SOCKS5 proxy and to 80 for a HTTP proxy.
+// A HTTP proxy is spoken to in the clear, https:// is refused instead of
+// sending the credentials unencrypted to a proxy that expects TLS.
 // forward opens the connections to the proxy itself, an empty rawURL returns
 // forward unchanged.
 // Only a SOCKS5 proxy carries UDP, it does so with a UDP association.
@@ -60,7 +63,7 @@ func NewDialer(rawURL string, forward Dialer) (Dialer, error) {
 			dialer.ProxyPacketDial = packet.ListenPacket
 		}
 		return dialer, nil
-	case "http", "https":
+	case "http":
 		return newHTTPDialer(u, forward), nil
 	default:
 		return nil, fmt.Errorf("invalid proxy %q: unsupported scheme %q", rawURL, u.Scheme)

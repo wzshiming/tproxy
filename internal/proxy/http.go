@@ -22,7 +22,11 @@ type httpDialer struct {
 }
 
 func newHTTPDialer(u *url.URL, forward Dialer) *httpDialer {
-	d := &httpDialer{proxy: u.Host, forward: forward}
+	address := u.Host
+	if u.Port() == "" {
+		address = net.JoinHostPort(u.Hostname(), "80")
+	}
+	d := &httpDialer{proxy: address, forward: forward}
 	if u.User != nil {
 		password, _ := u.User.Password()
 		d.auth = base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + password))
@@ -89,6 +93,15 @@ type bufferedConn struct {
 
 func (c *bufferedConn) Read(p []byte) (int, error) {
 	return c.reader.Read(p)
+}
+
+// CloseWrite shuts down the sending half of the connection, the relay passes
+// the end of the data of a client on with it.
+func (c *bufferedConn) CloseWrite() error {
+	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return half.CloseWrite()
+	}
+	return c.Conn.Close()
 }
 
 func setDeadline(ctx context.Context, conn net.Conn) error {

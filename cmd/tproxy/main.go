@@ -52,7 +52,10 @@ func run(logger *log.Logger) error {
 		return tproxy.Clean(opts)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// SIGHUP is sent when the terminal goes away. A process that died of it
+	// would leave its rules behind, and every connection of the machine would
+	// be redirected to a proxy that is gone.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
 	logger.Println("press Ctrl-C to stop and restore the system")

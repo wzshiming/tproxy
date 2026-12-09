@@ -39,17 +39,26 @@ func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 		return nil, err
 	}
 
-	var addr net.Addr
+	var addr *net.TCPAddr
 	var opErr error
 	if cerr := raw.Control(func(fd uintptr) {
 		addr, opErr = originalDst(fd, la)
 	}); cerr != nil {
 		return nil, cerr
 	}
-	return addr, opErr
+	if opErr != nil {
+		return nil, opErr
+	}
+	// The kernel answers for every connection it tracks, a connection that
+	// was made to the proxy itself gets the address of the proxy back.
+	// Forwarding it would connect the proxy to itself, over and over.
+	if addr.Port == la.Port && addr.IP.Equal(la.IP) {
+		return nil, fmt.Errorf("the connection to %s was not redirected", la)
+	}
+	return addr, nil
 }
 
-func originalDst(fd uintptr, la *net.TCPAddr) (net.Addr, error) {
+func originalDst(fd uintptr, la *net.TCPAddr) (*net.TCPAddr, error) {
 	var level, name int
 	var b []byte
 	if la.IP.To4() != nil {

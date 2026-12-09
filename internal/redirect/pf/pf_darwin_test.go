@@ -37,9 +37,9 @@ func TestAnchorRuleset(t *testing.T) {
 		ruleset string
 	}{
 		{"tcp only", pf.anchorRuleset(spec.Ports{TCP: 1080})},
-		{"with dns", pf.anchorRuleset(spec.Ports{TCP: 1080, DNS: 1053, DNSHost: "8.8.8.8"})},
+		{"with dns", pf.anchorRuleset(spec.Ports{TCP: 1080, DNS: 1053})},
 		{"with udp", pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081})},
-		{"with udp and dns", pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053, DNSHost: "8.8.8.8"})},
+		{"with udp and dns", pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053})},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			checkRuleset(t, test.ruleset, "-a", anchorName)
@@ -64,19 +64,25 @@ func TestAnchorRuleset(t *testing.T) {
 		t.Fatalf("the IPv4 ruleset contains an IPv6 network:\n%s", tcpOnly)
 	}
 
-	withDNS := pf.anchorRuleset(spec.Ports{TCP: 1080, DNS: 1053, DNSHost: "8.8.8.8"})
+	withDNS := pf.anchorRuleset(spec.Ports{TCP: 1080, DNS: 1053})
 	for _, want := range []string{
-		"no rdr on $lo inet proto { tcp, udp } from any to 8.8.8.8",
 		"rdr on $lo inet proto udp from any to any port 53 -> 127.0.0.1 port 1053",
-		"pass out quick on $dev inet proto { tcp, udp } from any to 8.8.8.8\n",
 		"pass out on $dev route-to $lo inet proto udp from any to any port 53 keep state",
 	} {
 		if !strings.Contains(withDNS, want) {
 			t.Errorf("the DNS ruleset is missing %q:\n%s", want, withDNS)
 		}
 	}
+	// The only exceptions are the bypassed networks and the marked traffic of
+	// the proxy, no single server is left out of the redirection.
+	if got := strings.Count(withDNS, "no rdr on $lo"); got != 1 {
+		t.Errorf("the DNS ruleset has %d translation exceptions, want 1:\n%s", got, withDNS)
+	}
+	if got := strings.Count(withDNS, "pass out quick on $dev"); got != 2 {
+		t.Errorf("the DNS ruleset lets %d kinds of traffic out untouched, want 2:\n%s", got, withDNS)
+	}
 
-	withUDP := pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053, DNSHost: "8.8.8.8"})
+	withUDP := pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053})
 	for _, want := range []string{
 		"no rdr on $lo inet proto udp from any to any port { 67, 68, 5353 }",
 		"rdr on $lo inet proto udp from any to any port 1:65535 -> 127.0.0.1 port 1081",
@@ -115,7 +121,7 @@ func TestPacketFilterLifecycle(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	pf := &Redirector{bypassCidrs: cidr.Whitelist(), eni: "en0"}
-	if err := pf.Redirect(spec.Ports{TCP: 1080, DNS: 1053, DNSHost: "8.8.8.8"}); err != nil {
+	if err := pf.Redirect(spec.Ports{TCP: 1080, DNS: 1053}); err != nil {
 		t.Fatalf("first Redirect: %v", err)
 	}
 	if err := pf.Redirect(spec.Ports{TCP: 1081}); err != nil {

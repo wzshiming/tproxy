@@ -31,8 +31,11 @@ const (
 // socket that is already bound so the standard library binds one itself as soon
 // as the dialer has no local address, and a socket can only be bound once.
 func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	dialer := net.Dialer{Timeout: d.Timeout}
+	return dialReserved(ctx, net.Dialer{Timeout: d.Timeout, Resolver: resolver}, network, address)
+}
 
+// dialReserved connects with the dialer from a port of the reserved range.
+func dialReserved(ctx context.Context, dialer net.Dialer, network, address string) (net.Conn, error) {
 	var err error
 	for range bindAttempts {
 		dialer.LocalAddr = mark.LocalAddr(network)
@@ -49,6 +52,22 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 		}
 	}
 	return nil, fmt.Errorf("failed to bind a local port between %d and %d: %w", mark.ReservedPortLow, mark.ReservedPortHigh, err)
+}
+
+// resolver looks up the names the proxy itself has to resolve, the one of the
+// upstream proxy for one. Its queries leave from a port of the reserved range
+// like the rest of the traffic of the proxy. A query that was redirected to the
+// DNS relay would be sent on through the upstream proxy, whose name is the one
+// being looked up.
+//
+// Only the resolver of Go opens its sockets through Dial, the one of the
+// system cannot be bound to a port.
+var resolver = &net.Resolver{
+	PreferGo: true,
+	Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+		// The address is the one of a DNS server, it is never a name.
+		return dialReserved(ctx, net.Dialer{}, network, address)
+	},
 }
 
 // ListenPacket opens a packet connection on a port of the reserved range, the

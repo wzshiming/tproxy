@@ -28,9 +28,6 @@ func (pf *Redirector) anchorRuleset(ports spec.Ports) string {
 	// Traffic between local addresses reaches lo0 without ever passing through
 	// the physical interface, without these rules it would be redirected too.
 	fmt.Fprintf(buf, "no rdr on $lo inet proto { tcp, udp } from any to <%s>\n", bypassTableName)
-	if ports.DNSHost != "" {
-		fmt.Fprintf(buf, "no rdr on $lo inet proto { tcp, udp } from any to %s\n", ports.DNSHost)
-	}
 	bypassPorts := pf.bypassPortList()
 	if ports.UDP != 0 && bypassPorts != "" {
 		fmt.Fprintf(buf, "no rdr on $lo inet proto udp from any to any port %s\n", bypassPorts)
@@ -47,12 +44,6 @@ func (pf *Redirector) anchorRuleset(ports spec.Ports) string {
 	// leave the machine directly or it would be redirected to the proxy again.
 	fmt.Fprintf(buf, "pass out quick on $dev inet proto { tcp, udp } from any to any tos 0x%02x\n", mark.TOS)
 	fmt.Fprintf(buf, "pass out quick on $dev inet proto { tcp, udp } from any to <%s>\n", bypassTableName)
-	if ports.DNSHost != "" {
-		// The upstream DNS server is left alone entirely, the rule above kept
-		// its own translation away and anything that is not passed here would
-		// end up on lo0 with nothing to answer it.
-		fmt.Fprintf(buf, "pass out quick on $dev inet proto { tcp, udp } from any to %s\n", ports.DNSHost)
-	}
 	if ports.UDP != 0 && bypassPorts != "" {
 		// The bypassed ports carry the traffic the machine needs to find its
 		// way around the local network, it has to leave directly.

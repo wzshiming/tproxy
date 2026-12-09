@@ -15,9 +15,10 @@ type Ports struct {
 
 	// DNS is the port of the DNS relay, 0 leaves the DNS traffic of the
 	// machine alone. It takes precedence over UDP for port 53.
+	//
+	// The queries the relay sends on are kept out of the redirection like the
+	// rest of the traffic of the proxy, by the mark of the dialer package, so
+	// the queries a client sends to the upstream server itself are relayed
+	// like the queries to any other server.
 	DNS int
-
-	// DNSHost is the IPv4 address of the upstream DNS server, nothing is
-	// redirected to it so the relay does not redirect its own queries.
-	DNSHost string
 }
