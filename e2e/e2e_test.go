@@ -3,7 +3,7 @@
 // The rules of the system are global, the tests of this module cannot run in parallel with each other: sudo go test -p 1 ./...
 //
 // Every test bypasses every address but testDestination, the traffic of the machine keeps flowing while they run. Nothing listens on the test destination, a connection to it only succeeds when it is redirected, and the Dialer of the tests connects every flow to a server on the loopback interface instead, so no connection ever has to leave the machine.
-package tproxy_test
+package e2e
 
 import (
 	"bytes"
