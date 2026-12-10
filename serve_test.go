@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -72,15 +74,25 @@ func testHandler(dialer flow.Dialer, listen flow.ListenConfig, dns chan<- string
 	return m
 }
 
-// waitRedirects returns the ports of the n-th call of Redirect, once it was made.
+// waitRedirects returns the ports of the n-th call of Redirect of the last rules of the IPv4 traffic, once it was made.
 func (f *fakeMachine) waitRedirects(t *testing.T, n int) redirect.Ports {
+	t.Helper()
+	return f.waitRedirectsOf(t, redirect.IPv4, n)
+}
+
+// waitRedirectsOf is waitRedirects for the rules of family.
+func (f *fakeMachine) waitRedirectsOf(t *testing.T, family redirect.Family, n int) redirect.Ports {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		f.createdMut.Lock()
+		created := f.created
+		if family == redirect.IPv6 {
+			created = f.created6
+		}
 		var rules *fakeRules
-		if len(f.created) != 0 {
-			rules = f.created[len(f.created)-1]
+		if len(created) != 0 {
+			rules = created[len(created)-1]
 		}
 		f.createdMut.Unlock()
 		if rules != nil {
@@ -273,7 +285,7 @@ func TestServe(t *testing.T) {
 		t.Fatalf("Serve returned %v, want context.Canceled", err)
 	}
 	fake.rulesCreated(t, 1).expect(t, 1, ports)
-	if conn, err := call.capture.ln.Accept(); err == nil {
+	if conn, err := call.capture.v4.ln.Accept(); err == nil {
 		conn.Close()
 		t.Fatal("the listener is still open after Serve returned")
 	}
@@ -353,7 +365,7 @@ func TestOpenOneAtATime(t *testing.T) {
 	if err := first.Close(); err != nil {
 		t.Fatalf("Close again: %v", err)
 	}
-	fake.rulesCreated(t, 1).expect(t, 1, redirect.Ports{TCP: portOf(first.ln.Addr())})
+	fake.rulesCreated(t, 1).expect(t, 1, redirect.Ports{TCP: portOf(first.v4.ln.Addr())})
 
 	again, err := open(context.Background(), Config{})
 	if err != nil {
@@ -530,4 +542,175 @@ func TestServeListenConfig(t *testing.T) {
 		t.Fatalf("the ListenConfig saw %q as well", got)
 	default:
 	}
+}
+
+// hasIPv6 reports whether the machine can open a socket on the IPv6 loopback address.
+func hasIPv6() bool {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		return false
+	}
+	ln.Close()
+	return true
+}
+
+// TestServeIPv6 checks that the IPv6 traffic is captured by default: it reaches the handler through sockets of its own on ::1, which rules of its own redirect it to, and that the DNS queries it cannot place are taken for queries to [::]:53.
+func TestServeIPv6(t *testing.T) {
+	if !hasIPv6() {
+		t.Skip("no IPv6 loopback address")
+	}
+	for _, cfg := range []Config{{DNS: true}, {UDP: true}} {
+		fake := useFakeMachine(t)
+		dialer := startEchoDialer(t)
+		call := startServe(t, testHandler(dialer, nil, dialer.asked), cfg, testOptions(t))
+		ports := fake.waitRedirects(t, 1)
+		ports6 := fake.waitRedirectsOf(t, redirect.IPv6, 1)
+		c := call.capture
+		if c.v6 == nil || portOf(c.v6.ln.Addr()) != ports6.TCP {
+			t.Fatalf("the IPv6 capture is %v, want a listener on the port %d", c.v6, ports6.TCP)
+		}
+		dial6 := func(network string, port int) net.Conn {
+			conn, err := net.Dial(network, net.JoinHostPort("::1", strconv.Itoa(port)))
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			t.Cleanup(func() { conn.Close() })
+			return conn
+		}
+
+		echoed(t, dial6("tcp6", ports6.TCP), "hello-stream-6")
+		dialer.expect(t, "tcp "+fakeDestination)
+		// The IPv4 listener still serves the IPv4 traffic.
+		echoed(t, dialLoopback(t, "tcp", ports.TCP), "hello-stream-4")
+		dialer.expect(t, "tcp "+fakeDestination)
+		if cfg.DNS {
+			echoed(t, dial6("udp6", ports6.DNS), "who-is-example")
+			dialer.expect(t, "dns [::]:53")
+		} else {
+			echoed(t, dial6("udp6", ports6.UDP), "hello-packet-6")
+			dialer.expect(t, "udp "+fakePacketDestination)
+		}
+
+		call.cancel()
+		if err := call.wait(t); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Serve returned %v, want context.Canceled", err)
+		}
+		fake.createdMut.Lock()
+		rules6 := fake.created6[0]
+		fake.createdMut.Unlock()
+		rules6.expect(t, 1, ports6)
+		if conn, err := c.v6.ln.Accept(); err == nil {
+			conn.Close()
+			t.Fatal("the IPv6 listener is still open after Serve returned")
+		}
+	}
+}
+
+// TestFamilyAddr checks where the sockets of each family are opened.
+func TestFamilyAddr(t *testing.T) {
+	v4, v6 := &familyCapture{family: redirect.IPv4}, &familyCapture{family: redirect.IPv6}
+	for addr, want := range map[string]string{
+		"127.0.0.1:1080": "[::1]:1080",
+		"0.0.0.0:0":      "[::]:0",
+		":1080":          "[::]:1080",
+		"10.0.0.1:1081":  "[::1]:1081",
+	} {
+		if got := v6.addr(addr); got != want {
+			t.Errorf("the IPv6 address for %s is %s, want %s", addr, got, want)
+		}
+		if got := v4.addr(addr); got != addr {
+			t.Errorf("the IPv4 address for %s is %s, want it unchanged", addr, got)
+		}
+	}
+}
+
+// TestOpenIPv6Unsupported checks that only the IPv4 traffic is captured, and that Serve says so, where the backend cannot redirect the IPv6 traffic.
+func TestOpenIPv6Unsupported(t *testing.T) {
+	if !hasIPv6() {
+		t.Skip("no IPv6 loopback address")
+	}
+	fake := useFakeMachine(t)
+	newRules := fake.newRedirector
+	var asked []redirect.Family
+	fake.newRedirector = func(backend string, family redirect.Family, bypassRoutes []string, bypassPorts []int) (redirect.Redirector, error) {
+		asked = append(asked, family)
+		if family == redirect.IPv6 {
+			return nil, fmt.Errorf("no IPv6 here: %w", errors.ErrUnsupported)
+		}
+		return newRules(backend, family, bypassRoutes, bypassPorts)
+	}
+	logged := &syncBuffer{}
+	call := startServe(t, nil, Config{UDP: true}, Options{Logger: log.New(logged, "", 0)})
+	fake.waitRedirects(t, 1)
+	if !slices.Equal(asked, []redirect.Family{redirect.IPv4, redirect.IPv6}) {
+		t.Fatalf("the rules were asked for %v, want [IPv4 IPv6]", asked)
+	}
+	if call.capture.v6 != nil {
+		t.Fatal("the IPv6 traffic is captured, nothing is redirected to it")
+	}
+	call.cancel()
+	call.wait(t)
+	if !strings.Contains(logged.String(), "only the IPv4 traffic is captured") {
+		t.Fatalf("Serve did not say the IPv6 traffic is not captured:\n%s", logged.String())
+	}
+}
+
+// TestOpenIPv6Fails checks that Open fails, and removes the IPv4 rules it installed, when the IPv6 traffic could be captured but its rules fail.
+func TestOpenIPv6Fails(t *testing.T) {
+	if !hasIPv6() {
+		t.Skip("no IPv6 loopback address")
+	}
+	fake := useFakeMachine(t)
+	newRules := fake.newRedirector
+	fake.newRedirector = func(backend string, family redirect.Family, bypassRoutes []string, bypassPorts []int) (redirect.Redirector, error) {
+		if family == redirect.IPv6 {
+			return nil, errors.New("broken")
+		}
+		return newRules(backend, family, bypassRoutes, bypassPorts)
+	}
+	if c, err := open(context.Background(), Config{}); err == nil {
+		c.Close()
+		t.Fatal("open succeeded with broken IPv6 rules")
+	}
+	fake.rulesCreated(t, 1).expect(t, 1, fake.waitRedirects(t, 1))
+	if _, err := open(context.Background(), Config{}); err == nil || !strings.Contains(err.Error(), "broken") {
+		t.Fatalf("open = %v, want the error of the IPv6 rules again, not rules left behind", err)
+	}
+}
+
+// TestOpenWithoutIPv6 checks that a machine without IPv6 captures its IPv4 traffic, and that Serve says so.
+func TestOpenWithoutIPv6(t *testing.T) {
+	if hasIPv6() {
+		t.Skip("the machine has IPv6")
+	}
+	fake := useFakeMachine(t)
+	logged := &syncBuffer{}
+	call := startServe(t, nil, Config{}, Options{Logger: log.New(logged, "", 0)})
+	fake.waitRedirects(t, 1)
+	if call.capture.v6 != nil {
+		t.Fatal("the IPv6 traffic is captured on a machine without IPv6")
+	}
+	call.cancel()
+	call.wait(t)
+	if !strings.Contains(logged.String(), "only the IPv4 traffic is captured") {
+		t.Fatalf("Serve did not say the IPv6 traffic is not captured:\n%s", logged.String())
+	}
+}
+
+// syncBuffer is a log the goroutines of Serve write to at once.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

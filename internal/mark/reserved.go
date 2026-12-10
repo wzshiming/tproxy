@@ -1,3 +1,5 @@
+//go:build windows || darwin
+
 package mark
 
 import (
@@ -6,7 +8,7 @@ import (
 )
 
 const (
-	// ReservedPortLow and ReservedPortHigh bound the local ports the proxy binds its own connections to. Windows has no mark that could be set on a socket, so the port is what tells the traffic of the proxy apart from the traffic of a client. The range is below the ports Windows hands out on its own, 49152 and above, so it never holds the port of a client.
+	// ReservedPortLow and ReservedPortHigh bound the local ports the proxy binds its own connections to, where the platform has no mark that the redirection could match: Windows has none at all, and pf matches no TOS on the IPv6 traffic of macOS. The port is what tells the traffic of the proxy apart from the traffic of a client then. The range is below the ports both hand out on their own, 49152 and above, so it never holds the port of a client.
 	ReservedPortLow  = 40000
 	ReservedPortHigh = 44999
 )

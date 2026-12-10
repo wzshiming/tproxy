@@ -40,7 +40,7 @@ type Packet struct {
 	// Flow reports where a redirected datagram comes from and where it was meant to go, the Redirector of the redirect package does it for the platform. local is the address of the socket, remote the address the datagram was received from, client names the socket that sent it and dst is the address it was sent to.
 	Flow func(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error)
 
-	// FallbackPort, unless 0, keeps the datagrams whose flow Flow cannot tell: they are taken for datagrams to port FallbackPort of the unspecified address, from the address they were received from. The DNS capture sets it to 53, where the handler may answer from servers of its own. Without it such a datagram is dropped.
+	// FallbackPort, unless 0, keeps the datagrams whose flow Flow cannot tell: they are taken for datagrams to port FallbackPort of the unspecified address of their family, from the address they were received from. The DNS capture sets it to 53, where the handler may answer from servers of its own. Without it such a datagram is dropped.
 	FallbackPort uint16
 
 	// MaxSessions is how many sessions may be live at once; a client socket starting one more ends the session whose last datagram, either way, is the oldest. 0 means 4096, a negative value no limit.
@@ -145,14 +145,19 @@ func (p *Packet) receive(ctx context.Context, g *flows, pc net.PacketConn, local
 	s.deliver(datagram{payload: append([]byte(nil), payload...), target: dst}, remote, known)
 }
 
-// flow asks where a datagram the relay received from remote comes from and where it was meant to go, the addresses are IPv4 addresses the way the sessions and their destinations are named. known is false when the flow is the one of FallbackPort.
+// flow asks where a datagram the relay received from remote comes from and where it was meant to go, an IPv4 address is unmapped the way the sessions and their destinations are named. known is false when the flow is the one of FallbackPort.
 func (p *Packet) flow(local, remote *net.UDPAddr) (client, dst netip.AddrPort, known bool, err error) {
 	client, dst, err = p.Flow(local, remote)
 	if err != nil {
 		if p.FallbackPort == 0 {
 			return client, dst, false, err
 		}
-		return unmap(remote.AddrPort()), netip.AddrPortFrom(netip.IPv4Unspecified(), p.FallbackPort), false, nil
+		from := unmap(remote.AddrPort())
+		unspecified := netip.IPv4Unspecified()
+		if from.Addr().Is6() {
+			unspecified = netip.IPv6Unspecified()
+		}
+		return from, netip.AddrPortFrom(unspecified, p.FallbackPort), false, nil
 	}
 	return unmap(client), unmap(dst), true, nil
 }

@@ -9,9 +9,6 @@ import (
 	"syscall"
 )
 
-// relayHost is where a REDIRECT rule sends what the machine itself sends.
-var relayHost = netip.AddrFrom4([4]byte{127, 0, 0, 1})
-
 // PacketFlow implements the backend interface of the redirect package. The kernel is asked for the flow whose answers go from the socket of the relay to the address the datagram was received from, and tells what that flow was before it was redirected: the socket of the client and the address it sent to.
 func (r *Redirector) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error) {
 	flows := r.flows.Load()
@@ -20,7 +17,10 @@ func (r *Redirector) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.A
 	}
 	relay, from := addrPort(local), addrPort(remote)
 	if !relay.IsValid() || !from.IsValid() {
-		return client, dst, fmt.Errorf("the datagram from %s to %s is not an IPv4 datagram", remote, local)
+		return client, dst, fmt.Errorf("the datagram from %s to %s has no IP address and port", remote, local)
+	}
+	if relay.Addr().Is4() != r.f.relayHost.Is4() || from.Addr().Is4() != r.f.relayHost.Is4() {
+		return client, dst, fmt.Errorf("the datagram from %s to %s is not of the family the rules redirect", remote, local)
 	}
 
 	orig, err := flows.original(flowTuple{proto: syscall.IPPROTO_UDP, src: relay, dst: from})
@@ -50,7 +50,7 @@ func (r *Redirector) trackFlows(port int) error {
 	}
 
 	// No flow is answered from a socket to itself, the kernel has to say so.
-	relay := netip.AddrPortFrom(relayHost, uint16(port))
+	relay := netip.AddrPortFrom(r.f.relayHost, uint16(port))
 	_, err := flows.original(flowTuple{proto: syscall.IPPROTO_UDP, src: relay, dst: relay})
 	if err != nil && !errors.Is(err, syscall.ENOENT) {
 		if opened {
@@ -102,8 +102,8 @@ func (r *Redirector) forgetFlows(keep ...int) {
 	defer flows.Close()
 
 	var redirected []flowTuple
-	_ = flows.flows(func(orig, reply flowTuple) {
-		if reply.proto != syscall.IPPROTO_UDP || reply.src.Addr() != relayHost || !slices.Contains(gone, reply.src.Port()) {
+	_ = flows.flows(r.f.addrFamily, func(orig, reply flowTuple) {
+		if reply.proto != syscall.IPPROTO_UDP || reply.src.Addr() != r.f.relayHost || !slices.Contains(gone, reply.src.Port()) {
 			return
 		}
 		// What was sent to the port itself was not redirected there.
@@ -117,13 +117,13 @@ func (r *Redirector) forgetFlows(keep ...int) {
 	}
 }
 
-// addrPort returns the IPv4 address and the port of a socket address, the result is not valid for anything else.
+// addrPort returns the IP address, an IPv4 address unmapped, and the port of a socket address, the result is not valid for anything else.
 func addrPort(addr *net.UDPAddr) netip.AddrPort {
 	if addr == nil {
 		return netip.AddrPort{}
 	}
 	ip, ok := netip.AddrFromSlice(addr.IP)
-	if !ok || !ip.Unmap().Is4() || addr.Port <= 0 || addr.Port > 65535 {
+	if !ok || addr.Port <= 0 || addr.Port > 65535 {
 		return netip.AddrPort{}
 	}
 	return netip.AddrPortFrom(ip.Unmap(), uint16(addr.Port))

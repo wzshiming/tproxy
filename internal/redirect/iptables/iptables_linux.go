@@ -1,13 +1,13 @@
 package iptables
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
 	"sync"
 	"sync/atomic"
 
-	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
@@ -23,6 +23,8 @@ type Redirector struct {
 	bypassPorts []int
 	// ipset keeps the bypassed networks in a single rule, it is optional because the ipset command is not installed everywhere.
 	ipset bool
+	// f is the family whose traffic is redirected, its rules are installed by its own command.
+	f *family
 
 	// flows tells where the datagrams that were redirected to the UDP relay were meant to go, it is opened with the first rules that redirect them.
 	flows atomic.Pointer[conntrack]
@@ -30,13 +32,20 @@ type Redirector struct {
 	stale map[int]struct{}
 }
 
-// New returns the redirector, it needs iptables and uses ipset when installed.
-func New(bypassRoutes []string, bypassPorts []int) (*Redirector, error) {
-	if _, err := exec.LookPath("iptables"); err != nil {
-		return nil, fmt.Errorf("iptables is required: %w", err)
+// New returns the redirector of the traffic of a family, it needs iptables for the IPv4 traffic and ip6tables for the IPv6 traffic, and uses ipset when installed. Without ip6tables the error wraps errors.ErrUnsupported.
+func New(family spec.Family, bypassRoutes []string, bypassPorts []int) (*Redirector, error) {
+	f := ipv4
+	if family == spec.IPv6 {
+		f = ipv6Family
+	}
+	if _, err := exec.LookPath(f.command); err != nil {
+		if family == spec.IPv6 {
+			err = errors.Join(errors.ErrUnsupported, err)
+		}
+		return nil, fmt.Errorf("%s is required to redirect the %s traffic: %w", f.command, family, err)
 	}
 	_, err := exec.LookPath("ipset")
-	return &Redirector{bypassCidrs: bypassRoutes, bypassPorts: bypassPorts, ipset: err == nil}, nil
+	return &Redirector{bypassCidrs: bypassRoutes, bypassPorts: bypassPorts, ipset: err == nil, f: f}, nil
 }
 
 // Redirect installs the rules that send the traffic of the machine to the proxy.
@@ -57,15 +66,26 @@ func (r *Redirector) Redirect(ports spec.Ports) error {
 	if err := r.cleanup(); err != nil {
 		return err
 	}
+	if err := r.install(ports); err != nil {
+		return err
+	}
 
-	if err := iptables("-t", "nat", "-N", chainName); err != nil {
+	// A flow that was redirected to a relay that is gone goes by the new rules from its next datagram on, the flows of a relay that stays go on.
+	r.forgetFlows(ports.UDP, ports.DNS)
+	return nil
+}
+
+// install installs the rules, the REDIRECT target sends the traffic to the loopback address of the family.
+func (r *Redirector) install(ports spec.Ports) error {
+	f := r.f
+	if err := f.run("-t", "nat", "-N", chainName); err != nil {
 		return err
 	}
 
 	// Traffic that must reach its destination untouched, the rules are evaluated in order so they all come before the redirections below.
 	//
 	// The addresses of the machine itself come first, a public address of its own is in none of the bypassed networks and what the machine says to itself has no business on the other side of a proxy. The match is not built into every kernel, the rule is left out when it is refused.
-	_ = iptables(rule([]string{"-t", "nat", "-A", chainName}, []string{"-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"})...)
+	_ = f.run(rule([]string{"-t", "nat", "-A", chainName}, []string{"-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"})...)
 
 	rules := r.bypassRules()
 	// The proxy marks its own traffic, without this rule its outgoing connections would be redirected to the proxy again.
@@ -88,38 +108,36 @@ func (r *Redirector) Redirect(ports spec.Ports) error {
 	}
 
 	for _, args := range rules {
-		if err := iptables(rule([]string{"-t", "nat", "-A", chainName}, args)...); err != nil {
+		if err := f.run(rule([]string{"-t", "nat", "-A", chainName}, args)...); err != nil {
 			return err
 		}
 	}
 
 	for _, args := range jumpRules(ports) {
-		if err := iptables(rule([]string{"-t", "nat", "-A", "OUTPUT"}, args)...); err != nil {
+		if err := f.run(rule([]string{"-t", "nat", "-A", "OUTPUT"}, args)...); err != nil {
 			return err
 		}
 	}
-
-	// A flow that was redirected to a relay that is gone goes by the new rules from its next datagram on, the flows of a relay that stays go on.
-	r.forgetFlows(ports.UDP, ports.DNS)
 	return nil
 }
 
-// bypassRules returns the rules that let the bypassed networks through. They are a single rule when the networks fit into an ipset, the first of them is already installed then, and a rule for every network otherwise.
+// bypassRules returns the rules that let the bypassed networks of the family through. They are a single rule when the networks fit into an ipset, the first of them is already installed then, and a rule for every network otherwise.
 func (r *Redirector) bypassRules() [][]string {
+	f := r.f
 	if r.ipset {
 		// The command being installed does not mean the kernel has the set module, or the match that goes with it, a container often has neither. Plain rules do the same work, only slower.
 		err := r.restoreIPSet()
 		if err == nil {
-			err = iptables(rule([]string{"-t", "nat", "-A", chainName}, []string{"-m", "set", "--match-set", bypassSetName, "dst", "-j", "RETURN"})...)
+			err = f.run(rule([]string{"-t", "nat", "-A", chainName}, []string{"-m", "set", "--match-set", f.setName, "dst", "-j", "RETURN"})...)
 		}
 		if err == nil {
 			return nil
 		}
-		_ = exec.Command("ipset", "destroy", bypassSetName).Run()
+		_ = exec.Command("ipset", "destroy", f.setName).Run()
 	}
 
 	rules := [][]string{}
-	for _, network := range cidr.IPv4Only(r.bypassCidrs) {
+	for _, network := range f.networks(r.bypassCidrs) {
 		rules = append(rules, []string{"-d", network, "-j", "RETURN"})
 	}
 	return rules
@@ -141,10 +159,11 @@ func (r *Redirector) Close() error {
 	return err
 }
 
-// cleanup removes the rules on a best effort basis, most of them are not there when nothing was installed, and then checks that none of them is left. The ports the rules sent the datagrams of the machine to are kept in stale.
+// cleanup removes the rules of the family on a best effort basis, most of them are not there when nothing was installed, and then checks that none of them is left. The ports the rules sent the datagrams of the machine to are kept in stale.
 func (r *Redirector) cleanup() error {
+	f := r.f
 	// The rules of an earlier run that did not shut down cleanly tell where its flows were sent as well.
-	if chain, err := iptablesOutput("-t", "nat", "-S", chainName); err == nil {
+	if chain, err := f.output("-t", "nat", "-S", chainName); err == nil {
 		for _, port := range packetPorts(chain) {
 			if r.stale == nil {
 				r.stale = map[int]struct{}{}
@@ -157,25 +176,25 @@ func (r *Redirector) cleanup() error {
 		args := rule([]string{"-t", "nat", "-D", "OUTPUT"}, jump)
 		// The same rule may have been installed more than once by an earlier run that did not shut down cleanly.
 		for range 16 {
-			if err := iptables(args...); err != nil {
+			if err := f.run(args...); err != nil {
 				break
 			}
 		}
 	}
-	_ = iptables("-t", "nat", "-F", chainName)
-	_ = iptables("-t", "nat", "-X", chainName)
+	_ = f.run("-t", "nat", "-F", chainName)
+	_ = f.run("-t", "nat", "-X", chainName)
 	if r.ipset {
-		_ = exec.Command("ipset", "destroy", bypassSetName).Run()
+		_ = exec.Command("ipset", "destroy", f.setName).Run()
 	}
 
 	// A rule that could not be removed keeps sending the traffic of the machine to a proxy that is gone, the caller has to know.
 	for _, jump := range allJumpRules {
-		if iptables(rule([]string{"-t", "nat", "-C", "OUTPUT"}, jump)...) == nil {
-			return fmt.Errorf("failed to remove the jump to the %s chain from the nat OUTPUT chain", chainName)
+		if f.run(rule([]string{"-t", "nat", "-C", "OUTPUT"}, jump)...) == nil {
+			return fmt.Errorf("failed to remove the jump to the %s chain from the nat OUTPUT chain of %s", chainName, f.command)
 		}
 	}
-	if iptables("-t", "nat", "-S", chainName) == nil {
-		return fmt.Errorf("failed to remove the %s chain of the nat table", chainName)
+	if f.run("-t", "nat", "-S", chainName) == nil {
+		return fmt.Errorf("failed to remove the %s chain of the nat table of %s", chainName, f.command)
 	}
 	return nil
 }

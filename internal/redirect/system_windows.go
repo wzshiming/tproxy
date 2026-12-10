@@ -10,8 +10,8 @@ import (
 // ListenAddr is the address the transparent proxy has to listen on for the redirected traffic to reach it. A redirected connection keeps the address of the machine, not the loopback address, so the loopback interface alone is not enough. Only the connections that were redirected can be served, the others have no original destination, see OriginalDestination.
 const ListenAddr = "0.0.0.0:0"
 
-// CheckListenAddr reports whether the redirected traffic reaches a proxy that listens on addr. A reflected packet arrives on the address of the machine it was about to leave from, a proxy on the loopback interface would never see it.
-func CheckListenAddr(addr net.Addr) error {
+// CheckListenAddr reports whether the redirected traffic of either family reaches a proxy that listens on addr. A reflected packet arrives on the address of the machine it was about to leave from, a proxy on the loopback interface would never see it.
+func CheckListenAddr(_ Family, addr net.Addr) error {
 	tcp, ok := addr.(*net.TCPAddr)
 	if !ok {
 		return fmt.Errorf("the transparent proxy cannot listen on %s", addr)
@@ -22,8 +22,8 @@ func CheckListenAddr(addr net.Addr) error {
 	return nil
 }
 
-// CheckPacketAddr reports whether the redirected datagrams reach a relay whose socket is bound to addr. A reflected datagram arrives on the address of the machine it was about to leave from, a socket on the loopback interface would never see it.
-func CheckPacketAddr(addr net.Addr) error {
+// CheckPacketAddr reports whether the redirected datagrams of either family reach a relay whose socket is bound to addr. A reflected datagram arrives on the address of the machine it was about to leave from, a socket on the loopback interface would never see it.
+func CheckPacketAddr(_ Family, addr net.Addr) error {
 	udp, ok := addr.(*net.UDPAddr)
 	if !ok {
 		return fmt.Errorf("the UDP relay cannot use a socket on %s", addr)

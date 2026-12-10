@@ -1,6 +1,10 @@
 package cidr
 
-import "testing"
+import (
+	"net/netip"
+	"slices"
+	"testing"
+)
 
 func TestNormalize(t *testing.T) {
 	for _, test := range []struct {
@@ -40,6 +44,14 @@ func TestWhitelist(t *testing.T) {
 		if got != network {
 			t.Errorf("%q is not in its canonical form, want %q", network, got)
 		}
+	}
+}
+
+func TestIPv6Only(t *testing.T) {
+	got := IPv6Only([]string{"10.0.0.0/8", "fd00::/8", "1.2.3.4/32", "::1/128"})
+	want := []string{"fd00::/8", "::1/128"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("IPv6Only = %q, want %q", got, want)
 	}
 }
 
@@ -110,5 +122,29 @@ func TestContains(t *testing.T) {
 	}
 	if Contains(nil, 0x01020304) {
 		t.Error("Contains found an address in no ranges at all")
+	}
+}
+
+func TestMerge6(t *testing.T) {
+	ranges, err := Merge6([]string{"10.0.0.0/8", "fe80::/10", "fc00::/7", "fd00::/8", "2001:db8::/33", "2001:db8:8000::/33", "::/128", "::1/128"})
+	if err != nil {
+		t.Fatalf("Merge6: %v", err)
+	}
+	want := []Range6{
+		{netip.MustParseAddr("::"), netip.MustParseAddr("::1")},
+		{netip.MustParseAddr("2001:db8::"), netip.MustParseAddr("2001:db8:ffff:ffff:ffff:ffff:ffff:ffff")},
+		{netip.MustParseAddr("fc00::"), netip.MustParseAddr("fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")},
+		{netip.MustParseAddr("fe80::"), netip.MustParseAddr("febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff")},
+	}
+	if !slices.Equal(ranges, want) {
+		t.Fatalf("Merge6 = %v, want %v", ranges, want)
+	}
+	for addr, want := range map[string]bool{"::1": true, "::2": false, "2001:db8:1::5": true, "2001:db9::": false, "fd12::1": true, "fe7f::": false, "febf::1": true, "ffff::": false} {
+		if got := Contains6(ranges, netip.MustParseAddr(addr)); got != want {
+			t.Errorf("Contains6(%s) = %v, want %v", addr, got, want)
+		}
+	}
+	if all, _ := Merge6([]string{"::/0", "2001:db8::/32"}); len(all) != 1 || all[0].Last != netip.MustParseAddr("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff") {
+		t.Fatalf("Merge6 of everything = %v", all)
 	}
 }

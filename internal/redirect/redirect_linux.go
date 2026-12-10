@@ -8,7 +8,7 @@ import (
 const DefaultBackend = "iptables"
 
 func init() {
-	Register(DefaultBackend, func(bypassRoutes []string, bypassPorts []int) (Redirector, error) {
-		return iptables.New(bypassRoutes, bypassPorts)
+	Register(DefaultBackend, func(family Family, bypassRoutes []string, bypassPorts []int) (Redirector, error) {
+		return iptables.New(family, bypassRoutes, bypassPorts)
 	})
 }

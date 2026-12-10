@@ -64,7 +64,7 @@ func TestInboundAnswer(t *testing.T) {
 		}
 	}()
 
-	pf := &Redirector{bypassCidrs: cidr.Whitelist(), eni: tun.name}
+	pf := &Redirector{f: ipv4, bypassCidrs: cidr.Whitelist(), eni: tun.name}
 	if err := pf.Redirect(ports); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}

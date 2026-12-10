@@ -8,7 +8,7 @@ import (
 const DefaultBackend = "windivert"
 
 func init() {
-	Register(DefaultBackend, func(bypassRoutes []string, bypassPorts []int) (Redirector, error) {
-		return divert.New(bypassRoutes, bypassPorts)
+	Register(DefaultBackend, func(family Family, bypassRoutes []string, bypassPorts []int) (Redirector, error) {
+		return divert.New(family, bypassRoutes, bypassPorts)
 	})
 }

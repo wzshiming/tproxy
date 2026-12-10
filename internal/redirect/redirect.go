@@ -18,9 +18,18 @@ import (
 // Ports are the local ports the traffic of the machine is redirected to.
 type Ports = spec.Ports
 
-// Redirector manages the platform specific rules that redirect the traffic of the machine to a local transparent proxy.
+// Family is the address family a Redirector redirects.
+type Family = spec.Family
+
+// The address families.
+const (
+	IPv4 = spec.IPv4
+	IPv6 = spec.IPv6
+)
+
+// Redirector manages the platform specific rules that redirect the traffic of one address family of the machine to a local transparent proxy, the traffic of the other family is left alone by it.
 type Redirector interface {
-	// Redirect starts redirecting all outgoing IPv4 traffic to the local ports of ports, IPv6 traffic keeps its normal path. Redirect may be called again, previously installed rules are replaced, and the flows that were redirected to a port that stays keep going.
+	// Redirect starts redirecting all outgoing traffic of the family to the local ports of ports. Redirect may be called again, previously installed rules are replaced, and the flows that were redirected to a port that stays keep going.
 	Redirect(ports Ports) error
 
 	// OriginalDestination returns the address the client wanted to reach before the connection was redirected to the proxy.
@@ -33,8 +42,8 @@ type Redirector interface {
 	Close() error
 }
 
-// Backend opens the Redirector of one mechanism. bypassRoutes are the networks that must never be redirected and bypassPorts the UDP ports, both already validated.
-type Backend func(bypassRoutes []string, bypassPorts []int) (Redirector, error)
+// Backend opens the Redirector of one mechanism for the traffic of family. bypassRoutes are the networks that must never be redirected, of both families, and bypassPorts the UDP ports, both already validated. A backend that cannot redirect the family fails with an error that wraps errors.ErrUnsupported.
+type Backend func(family Family, bypassRoutes []string, bypassPorts []int) (Redirector, error)
 
 var (
 	backendsMut sync.RWMutex
@@ -78,8 +87,8 @@ func lookup(name string) (Backend, string, error) {
 	return backend, name, nil
 }
 
-// New returns the Redirector of the backend registered under name, the one of the platform when name is empty. bypassRoutes are the IP addresses or CIDRs that must never be redirected, nothing else is bypassed. An IPv6 route is accepted but does nothing, only IPv4 is redirected. bypassPorts are the UDP ports that must never be redirected.
-func New(name string, bypassRoutes []string, bypassPorts []int) (Redirector, error) {
+// New returns the Redirector of the traffic of family of the backend registered under name, the one of the platform when name is empty. bypassRoutes are the IP addresses or CIDRs that must never be redirected, nothing else is bypassed, the routes of the other family are left out. bypassPorts are the UDP ports that must never be redirected. It fails with an error that wraps errors.ErrUnsupported when the backend cannot redirect the family.
+func New(name string, family Family, bypassRoutes []string, bypassPorts []int) (Redirector, error) {
 	backend, _, err := lookup(name)
 	if err != nil {
 		return nil, err
@@ -92,7 +101,7 @@ func New(name string, bypassRoutes []string, bypassPorts []int) (Redirector, err
 	if err != nil {
 		return nil, err
 	}
-	r, err := backend(routes, ports)
+	r, err := backend(family, routes, ports)
 	if err != nil {
 		return nil, err
 	}
@@ -107,13 +116,20 @@ func Name(name string) string {
 	return name
 }
 
-// Clean removes the rules left over by an earlier run of the backend that did not shut down cleanly. It is idempotent.
+// Clean removes the rules left over by an earlier run of the backend that did not shut down cleanly, those of both families, a family the backend cannot redirect has none. It is idempotent.
 func Clean(name string, bypassRoutes []string) error {
-	r, err := New(name, bypassRoutes, nil)
-	if err != nil {
-		return err
+	var errs []error
+	for _, family := range []Family{IPv4, IPv6} {
+		r, err := New(name, family, bypassRoutes, nil)
+		if family == IPv6 && errors.Is(err, errors.ErrUnsupported) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		errs = append(errs, r.Close())
 	}
-	return r.Close()
+	return errors.Join(errs...)
 }
 
 // normalizeRoutes validates the routes of the user.

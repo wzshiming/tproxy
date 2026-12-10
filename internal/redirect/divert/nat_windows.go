@@ -1,6 +1,7 @@
 package divert
 
 import (
+	"net/netip"
 	"sync"
 	"syscall"
 	"time"
@@ -59,7 +60,7 @@ const (
 // The port is the one the client sends from, most of the time. A UDP socket may talk to several ports of one address at once though, and the relay has to tell these flows apart: all but the first one are given a port of their own, see flowTable.open.
 type flowKey struct {
 	proto uint8
-	addr  [4]byte
+	addr  [16]byte
 	port  uint16
 }
 
@@ -75,14 +76,14 @@ type flow struct {
 
 // movedKey names a UDP flow the way its client sends it, for the flows that could not keep the port of the client.
 type movedKey struct {
-	addr    [4]byte
+	addr    [16]byte
 	client  uint16
 	dstPort uint16
 }
 
 // receivedKey names a conversation another machine started, a datagram that was received on localPort from addr and remotePort.
 type receivedKey struct {
-	addr       [4]byte
+	addr       [16]byte
 	remotePort uint16
 	localPort  uint16
 }
@@ -252,6 +253,29 @@ func (t *flowTable) answersReceived(addr []byte, remotePort, localPort uint16, n
 	return true
 }
 
+// forget drops the flows of one family, those of the IPv6 traffic or those of the IPv4 traffic, the Redirector of the other family keeps its own.
+func (t *flowTable) forget(ipv6 bool) {
+	t.mut.Lock()
+	defer t.mut.Unlock()
+
+	is6 := func(addr [16]byte) bool { return !netip.AddrFrom16(addr).Is4In6() }
+	for k := range t.flows {
+		if is6(k.addr) == ipv6 {
+			delete(t.flows, k)
+		}
+	}
+	for k := range t.moved {
+		if is6(k.addr) == ipv6 {
+			delete(t.moved, k)
+		}
+	}
+	for k := range t.received {
+		if is6(k.addr) == ipv6 {
+			delete(t.received, k)
+		}
+	}
+}
+
 func (t *flowTable) reset() {
 	t.mut.Lock()
 	defer t.mut.Unlock()
@@ -330,19 +354,23 @@ func ttl(proto uint8, state flowState) time.Duration {
 }
 
 func key(proto uint8, addr []byte, port uint16) flowKey {
-	k := flowKey{proto: proto, port: port}
-	copy(k.addr[:], addr)
-	return k
+	return flowKey{proto: proto, addr: addrKey(addr), port: port}
 }
 
 func movedKeyOf(addr []byte, client, dstPort uint16) movedKey {
-	k := movedKey{client: client, dstPort: dstPort}
-	copy(k.addr[:], addr)
-	return k
+	return movedKey{addr: addrKey(addr), client: client, dstPort: dstPort}
 }
 
 func receivedKeyOf(addr []byte, remotePort, localPort uint16) receivedKey {
-	k := receivedKey{remotePort: remotePort, localPort: localPort}
-	copy(k.addr[:], addr)
+	return receivedKey{addr: addrKey(addr), remotePort: remotePort, localPort: localPort}
+}
+
+// addrKey is the address of a key: an IPv6 address as it is, and an IPv4 address, of 4 bytes or mapped into 16, mapped into 16, so that both forms name the same flow.
+func addrKey(addr []byte) [16]byte {
+	if len(addr) == 4 {
+		return netip.AddrFrom4([4]byte(addr)).As16()
+	}
+	var k [16]byte
+	copy(k[:], addr)
 	return k
 }

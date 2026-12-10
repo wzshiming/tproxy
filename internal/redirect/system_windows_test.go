@@ -17,7 +17,7 @@ func TestCheckListenAddr(t *testing.T) {
 		{addr: &net.TCPAddr{IP: net.IPv6loopback, Port: 1080}, wantErr: true},
 		{addr: &net.UnixAddr{Name: `C:\proxy.sock`, Net: "unix"}, wantErr: true},
 	} {
-		if err := CheckListenAddr(test.addr); (err != nil) != test.wantErr {
+		if err := CheckListenAddr(IPv4, test.addr); (err != nil) != test.wantErr {
 			t.Errorf("CheckListenAddr(%s) = %v", test.addr, err)
 		}
 	}
@@ -36,7 +36,7 @@ func TestCheckPacketAddr(t *testing.T) {
 		{addr: &net.TCPAddr{IP: net.IPv4zero, Port: 1081}, wantErr: true},
 		{addr: &net.UnixAddr{Name: `C:\relay.sock`, Net: "unixgram"}, wantErr: true},
 	} {
-		if err := CheckPacketAddr(test.addr); (err != nil) != test.wantErr {
+		if err := CheckPacketAddr(IPv4, test.addr); (err != nil) != test.wantErr {
 			t.Errorf("CheckPacketAddr(%s) = %v", test.addr, err)
 		}
 	}

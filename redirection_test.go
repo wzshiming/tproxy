@@ -62,20 +62,26 @@ func (f *fakeRules) expect(t *testing.T, closed int, redirects ...redirect.Ports
 type fakeMachine struct {
 	*redirection
 	createdMut sync.Mutex
-	created    []*fakeRules
+	// created are the sets of rules of the IPv4 traffic, created6 those of the IPv6 traffic.
+	created, created6 []*fakeRules
 	// bypassRoutes and bypassPorts are what the last set of rules was created with.
 	bypassRoutes []string
 	bypassPorts  []int
-	// next is the set of rules the next creation hands out, a test prepares the failures of rules that do not exist yet with it.
+	// next is the set of rules the next creation for the IPv4 traffic hands out, a test prepares the failures of rules that do not exist yet with it.
 	next *fakeRules
 }
 
 func newFakeMachine() *fakeMachine {
 	f := &fakeMachine{}
 	f.redirection = &redirection{
-		newRedirector: func(backend string, bypassRoutes []string, bypassPorts []int) (redirect.Redirector, error) {
+		newRedirector: func(backend string, family redirect.Family, bypassRoutes []string, bypassPorts []int) (redirect.Redirector, error) {
 			f.createdMut.Lock()
 			defer f.createdMut.Unlock()
+			if family == redirect.IPv6 {
+				rules := &fakeRules{}
+				f.created6 = append(f.created6, rules)
+				return rules, nil
+			}
 			rules := f.next
 			if rules == nil {
 				rules = &fakeRules{}

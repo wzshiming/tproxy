@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
@@ -31,13 +32,13 @@ func TestOpenWithManyNetworks(t *testing.T) {
 	// Nothing reads the handle, it must not hold on to the traffic of the machine.
 	_ = handle.Close()
 
-	switch len(bypass) {
+	switch len(bypass.v4) {
 	case 0:
 		t.Logf("the filter of the driver took all %d networks", networks)
 	case networks:
 		t.Logf("the filter of the driver did not take %d networks, the loop tells them apart", networks)
 	default:
-		t.Fatalf("open returned %d networks for the loop, want all %d or none", len(bypass), networks)
+		t.Fatalf("open returned %d networks for the loop, want all %d or none", len(bypass.v4), networks)
 	}
 }
 
@@ -49,7 +50,7 @@ func TestRedirectReplacesTheLoop(t *testing.T) {
 
 	// Only the traffic to an address nothing is sent to is captured, the traffic of the machine keeps flowing while the test runs.
 	destination := net.IPv4(1, 2, 3, 4).To4()
-	w, err := New(everyNetworkBut(destination), nil)
+	w, err := New(spec.IPv4, everyNetworkBut(destination), nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -122,4 +123,20 @@ func everyNetworkBut(ip net.IP) []string {
 		networks = append(networks, fmt.Sprintf("%s/%d", network, bits))
 	}
 	return networks
+}
+
+// TestOpenIPv6 checks that the driver takes the filter of the IPv6 traffic, with the reserved IPv6 networks.
+func TestOpenIPv6(t *testing.T) {
+	if err := CheckPrivileges(); err != nil {
+		t.Skipf("skipping, %v", err)
+	}
+	w := &Redirector{bypassPorts: []int{67, 68}, bypassCidrs: cidr.Whitelist(), ipv6: true}
+	handle, bypass, err := w.open(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, defaultPriority)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	_ = handle.Close()
+	if !bypass.empty() {
+		t.Fatalf("the driver did not take the filter of the reserved networks, the loop got %d of them", len(bypass.v6))
+	}
 }
