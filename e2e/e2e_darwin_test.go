@@ -1,4 +1,4 @@
-package tproxy_test
+package e2e
 
 import (
 	"bytes"

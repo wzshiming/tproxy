@@ -1,6 +1,6 @@
 //go:build !windows
 
-package tproxy_test
+package e2e
 
 import (
 	"errors"
