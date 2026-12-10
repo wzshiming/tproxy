@@ -230,13 +230,13 @@ func TestE2EUDP(t *testing.T) {
 	expectDestination(t, fwd.destinations, testDestinationUDP)
 }
 
-// TestE2EUDPBypassPort checks that the ports the machine needs to find its way around the local network are left alone, nothing answers the datagram because it is not redirected.
+// TestE2EUDPBypassPort checks that the UDP ports of DefaultConfig, the ones the machine needs to find its way around the local network, are left alone, nothing answers the datagram because it is not redirected.
 func TestE2EUDPBypassPort(t *testing.T) {
 	requirePrivileges(t)
 	requireUDPSupport(t)
 
 	fwd := startForwarder(t)
-	runTProxy(t, testOptions{Dialer: fwd, UDP: true})
+	runTProxy(t, testOptions{Dialer: fwd, UDP: true, UDPBypassPorts: tproxy.DefaultConfig().UDPBypassPorts})
 
 	conn, err := net.Dial("udp", net.JoinHostPort(testDestination, "5353"))
 	if err != nil {

@@ -25,11 +25,18 @@ import (
 	"github.com/wzshiming/tproxy/handler/udp"
 )
 
-type prefixes []netip.Prefix
+// prefixes is a repeatable flag: the first value given replaces the default list, the next ones are added to it.
+type prefixes struct {
+	list *[]netip.Prefix
+	set  bool
+}
 
 func (p *prefixes) String() string {
-	s := make([]string, len(*p))
-	for i, v := range *p {
+	if p.list == nil {
+		return ""
+	}
+	s := make([]string, len(*p.list))
+	for i, v := range *p.list {
 		s[i] = v.String()
 	}
 	return strings.Join(s, ",")
@@ -45,15 +52,25 @@ func (p *prefixes) Set(v string) error {
 		}
 		prefix = netip.PrefixFrom(addr, addr.BitLen())
 	}
-	*p = append(*p, prefix)
+	if !p.set {
+		*p.list, p.set = nil, true
+	}
+	*p.list = append(*p.list, prefix)
 	return nil
 }
 
-type ports []int
+// ports is a repeatable flag: the first value given replaces the default list, the next ones are added to it.
+type ports struct {
+	list *[]int
+	set  bool
+}
 
 func (p *ports) String() string {
-	s := make([]string, len(*p))
-	for i, v := range *p {
+	if p.list == nil {
+		return ""
+	}
+	s := make([]string, len(*p.list))
+	for i, v := range *p.list {
 		s[i] = strconv.Itoa(v)
 	}
 	return strings.Join(s, ",")
@@ -64,7 +81,10 @@ func (p *ports) Set(v string) error {
 	if err != nil || n == 0 {
 		return fmt.Errorf("port %q is not a number from 1 to 65535", v)
 	}
-	*p = append(*p, int(n))
+	if !p.set {
+		*p.list, p.set = nil, true
+	}
+	*p.list = append(*p.list, int(n))
 	return nil
 }
 
@@ -82,13 +102,13 @@ type settings struct {
 }
 
 func main() {
-	var s settings
+	s := settings{tproxy: tproxy.DefaultConfig()}
 	cfg := &s.tproxy
 	flag.StringVar(&cfg.Backend, "backend", "", fmt.Sprintf("redirect backend that captures the traffic, one of %s (default %q)", strings.Join(tproxy.Backends(), ", "), tproxy.DefaultBackend))
 	flag.StringVar(&cfg.Listen, "listen", "", fmt.Sprintf("address the captured traffic is redirected to (default %s)", tproxy.ListenAddr))
 	flag.BoolVar(&cfg.UDP, "udp", false, "capture the UDP traffic as well")
-	flag.Var((*prefixes)(&cfg.Bypass), "bypass", "destination CIDR or IP never captured, repeatable, added to the reserved ranges")
-	flag.Var((*ports)(&cfg.UDPBypassPorts), "udp-bypass-port", "UDP port never captured, repeatable, added to 67, 68, 137, 138, 1900 and 5353")
+	flag.Var(&prefixes{list: &cfg.Bypass}, "bypass", "destination CIDR or IP never captured, repeatable; given, it replaces the default list")
+	flag.Var(&ports{list: &cfg.UDPBypassPorts}, "udp-bypass-port", "UDP port never captured, repeatable; given, it replaces the default list")
 	flag.DurationVar(&s.serve.AnswerTimeout, "answer-timeout", 0, "how long a TCP connection may wait for its target to be dialled (0 means 30s)")
 	flag.IntVar(&s.serve.MaxUDPSessions, "max-udp-sessions", 0, "most UDP sessions live at once, the idlest ending for one more (0 means 4096, negative no limit)")
 	flag.BoolVar(&s.clean, "clean", false, "remove the rules left over by an earlier run and exit")
