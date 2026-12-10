@@ -4,8 +4,7 @@ import (
 	"github.com/wzshiming/tproxy/internal/redirect/iptables"
 )
 
-// DefaultBackend is the backend of the platform, the rules are managed
-// with iptables(8) on Linux.
+// DefaultBackend is the backend of the platform, the rules are managed with iptables(8) on Linux.
 const DefaultBackend = "iptables"
 
 func init() {

@@ -10,8 +10,7 @@ import (
 	"time"
 )
 
-// Session is a double of the conn a "udp" flow's Accept returns.
-// The handler reads with ReadFrom what the test sends with Send, and the test takes with NextReply what the handler writes with WriteTo.
+// Session is a double of the conn a "udp" flow's Accept returns. The handler reads with ReadFrom what the test sends with Send, and the test takes with NextReply what the handler writes with WriteTo.
 type Session struct {
 	client, target netip.AddrPort
 	sent, replies  queue

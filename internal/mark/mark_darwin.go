@@ -5,8 +5,7 @@ import (
 	"syscall"
 )
 
-// TOS is set on the packets of the proxy in the type of service byte of the IP
-// header, the pf rules match it to let the traffic pass.
+// TOS is set on the packets of the proxy in the type of service byte of the IP header, the pf rules match it to let the traffic pass.
 const TOS = 0x2e
 
 // Control marks the traffic of the proxy itself.

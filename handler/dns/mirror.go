@@ -15,10 +15,7 @@ const (
 	typeAXFR dnsmessage.Type = 252
 )
 
-// answer returns the reply to message, which a client sent to be answered by upstream, whose servers are at servers, or nil for none: to a message too short for a header or marked a response, and once ctx ended.
-// A DNS query, as queryID tells, is answered from the cache if a reply kept there answers it, fresh or stale, and else by upstream, whose reply the cache then keeps; of the clients asking the same at once one asks upstream and the others wait for its reply.
-// refresh, if not nil, is for the caller to call once the client has the reply, a stale one: it asks upstream for the reply to take its place, within ctx.
-// Any other request is refused.
+// answer returns the reply to message, which a client sent to be answered by upstream, whose servers are at servers, or nil for none: to a message too short for a header or marked a response, and once ctx ended. A DNS query, as queryID tells, is answered from the cache if a reply kept there answers it, fresh or stale, and else by upstream, whose reply the cache then keeps; of the clients asking the same at once one asks upstream and the others wait for its reply. refresh, if not nil, is for the caller to call once the client has the reply, a stale one: it asks upstream for the reply to take its place, within ctx. Any other request is refused.
 func (h *Handler) answer(ctx context.Context, upstream string, servers []string, message []byte) (reply []byte, refresh func()) {
 	if len(message) < 12 || message[2]&0x80 != 0 {
 		return nil, nil
@@ -66,8 +63,7 @@ func (h *Handler) answer(ctx context.Context, upstream string, servers []string,
 	return reply, nil
 }
 
-// ask returns what upstream, whose servers are at servers, replies to query, a DNS query of id and key k, within Idle and ctx, and has the cache keep it; a reply that fails, as one the cache cannot keep, leaves the reply kept before in its place.
-// It asks the servers in turn until one answers other than SERVFAIL, each within an even share of the time left, and returns the reply of the last one that gave any.
+// ask returns what upstream, whose servers are at servers, replies to query, a DNS query of id and key k, within Idle and ctx, and has the cache keep it; a reply that fails, as one the cache cannot keep, leaves the reply kept before in its place. It asks the servers in turn until one answers other than SERVFAIL, each within an even share of the time left, and returns the reply of the last one that gave any.
 func (h *Handler) ask(ctx context.Context, upstream string, servers []string, id uint16, k key, query []byte) ([]byte, error) {
 	flow := ctx
 	ctx, cancel := context.WithTimeout(ctx, h.idle())

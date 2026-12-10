@@ -5,10 +5,7 @@ import (
 	"slices"
 )
 
-// DefaultBypassPorts are the UDP ports that are never redirected. They carry
-// the traffic a machine needs to find its way around the local network, it has
-// no business on the other side of a proxy and answering it from there breaks
-// the service.
+// DefaultBypassPorts are the UDP ports that are never redirected. They carry the traffic a machine needs to find its way around the local network, it has no business on the other side of a proxy and answering it from there breaks the service.
 var DefaultBypassPorts = []int{
 	67,   // DHCP server
 	68,   // DHCP client
@@ -18,8 +15,7 @@ var DefaultBypassPorts = []int{
 	5353, // mDNS
 }
 
-// normalizePorts prepends the ports that are always bypassed and validates the
-// ports of the user, the result is sorted and free of duplicates.
+// normalizePorts prepends the ports that are always bypassed and validates the ports of the user, the result is sorted and free of duplicates.
 func normalizePorts(bypassPorts []int) ([]int, error) {
 	ports := slices.Clone(DefaultBypassPorts)
 	for _, port := range bypassPorts {

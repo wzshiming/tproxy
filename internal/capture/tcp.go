@@ -16,31 +16,21 @@ type TCP struct {
 	// Handler serves every flow.
 	Handler flow.Handler
 
-	// OriginalDestination reports the address a redirected connection was
-	// meant to reach, the Redirector of the redirect package does it for the
-	// platform.
+	// OriginalDestination reports the address a redirected connection was meant to reach, the Redirector of the redirect package does it for the platform.
 	OriginalDestination func(conn *net.TCPConn) (net.Addr, error)
 
-	// AnswerTimeout is how long the handler may leave a flow neither accepted
-	// nor rejected before it is rejected and its ctx ended; 0 means 30s.
+	// AnswerTimeout is how long the handler may leave a flow neither accepted nor rejected before it is rejected and its ctx ended; 0 means 30s.
 	AnswerTimeout time.Duration
 
 	// Logger reports the connections that could not be captured, it may be nil.
 	Logger *log.Logger
 }
 
-// Serve captures the connections received on ln until the context is done, it
-// returns nil then, and the error that closed the listener otherwise. It
-// returns once the handler is done with every flow, and ctx ends theirs.
+// Serve captures the connections received on ln until the context is done, it returns nil then, and the error that closed the listener otherwise. It returns once the handler is done with every flow, and ctx ends theirs.
 //
-// The connection is already established when its flow is served: Accept hands
-// it out, and Reject resets it.
+// The connection is already established when its flow is served: Accept hands it out, and Reject resets it.
 //
-// The listener has to accept TCP connections. It may wrap them, a program that
-// keeps track of its connections does, as long as the wrapper hands out what
-// it wraps with a NetConn method, the way tls.Conn does. The original
-// destination is read from the TCP connection, a listener that accepts
-// anything else ends Serve with an error.
+// The listener has to accept TCP connections. It may wrap them, a program that keeps track of its connections does, as long as the wrapper hands out what it wraps with a NetConn method, the way tls.Conn does. The original destination is read from the TCP connection, a listener that accepts anything else ends Serve with an error.
 func (p *TCP) Serve(ctx context.Context, ln net.Listener) error {
 	stop := context.AfterFunc(ctx, func() { ln.Close() })
 	defer stop()
@@ -57,9 +47,7 @@ func (p *TCP) Serve(ctx context.Context, ln net.Listener) error {
 			if errors.Is(err, net.ErrClosed) {
 				return err
 			}
-			// Anything else passes, the process running out of file
-			// descriptors for one. The traffic of the machine keeps being
-			// redirected to this listener, giving up would cut it off.
+			// Anything else passes, the process running out of file descriptors for one. The traffic of the machine keeps being redirected to this listener, giving up would cut it off.
 			if !retry(ctx, p.Logger, &delay, "accept", err) {
 				return nil
 			}
@@ -69,8 +57,7 @@ func (p *TCP) Serve(ctx context.Context, ln net.Listener) error {
 
 		tcpConn := tcpConnOf(conn)
 		if tcpConn == nil {
-			// No connection of this listener can be captured, and the traffic
-			// of the machine keeps being redirected to it.
+			// No connection of this listener can be captured, and the traffic of the machine keeps being redirected to it.
 			conn.Close()
 			return fmt.Errorf("the listener accepted a %T, want a TCP connection or one that hands it out with NetConn", conn)
 		}
@@ -78,8 +65,7 @@ func (p *TCP) Serve(ctx context.Context, ln net.Listener) error {
 	}
 }
 
-// capture serves the flow of conn, tcpConn is the TCP connection it is or
-// wraps.
+// capture serves the flow of conn, tcpConn is the TCP connection it is or wraps.
 func (p *TCP) capture(ctx context.Context, g *flows, conn net.Conn, tcpConn *net.TCPConn) {
 	dst, err := p.OriginalDestination(tcpConn)
 	if err != nil {
@@ -107,12 +93,10 @@ func (p *TCP) answerTimeout() time.Duration {
 	return defaultAnswerTimeout
 }
 
-// maxWrappers bounds how many wrappers are looked through for the TCP
-// connection, a wrapper that hands out itself must not hang the capture.
+// maxWrappers bounds how many wrappers are looked through for the TCP connection, a wrapper that hands out itself must not hang the capture.
 const maxWrappers = 16
 
-// tcpConnOf returns the TCP connection conn is, or the one it wraps, nil when
-// there is none to be found.
+// tcpConnOf returns the TCP connection conn is, or the one it wraps, nil when there is none to be found.
 func tcpConnOf(conn net.Conn) *net.TCPConn {
 	for range maxWrappers {
 		switch c := conn.(type) {
@@ -127,8 +111,7 @@ func tcpConnOf(conn net.Conn) *net.TCPConn {
 	return nil
 }
 
-// halfClosing is a wrapped connection that shuts down its sending half with
-// the TCP connection it wraps.
+// halfClosing is a wrapped connection that shuts down its sending half with the TCP connection it wraps.
 type halfClosing struct {
 	net.Conn
 	tcp *net.TCPConn
@@ -136,10 +119,7 @@ type halfClosing struct {
 
 func (c halfClosing) CloseWrite() error { return c.tcp.CloseWrite() }
 
-// withHalfClose returns conn in a form a handler can pass the end of a
-// direction on to, as the conn of a "tcp" flow has to. A wrapper that cannot
-// shut down its sending half on its own does it with the TCP connection it
-// wraps, tcpConn.
+// withHalfClose returns conn in a form a handler can pass the end of a direction on to, as the conn of a "tcp" flow has to. A wrapper that cannot shut down its sending half on its own does it with the TCP connection it wraps, tcpConn.
 func withHalfClose(conn net.Conn, tcpConn *net.TCPConn) net.Conn {
 	if _, ok := conn.(interface{ CloseWrite() error }); ok {
 		return conn

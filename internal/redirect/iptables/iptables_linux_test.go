@@ -47,8 +47,7 @@ func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 		}
 	}
 
-	// The mark of the proxy is the only exception that is not a network, no
-	// single server is left out of the redirection.
+	// The mark of the proxy is the only exception that is not a network, no single server is left out of the redirection.
 	if got := strings.Count(iptables, "-j RETURN"); got != 3 {
 		t.Errorf("the chain has %d exceptions, want 3:\n%s", got, iptables)
 	}
@@ -100,9 +99,7 @@ func TestIPTablesRulesWithoutIPSet(t *testing.T) {
 	}
 }
 
-// TestIPTablesFallsBackWithoutIPSetSupport checks that the plain rules are used
-// when the ipset command is installed but the kernel cannot hold a set, or
-// iptables cannot match one.
+// TestIPTablesFallsBackWithoutIPSetSupport checks that the plain rules are used when the ipset command is installed but the kernel cannot hold a set, or iptables cannot match one.
 func TestIPTablesFallsBackWithoutIPSetSupport(t *testing.T) {
 	for name, env := range map[string][2]string{
 		"the kernel has no sets":      {"TPROXY_IPSET_BROKEN", "1"},
@@ -136,8 +133,7 @@ func TestIPTablesFallsBackWithoutIPSetSupport(t *testing.T) {
 	}
 }
 
-// TestIPTablesWithoutAddrType checks that the rules are still installed when
-// the kernel cannot match the addresses of the machine itself.
+// TestIPTablesWithoutAddrType checks that the rules are still installed when the kernel cannot match the addresses of the machine itself.
 func TestIPTablesWithoutAddrType(t *testing.T) {
 	iptablesLog, _, _ := installFakeNetfilter(t)
 	t.Setenv("TPROXY_IPTABLES_REFUSE", "addrtype")
@@ -150,13 +146,10 @@ func TestIPTablesWithoutAddrType(t *testing.T) {
 	}
 }
 
-// TestIPTablesReportsLeftovers checks that Close says so when a rule could not
-// be removed, the traffic of the machine would still be redirected to a proxy
-// that is gone.
+// TestIPTablesReportsLeftovers checks that Close says so when a rule could not be removed, the traffic of the machine would still be redirected to a proxy that is gone.
 func TestIPTablesReportsLeftovers(t *testing.T) {
 	dir := t.TempDir()
-	// Every command succeeds, the checks after the cleanup included, as if the
-	// rules could not be removed.
+	// Every command succeeds, the checks after the cleanup included, as if the rules could not be removed.
 	script := "#!/bin/sh\nexit 0\n"
 	if err := os.WriteFile(filepath.Join(dir, "iptables"), []byte(script), 0o700); err != nil {
 		t.Fatalf("WriteFile: %v", err)
@@ -169,11 +162,9 @@ func TestIPTablesReportsLeftovers(t *testing.T) {
 	}
 }
 
-// TestIPTablesUDP checks the rules that send the datagrams of the machine to
-// the UDP relay, next to the rules of the other relays and on their own.
+// TestIPTablesUDP checks the rules that send the datagrams of the machine to the UDP relay, next to the rules of the other relays and on their own.
 func TestIPTablesUDP(t *testing.T) {
-	// The kernel knows no flow, which is all it is asked before the rules
-	// are installed.
+	// The kernel knows no flow, which is all it is asked before the rules are installed.
 	useFakeKernel(t, nil)
 
 	t.Run("next to the other relays", func(t *testing.T) {
@@ -196,8 +187,7 @@ func TestIPTablesUDP(t *testing.T) {
 			"-t nat -A OUTPUT -p tcp -j SNET -m comment --comment tproxy",
 			"-t nat -A OUTPUT -p udp -j SNET -m comment --comment tproxy",
 		}
-		// The rules are evaluated in order: the exceptions come first, and
-		// the queries go to their relay before the datagrams go to theirs.
+		// The rules are evaluated in order: the exceptions come first, and the queries go to their relay before the datagrams go to theirs.
 		at := 0
 		for _, want := range order {
 			next := strings.Index(iptables[at:], want)
@@ -206,8 +196,7 @@ func TestIPTablesUDP(t *testing.T) {
 			}
 			at += next + len(want)
 		}
-		// Every datagram enters the chain, a second rule for the queries
-		// would send them through it twice.
+		// Every datagram enters the chain, a second rule for the queries would send them through it twice.
 		if strings.Contains(iptables, "-A OUTPUT -p udp --dport 53") {
 			t.Errorf("the queries have a jump of their own:\n%s", iptables)
 		}
@@ -246,8 +235,7 @@ func TestIPTablesUDP(t *testing.T) {
 				t.Errorf("iptables log is missing %q:\n%s", want, iptables)
 			}
 		}
-		// What is removed first does not count, every rule that may be left
-		// over is.
+		// What is removed first does not count, every rule that may be left over is.
 		if strings.Contains(iptables, "-A SNET -p tcp") || strings.Contains(iptables, "-A OUTPUT -p tcp") || strings.Contains(iptables, "--dport 53 -j REDIRECT") {
 			t.Errorf("the rules of the UDP relay redirect something else:\n%s", iptables)
 		}
@@ -266,9 +254,7 @@ func TestIPTablesUDP(t *testing.T) {
 	})
 }
 
-// TestIPTablesUDPUnsupported checks that nothing is changed on a kernel that
-// does not tell where a redirected datagram was meant to go, the datagrams of
-// the machine would be sent to a relay that cannot forward them.
+// TestIPTablesUDPUnsupported checks that nothing is changed on a kernel that does not tell where a redirected datagram was meant to go, the datagrams of the machine would be sent to a relay that cannot forward them.
 func TestIPTablesUDPUnsupported(t *testing.T) {
 	for name, kernel := range map[string]func() (*conntrack, error){
 		"no netlink socket": func() (*conntrack, error) {
@@ -305,14 +291,12 @@ func TestIPTablesUDPUnsupported(t *testing.T) {
 	}
 }
 
-// TestIPTablesPacketFlow checks what the relay is told about the datagrams it
-// receives.
+// TestIPTablesPacketFlow checks what the relay is told about the datagrams it receives.
 func TestIPTablesPacketFlow(t *testing.T) {
 	installFakeNetfilter(t)
 	relay := netip.MustParseAddrPort("127.0.0.1:1081")
 	known := map[flowTuple]flowTuple{
-		// A redirected flow, and a second one of the same socket: the kernel
-		// gave it another port for the relay to tell them apart.
+		// A redirected flow, and a second one of the same socket: the kernel gave it another port for the relay to tell them apart.
 		udpTuple("127.0.0.1:1081", "192.168.1.5:40000"): udpTuple("192.168.1.5:40000", "8.8.8.8:443"),
 		udpTuple("127.0.0.1:1081", "192.168.1.5:1024"):  udpTuple("192.168.1.5:40000", "8.8.4.4:443"),
 		// A datagram a program sent to the relay itself.
@@ -329,8 +313,7 @@ func TestIPTablesPacketFlow(t *testing.T) {
 		t.Fatalf("Redirect: %v", err)
 	}
 
-	// The two flows of the socket are told apart by where they come from, and
-	// both name the socket itself.
+	// The two flows of the socket are told apart by where they come from, and both name the socket itself.
 	const socket = "192.168.1.5:40000"
 	for remote, want := range map[string]string{
 		"192.168.1.5:40000": "8.8.8.8:443",
@@ -366,10 +349,7 @@ func TestIPTablesPacketFlow(t *testing.T) {
 	}
 }
 
-// TestIPTablesForgetsFlows checks that the kernel is made to forget the flows
-// it redirected to a relay that is gone, and only those. A socket that keeps
-// sending would keep its flow alive, and its datagrams would go to a port
-// nothing reads.
+// TestIPTablesForgetsFlows checks that the kernel is made to forget the flows it redirected to a relay that is gone, and only those. A socket that keeps sending would keep its flow alive, and its datagrams would go to a port nothing reads.
 func TestIPTablesForgetsFlows(t *testing.T) {
 	installFakeNetfilter(t)
 	chain := filepath.Join(t.TempDir(), "chain")
@@ -390,8 +370,7 @@ func TestIPTablesForgetsFlows(t *testing.T) {
 	}
 	forgotten := useFakeKernel(t, known)
 
-	// What an earlier run left behind: the queries went to one relay and the
-	// other datagrams to another.
+	// What an earlier run left behind: the queries went to one relay and the other datagrams to another.
 	leftover := "-N SNET\n" +
 		"-A SNET -m mark --mark 0x2e -m comment --comment tproxy -j RETURN\n" +
 		"-A SNET -p udp -m udp --dport 53 -m comment --comment tproxy -j REDIRECT --to-ports 1053\n" +
@@ -458,9 +437,7 @@ func useOpenFlows(t *testing.T, open func() (*conntrack, error)) {
 	t.Cleanup(func() { openFlows = real })
 }
 
-// useFakeKernel puts a kernel behind the redirectors that tracks the given
-// flows, by the direction their destination answers them in. It returns the
-// flows the kernel was made to forget so far, in the order of their ports.
+// useFakeKernel puts a kernel behind the redirectors that tracks the given flows, by the direction their destination answers them in. It returns the flows the kernel was made to forget so far, in the order of their ports.
 func useFakeKernel(t *testing.T, known map[flowTuple]flowTuple) (forgotten func() []flowTuple) {
 	t.Helper()
 	var mut sync.Mutex
@@ -517,10 +494,7 @@ func installFakeNetfilter(t *testing.T) (iptablesLog, ipsetLog, restoreLog strin
 	ipsetLog = filepath.Join(dir, "ipset.log")
 	restoreLog = filepath.Join(dir, "restore.log")
 
-	// Nothing is ever installed for real, so removing a rule, checking for one
-	// and listing the chain fail like they do on a clean system. A test that
-	// needs a chain to be there writes what is listed to a file, the chain is
-	// gone once it is deleted.
+	// Nothing is ever installed for real, so removing a rule, checking for one and listing the chain fail like they do on a clean system. A test that needs a chain to be there writes what is listed to a file, the chain is gone once it is deleted.
 	iptablesScript := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$*\" >> \"$TPROXY_IPTABLES_LOG\"\n" +
 		"if [ \"$1\" != \"-w\" ]; then exit 2; fi\n" +

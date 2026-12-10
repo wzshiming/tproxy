@@ -1,5 +1,4 @@
-// Package flowlog logs the flows a flow.Handler serves, and the dials and listens that fail for them.
-// Wrap a handler, usually the flow.Mux, with Handler, and give the handlers a Dialer to dial and listen through.
+// Package flowlog logs the flows a flow.Handler serves, and the dials and listens that fail for them. Wrap a handler, usually the flow.Mux, with Handler, and give the handlers a Dialer to dial and listen through.
 package flowlog
 
 import (
@@ -74,12 +73,7 @@ func Handler(next flow.Handler, logger Logger) flow.Handler {
 	logger = printer(logger)
 	return flow.HandlerFunc(func(ctx context.Context, f flow.Flow) {
 		lf := &logFlow{Flow: f, logger: logger, start: time.Now()}
-		if f.Network() == "icmp" {
-			// Neither end of an echo session has a port.
-			lf.name = fmt.Sprintf("%s -> icmp %s", f.Client().Addr(), f.Target().Addr())
-		} else {
-			lf.name = fmt.Sprintf("%s -> %s %s", f.Client(), f.Network(), f.Target())
-		}
+		lf.name = fmt.Sprintf("%s -> %s %s", f.Client(), f.Network(), f.Target())
 		logger.Printf("%s", lf.name)
 		next.ServeFlow(ctx, lf)
 		lf.end()

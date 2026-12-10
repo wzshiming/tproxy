@@ -16,8 +16,7 @@ var (
 	testRemote = [4]byte{93, 184, 216, 34}
 )
 
-// captured rewrites a packet the way the loop does and returns what happens
-// to it, outbound says which way the packet was going.
+// captured rewrites a packet the way the loop does and returns what happens to it, outbound says which way the packet was going.
 func captured(s *divertSession, packet []byte, outbound bool) (action, bool) {
 	addr := new(windivert.Address)
 	addr.SetOutbound(outbound)
@@ -60,8 +59,7 @@ func TestRewrite(t *testing.T) {
 	defer redirected.reset()
 	session := &divertSession{snetPort: 1080}
 
-	// A client opens a connection, it is reflected to the proxy from its
-	// first packet on.
+	// A client opens a connection, it is reflected to the proxy from its first packet on.
 	expectReflected(t, session,
 		tcpPacket(testLocal, testRemote, 50000, 443, tcpSYN),
 		tcpPacket(testRemote, testLocal, 50000, 1080, tcpSYN))
@@ -79,18 +77,13 @@ func TestRewrite(t *testing.T) {
 	}
 }
 
-// TestRewriteWhileReplaced checks the moment a loop is replaced, see
-// Redirector.Redirect. The two loops run at once then, the new one below the
-// old one: what the old one injects or lets through comes by the new one, and
-// the flows the old one opened go on with the new one when it is gone.
+// TestRewriteWhileReplaced checks the moment a loop is replaced, see Redirector.Redirect. The two loops run at once then, the new one below the old one: what the old one injects or lets through comes by the new one, and the flows the old one opened go on with the new one when it is gone.
 func TestRewriteWhileReplaced(t *testing.T) {
 	defer redirected.reset()
 	old := &divertSession{snetPort: 1080}
 	replacement := &divertSession{snetPort: 1080, udpPort: 1081}
 
-	// The old loop opens a connection. The new loop does not capture what is
-	// reflected, the packets of a connection only match its filter on their
-	// way out.
+	// The old loop opens a connection. The new loop does not capture what is reflected, the packets of a connection only match its filter on their way out.
 	expectReflected(t, old,
 		tcpPacket(testLocal, testRemote, 50000, 443, tcpSYN),
 		tcpPacket(testRemote, testLocal, 50000, 1080, tcpSYN))
@@ -112,10 +105,7 @@ func TestRewriteWhileReplaced(t *testing.T) {
 		tcpPacket(testLocal, testRemote, 1080, 50000, tcpACK),
 		tcpPacket(testRemote, testLocal, 443, 50000, tcpACK))
 
-	// The other way around the old loop relays the datagrams as well, and the
-	// new loop looks at the datagrams that come in. The ones the old loop
-	// reflects are among them, they must not be taken for the datagrams of
-	// another machine the flow of the client only answers.
+	// The other way around the old loop relays the datagrams as well, and the new loop looks at the datagrams that come in. The ones the old loop reflects are among them, they must not be taken for the datagrams of another machine the flow of the client only answers.
 	old, replacement = replacement, &divertSession{udpPort: 1081}
 	expectReflected(t, old,
 		udpPacket(testLocal, testRemote, 50002, 443),
@@ -139,11 +129,7 @@ func TestRewriteWhileReplaced(t *testing.T) {
 		udpPacket(testRemote, testLocal, 443, 50002))
 }
 
-// TestRewriteLeavesInboundConnections checks that only the connections a
-// client of this machine opens are sent to the proxy. What the machine answers
-// to a connection another machine opened, and the packets of a connection that
-// is older than the redirection, have to leave the way they are, the other end
-// never asked for the proxy and would see its connection cut off.
+// TestRewriteLeavesInboundConnections checks that only the connections a client of this machine opens are sent to the proxy. What the machine answers to a connection another machine opened, and the packets of a connection that is older than the redirection, have to leave the way they are, the other end never asked for the proxy and would see its connection cut off.
 func TestRewriteLeavesInboundConnections(t *testing.T) {
 	defer redirected.reset()
 	session := &divertSession{snetPort: 1080}
@@ -186,8 +172,7 @@ func TestRewriteUDP(t *testing.T) {
 	expectPassed(t, withoutDNS, udpPacket(testLocal, server, 53001, 53), true)
 }
 
-// TestRewriteUDPRelay checks that the DNS relay keeps port 53 while everything
-// else goes to the UDP relay.
+// TestRewriteUDPRelay checks that the DNS relay keeps port 53 while everything else goes to the UDP relay.
 func TestRewriteUDPRelay(t *testing.T) {
 	defer redirected.reset()
 
@@ -211,10 +196,7 @@ func TestRewriteUDPRelay(t *testing.T) {
 		udpPacket(testRemote, testLocal, 50002, 1081))
 }
 
-// TestRewriteUDPSeveralPorts checks a socket that talks to two ports of one
-// address at once. Both flows reach the relay from the address of the
-// destination, they have to come from different ports there, and what the
-// relay answers has to go back to the one socket from the port it belongs to.
+// TestRewriteUDPSeveralPorts checks a socket that talks to two ports of one address at once. Both flows reach the relay from the address of the destination, they have to come from different ports there, and what the relay answers has to go back to the one socket from the port it belongs to.
 func TestRewriteUDPSeveralPorts(t *testing.T) {
 	defer redirected.reset()
 	session := &divertSession{snetPort: 1080, udpPort: 1081}
@@ -235,8 +217,7 @@ func TestRewriteUDPSeveralPorts(t *testing.T) {
 		t.Fatalf("the second flow was not reflected the right way:\n%v\n%v", second, want)
 	}
 
-	// The answers of the relay, to the address and the port it saw each flow
-	// come from.
+	// The answers of the relay, to the address and the port it saw each flow come from.
 	expectReflected(t, session,
 		udpPacket(testLocal, testRemote, 1081, 50000),
 		udpPacket(testRemote, testLocal, 3478, 50000))
@@ -260,10 +241,7 @@ func TestRewriteUDPSeveralPorts(t *testing.T) {
 	}
 }
 
-// TestRewriteLeavesAnswersToReceivedDatagrams checks that what the machine
-// answers to a datagram another machine sent is not taken for the flow of a
-// client, a server on this machine would answer from the socket of the relay
-// otherwise, and its client would not know the answer.
+// TestRewriteLeavesAnswersToReceivedDatagrams checks that what the machine answers to a datagram another machine sent is not taken for the flow of a client, a server on this machine would answer from the socket of the relay otherwise, and its client would not know the answer.
 func TestRewriteLeavesAnswersToReceivedDatagrams(t *testing.T) {
 	defer redirected.reset()
 	session := &divertSession{snetPort: 1080, udpPort: 1081}
@@ -278,8 +256,7 @@ func TestRewriteLeavesAnswersToReceivedDatagrams(t *testing.T) {
 		udpPacket(testLocal, testRemote, 51820, 61001),
 		udpPacket(testRemote, testLocal, 51820, 1081))
 
-	// The flow a client opened stays redirected when its destination sends a
-	// datagram straight to its port.
+	// The flow a client opened stays redirected when its destination sends a datagram straight to its port.
 	expectReflected(t, session,
 		udpPacket(testLocal, testRemote, 50000, 443),
 		udpPacket(testRemote, testLocal, 50000, 1081))
@@ -289,8 +266,7 @@ func TestRewriteLeavesAnswersToReceivedDatagrams(t *testing.T) {
 		udpPacket(testRemote, testLocal, 50000, 1081))
 }
 
-// TestRewriteBypass checks the networks the loop leaves alone itself, when
-// they did not fit into the filter of the handle.
+// TestRewriteBypass checks the networks the loop leaves alone itself, when they did not fit into the filter of the handle.
 func TestRewriteBypass(t *testing.T) {
 	defer redirected.reset()
 
@@ -342,8 +318,7 @@ func TestRewritePassesMalformedAndUnsupportedPackets(t *testing.T) {
 	}
 }
 
-// tcpPacket builds the headers of an IPv4 TCP packet, the fields the rewriting
-// does not look at are left at zero.
+// tcpPacket builds the headers of an IPv4 TCP packet, the fields the rewriting does not look at are left at zero.
 func tcpPacket(src, dst [4]byte, srcPort, dstPort uint16, flags uint8) []byte {
 	packet := make([]byte, 40)
 	packet[0] = 4<<4 | 5

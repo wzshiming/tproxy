@@ -10,8 +10,7 @@ import (
 	"syscall"
 )
 
-// The messages and the attributes of the connection tracking of the kernel,
-// see linux/netfilter/nfnetlink.h and linux/netfilter/nfnetlink_conntrack.h.
+// The messages and the attributes of the connection tracking of the kernel, see linux/netfilter/nfnetlink.h and linux/netfilter/nfnetlink_conntrack.h.
 const (
 	nfnlSubsysConntrack = 1
 
@@ -35,18 +34,14 @@ const (
 	nlaTypeMask = 0x3fff
 
 	nlmsgHeaderLen = 16
-	// nfgenmsgLen is the header every netfilter message starts with: the
-	// address family, the version and a resource id.
+	// nfgenmsgLen is the header every netfilter message starts with: the address family, the version and a resource id.
 	nfgenmsgLen = 4
 
-	// conntrackTimeout is how long an answer of the kernel is waited for. It
-	// answers while the request is sent, the timeout only keeps a relay from
-	// waiting forever on a kernel that does not.
+	// conntrackTimeout is how long an answer of the kernel is waited for. It answers while the request is sent, the timeout only keeps a relay from waiting forever on a kernel that does not.
 	conntrackTimeout = 2
 )
 
-// host is the byte order of the netlink headers, the addresses and the ports
-// inside the attributes are in network order.
+// host is the byte order of the netlink headers, the addresses and the ports inside the attributes are in network order.
 var host = binary.NativeEndian
 
 // flowTuple is one direction of a flow the kernel tracks.
@@ -55,11 +50,7 @@ type flowTuple struct {
 	src, dst netip.AddrPort
 }
 
-// conntrack asks the connection tracking of the kernel for the flows it
-// tracks, over a netlink socket. A REDIRECT rule rewrites the destination of a
-// datagram and the kernel remembers the one it had, this is the only way to
-// read it back: unlike a connection, a datagram comes out of a socket that
-// receives from everyone, there is no socket option to ask.
+// conntrack asks the connection tracking of the kernel for the flows it tracks, over a netlink socket. A REDIRECT rule rewrites the destination of a datagram and the kernel remembers the one it had, this is the only way to read it back: unlike a connection, a datagram comes out of a socket that receives from everyone, there is no socket option to ask.
 type conntrack struct {
 	mut sync.Mutex
 	// fd is -1 once the socket is closed.
@@ -71,8 +62,7 @@ type conntrack struct {
 // openFlows is openConntrack, a test puts a kernel of its own behind it.
 var openFlows = openConntrack
 
-// openConntrack opens the netlink socket, in the network namespace of the
-// caller.
+// openConntrack opens the netlink socket, in the network namespace of the caller.
 func openConntrack() (*conntrack, error) {
 	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, syscall.NETLINK_NETFILTER)
 	if err != nil {
@@ -104,10 +94,7 @@ func (c *conntrack) Close() error {
 	return syscall.Close(fd)
 }
 
-// original returns the flow as it was before the kernel translated it, reply
-// is the flow as its destination answers it: for a redirected datagram, from
-// the socket it was delivered to, to the address it was received from. A flow
-// the kernel does not know fails with syscall.ENOENT.
+// original returns the flow as it was before the kernel translated it, reply is the flow as its destination answers it: for a redirected datagram, from the socket it was delivered to, to the address it was received from. A flow the kernel does not know fails with syscall.ENOENT.
 func (c *conntrack) original(reply flowTuple) (flowTuple, error) {
 	var orig flowTuple
 	found := false
@@ -125,17 +112,13 @@ func (c *conntrack) original(reply flowTuple) (flowTuple, error) {
 	return orig, nil
 }
 
-// forget makes the kernel forget a flow, reply is the flow as its destination
-// answers it. The next packet of the flow starts a new one, which is
-// translated by the rules that are installed then.
+// forget makes the kernel forget a flow, reply is the flow as its destination answers it. The next packet of the flow starts a new one, which is translated by the rules that are installed then.
 func (c *conntrack) forget(reply flowTuple) error {
-	// The request always carries a flow, without one it would empty the
-	// table of the kernel.
+	// The request always carries a flow, without one it would empty the table of the kernel.
 	return c.request(conntrackDelete, syscall.NLM_F_REQUEST|syscall.NLM_F_ACK, tupleAttr(ctaTupleReply, reply), nil)
 }
 
-// flows calls yield for every IPv4 flow the kernel tracks, with both of its
-// directions.
+// flows calls yield for every IPv4 flow the kernel tracks, with both of its directions.
 func (c *conntrack) flows(yield func(orig, reply flowTuple)) error {
 	return c.request(conntrackGet, syscall.NLM_F_REQUEST|syscall.NLM_F_DUMP, nil, func(payload []byte) {
 		attrs := parseAttrs(payload)
@@ -151,8 +134,7 @@ func (c *conntrack) flows(yield func(orig, reply flowTuple)) error {
 	})
 }
 
-// request sends one message to the connection tracking and reads the answer,
-// yield is called with the attributes of every flow it carries.
+// request sends one message to the connection tracking and reads the answer, yield is called with the attributes of every flow it carries.
 func (c *conntrack) request(message, flags uint16, attrs []byte, yield func(payload []byte)) error {
 	c.mut.Lock()
 	defer c.mut.Unlock()
@@ -183,8 +165,7 @@ func (c *conntrack) request(message, flags uint16, attrs []byte, yield func(payl
 		break
 	}
 
-	// A message with an answer of its own is answered once, a dump ends with
-	// a message that says so, and an error ends both.
+	// A message with an answer of its own is answered once, a dump ends with a message that says so, and an error ends both.
 	multi := flags&syscall.NLM_F_DUMP == syscall.NLM_F_DUMP
 	ack := flags&syscall.NLM_F_ACK != 0
 	for {
@@ -250,8 +231,7 @@ func tupleAttr(typ uint16, tuple flowTuple) []byte {
 	)
 }
 
-// attr encodes a netlink attribute, padded to the four bytes the next one
-// starts on.
+// attr encodes a netlink attribute, padded to the four bytes the next one starts on.
 func attr(typ uint16, payload []byte) []byte {
 	length := 4 + len(payload)
 	out := make([]byte, (length+3)&^3)
@@ -270,8 +250,7 @@ func nestedAttr(typ uint16, attrs ...[]byte) []byte {
 	return attr(typ|nlaNested, payload)
 }
 
-// parseAttrs splits a list of netlink attributes up by type, it stops at the
-// first one that does not fit.
+// parseAttrs splits a list of netlink attributes up by type, it stops at the first one that does not fit.
 func parseAttrs(data []byte) map[uint16][]byte {
 	attrs := map[uint16][]byte{}
 	for len(data) >= 4 {
@@ -285,8 +264,7 @@ func parseAttrs(data []byte) map[uint16][]byte {
 	return attrs
 }
 
-// parseTuple decodes one direction of an IPv4 flow with ports, anything else
-// is not ok.
+// parseTuple decodes one direction of an IPv4 flow with ports, anything else is not ok.
 func parseTuple(data []byte) (flowTuple, bool) {
 	attrs := parseAttrs(data)
 	ip := parseAttrs(attrs[ctaTupleIP])

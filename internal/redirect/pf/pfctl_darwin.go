@@ -11,9 +11,7 @@ import (
 
 var tokenRegexp = regexp.MustCompile(`Token\s*:\s*(\d+)`)
 
-// enablePacketFilter enables pf and returns the reference token, pf is only
-// really turned off once every token is released, so other components of the
-// system that rely on pf are not disturbed.
+// enablePacketFilter enables pf and returns the reference token, pf is only really turned off once every token is released, so other components of the system that rely on pf are not disturbed.
 func enablePacketFilter() (string, error) {
 	out, err := exec.Command("pfctl", "-E").CombinedOutput()
 	if err != nil {

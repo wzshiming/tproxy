@@ -14,9 +14,7 @@ type Range struct {
 	First, Last uint32
 }
 
-// Merge turns the networks into the ranges of addresses they cover and joins
-// the ones that overlap or follow each other. IPv6 networks are skipped, only
-// IPv4 is redirected so they need no exception.
+// Merge turns the networks into the ranges of addresses they cover and joins the ones that overlap or follow each other. IPv6 networks are skipped, only IPv4 is redirected so they need no exception.
 func Merge(cidrs []string) ([]Range, error) {
 	ranges := make([]Range, 0, len(cidrs))
 	for _, cidr := range cidrs {
@@ -45,14 +43,12 @@ func Merge(cidrs []string) ([]Range, error) {
 	return merged, nil
 }
 
-// Contains reports whether one of the ranges, which are the result of Merge,
-// holds the address.
+// Contains reports whether one of the ranges, which are the result of Merge, holds the address.
 func Contains(ranges []Range, addr uint32) bool {
 	i, found := slices.BinarySearchFunc(ranges, addr, func(r Range, addr uint32) int {
 		return cmp.Compare(r.First, addr)
 	})
-	// Without a range that starts at the address, the one before is the only
-	// one that may hold it.
+	// Without a range that starts at the address, the one before is the only one that may hold it.
 	return found || i > 0 && addr <= ranges[i-1].Last
 }
 

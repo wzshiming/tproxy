@@ -22,37 +22,31 @@ import (
 	"github.com/wzshiming/tproxy/handler/udp"
 )
 
-// testOptions are the options of a test: the left side, what tproxy captures,
-// and the right side, where the flows go, which assemble turns into a
-// flow.Handler the way the command does.
+// testOptions are the options of a test: the left side, what tproxy captures, and the right side, where the flows go, which assemble turns into a flow.Handler the way the command does.
 type testOptions struct {
 	Backend        string
 	Listen         string
 	UDP            bool
-	Bypass         []string
+	Bypass         []netip.Prefix
 	UDPBypassPorts []int
 	Logger         *log.Logger
 
 	// Dialer dials every flow, nil dials directly through package bypass.
 	Dialer flow.Dialer
-	// ListenConfig, when set, carries the datagrams of every UDP session
-	// through one socket. Without it and without Dialer they go through a
-	// socket of package bypass.
+	// ListenConfig, when set, carries the datagrams of every UDP session through one socket. Without it and without Dialer they go through a socket of package bypass.
 	ListenConfig flow.ListenConfig
-	// DNS, when set, captures the DNS queries of the machine and answers them
-	// as a mirror of this server, asked over TCP through Dialer.
+	// DNS, when set, captures the DNS queries of the machine and answers them as a mirror of this server, asked over TCP through Dialer.
 	DNS string
 	// Verbose logs every flow.
 	Verbose bool
 }
 
-// assemble returns the handler of the options and the options of tproxy;
-// stop ends what the handler serves in the background.
-func (o testOptions) assemble() (h flow.Handler, opts tproxy.Options, stop func()) {
+// assemble returns the handler of the options and the Config and Options of tproxy; stop ends what the handler serves in the background.
+func (o testOptions) assemble() (h flow.Handler, cfg tproxy.Config, opts tproxy.Options, stop func()) {
 	dialer := o.Dialer
 	listen := o.ListenConfig
 	if dialer == nil {
-		dialer = &bypass.Dialer{Timeout: 30 * time.Second}
+		dialer = bypass.NewDialer()
 		if listen == nil {
 			listen = bypass.NewListenConfig()
 		}
@@ -73,46 +67,50 @@ func (o testOptions) assemble() (h flow.Handler, opts tproxy.Options, stop func(
 	if o.Verbose {
 		h = flowlog.Handler(m, o.Logger)
 	}
-	return h, tproxy.Options{
+	cfg = tproxy.Config{
 		Backend:        o.Backend,
 		Listen:         o.Listen,
 		UDP:            o.UDP,
 		DNS:            o.DNS != "",
 		Bypass:         o.Bypass,
 		UDPBypassPorts: o.UDPBypassPorts,
-		Logger:         o.Logger,
-	}, stop
+	}
+	return h, cfg, tproxy.Options{Logger: o.Logger}, stop
 }
 
-// run is tproxy.Serve with the options.
+// open is tproxy.Open with the options.
+func (o testOptions) open(ctx context.Context) (*tproxy.Capture, error) {
+	_, cfg, _, _ := o.assemble()
+	return tproxy.Open(ctx, cfg)
+}
+
+// serve is tproxy.Serve of c with the options.
+func (o testOptions) serve(ctx context.Context, c *tproxy.Capture) error {
+	h, _, opts, stop := o.assemble()
+	defer stop()
+	return tproxy.Serve(ctx, c, h, opts)
+}
+
+// run is tproxy.Open and tproxy.Serve with the options, returning nil once ctx ends, as the command does.
 func (o testOptions) run(ctx context.Context) error {
-	h, opts, stop := o.assemble()
-	defer stop()
-	return tproxy.Serve(ctx, h, opts)
+	c, err := o.open(ctx)
+	if err != nil {
+		return err
+	}
+	err = o.serve(ctx, c)
+	if ctx.Err() != nil {
+		return nil
+	}
+	return err
 }
 
-// runOptions runs the options with tproxy.Serve.
+// runOptions runs the options with tproxy.Open and tproxy.Serve.
 func runOptions(ctx context.Context, o testOptions) error { return o.run(ctx) }
-
-// serveListener is tproxy.ServeListener with the options.
-func (o testOptions) serveListener(ctx context.Context, ln net.Listener) error {
-	h, opts, stop := o.assemble()
-	defer stop()
-	return tproxy.ServeListener(ctx, ln, h, opts)
-}
-
-// servePacket is tproxy.ServePacket with the options.
-func (o testOptions) servePacket(ctx context.Context, pc net.PacketConn) error {
-	h, opts, stop := o.assemble()
-	defer stop()
-	return tproxy.ServePacket(ctx, pc, h, opts)
-}
 
 // testDNSAnswer is the address the fake DNS server answers every A query with.
 var testDNSAnswer = netip.MustParseAddr("192.0.2.53")
 
-// startDNSUpstream starts the fake DNS server on the loopback interface, over
-// TCP the way the DNS handler asks it, and returns its address.
+// startDNSUpstream starts the fake DNS server on the loopback interface, over TCP the way the DNS handler asks it, and returns its address.
 func startDNSUpstream(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -245,8 +243,7 @@ func dnsAnswerOf(answer []byte) (netip.Addr, error) {
 	}
 }
 
-// expectDNSAnswer sends a UDP query for name to the redirected DNS
-// destination and checks that the fake DNS server answered it.
+// expectDNSAnswer sends a UDP query for name to the redirected DNS destination and checks that the fake DNS server answered it.
 func expectDNSAnswer(t *testing.T, name string) {
 	t.Helper()
 	answer := queryDNS(t, dnsQuery(t, name))

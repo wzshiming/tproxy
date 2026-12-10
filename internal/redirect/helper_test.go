@@ -11,16 +11,12 @@ import (
 )
 
 const (
-	// testDestination is the only address the integration tests redirect, the
-	// traffic of the machine has to keep flowing while they run. Nothing
-	// listens on it, so a connection to it only succeeds when it is redirected.
+	// testDestination is the only address the integration tests redirect, the traffic of the machine has to keep flowing while they run. Nothing listens on it, so a connection to it only succeeds when it is redirected.
 	testDestination     = "1.2.3.4"
 	testDestinationAddr = "1.2.3.4:8080"
 )
 
-// requirePrivileges skips the test when the rules of the system cannot be
-// changed, either because the privileges are missing or because the platform
-// support is not installed.
+// requirePrivileges skips the test when the rules of the system cannot be changed, either because the privileges are missing or because the platform support is not installed.
 func requirePrivileges(t *testing.T) {
 	t.Helper()
 	if err := CheckPrivileges(); err != nil {
@@ -28,9 +24,7 @@ func requirePrivileges(t *testing.T) {
 	}
 }
 
-// bypassAllExcept returns the routes that cover every IPv4 address but the
-// given one, they are the sibling network of the address at every prefix
-// length.
+// bypassAllExcept returns the routes that cover every IPv4 address but the given one, they are the sibling network of the address at every prefix length.
 func bypassAllExcept(t *testing.T, address string) []string {
 	t.Helper()
 	ip := net.ParseIP(address).To4()
@@ -108,9 +102,7 @@ func startEchoServer(t *testing.T, addr string) net.Listener {
 	return ln
 }
 
-// startRedirectedProxy starts a proxy that reports the address every accepted
-// connection was originally meant for and echoes the payload back, so no
-// upstream connection is needed to run the test.
+// startRedirectedProxy starts a proxy that reports the address every accepted connection was originally meant for and echoes the payload back, so no upstream connection is needed to run the test.
 func startRedirectedProxy(t *testing.T, r Redirector, destinations chan<- string) net.Listener {
 	t.Helper()
 	ln, err := net.Listen("tcp", ListenAddr)

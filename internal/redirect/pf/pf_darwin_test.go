@@ -11,8 +11,7 @@ import (
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
-// checkRuleset asks pfctl to parse a ruleset without loading it, this needs
-// neither root privileges nor changes to the running configuration.
+// checkRuleset asks pfctl to parse a ruleset without loading it, this needs neither root privileges nor changes to the running configuration.
 func checkRuleset(t *testing.T, ruleset string, args ...string) {
 	t.Helper()
 	if _, err := exec.LookPath("pfctl"); err != nil {
@@ -52,8 +51,7 @@ func TestAnchorRuleset(t *testing.T) {
 		"table <BYPASS_SNET>",
 		"rdr on $lo inet proto tcp from any to any port 1:65535 -> 127.0.0.1 port 1080",
 		"pass out quick on $dev inet proto { tcp, udp } from any to any tos 0x2e",
-		// Only the packet that opens a connection is redirected, an answer to
-		// a connection another machine opened is not.
+		// Only the packet that opens a connection is redirected, an answer to a connection another machine opened is not.
 		"pass out on $dev route-to $lo inet proto tcp from any to any port 1:65535 flags S/SA keep state",
 	} {
 		if !strings.Contains(tcpOnly, want) {
@@ -85,8 +83,7 @@ func TestAnchorRuleset(t *testing.T) {
 	if got := strings.Count(withDNS, "no nat on $lo"); got != 1 {
 		t.Errorf("the DNS ruleset has %d exceptions to the sources of the flows, want 1:\n%s", got, withDNS)
 	}
-	// The only exceptions are the bypassed networks and the marked traffic of
-	// the proxy, no single server is left out of the redirection.
+	// The only exceptions are the bypassed networks and the marked traffic of the proxy, no single server is left out of the redirection.
 	if got := strings.Count(withDNS, "no rdr on $lo"); got != 1 {
 		t.Errorf("the DNS ruleset has %d translation exceptions, want 1:\n%s", got, withDNS)
 	}
@@ -108,16 +105,14 @@ func TestAnchorRuleset(t *testing.T) {
 			t.Errorf("the UDP ruleset is missing %q:\n%s", want, withUDP)
 		}
 	}
-	// A state on $dev would be found before the one of the flow on lo0, and
-	// the datagrams of a socket with two destinations would be dropped again.
+	// A state on $dev would be found before the one of the flow on lo0, and the datagrams of a socket with two destinations would be dropped again.
 	if strings.Contains(withUDP, "inet proto udp from any to any port 1:65535 keep state") {
 		t.Fatalf("the UDP ruleset keeps a state for the datagrams it sends to lo0:\n%s", withUDP)
 	}
 	if exceptionAt, natAt := strings.Index(withUDP, "no nat on $lo"), strings.Index(withUDP, "\nnat on $lo"); !(exceptionAt < natAt) {
 		t.Fatalf("the exceptions to the sources of the flows come too late:\n%s", withUDP)
 	}
-	// A translation rule is picked by the first match, the exceptions and the
-	// DNS relay have to come before the whole range.
+	// A translation rule is picked by the first match, the exceptions and the DNS relay have to come before the whole range.
 	bypassAt := strings.Index(withUDP, "no rdr on $lo inet proto udp")
 	dnsAt := strings.Index(withUDP, "rdr on $lo inet proto udp from any to any port 53")
 	rangeAt := strings.Index(withUDP, "rdr on $lo inet proto udp from any to any port 1:65535")
@@ -209,8 +204,7 @@ func TestMainRuleset(t *testing.T) {
 	checkRuleset(t, ruleset)
 }
 
-// TestInsertAnchors checks where the hooks go in the ruleset macOS ships, pf
-// refuses a ruleset whose translation rules come after a filter rule.
+// TestInsertAnchors checks where the hooks go in the ruleset macOS ships, pf refuses a ruleset whose translation rules come after a filter rule.
 func TestInsertAnchors(t *testing.T) {
 	shipped := strings.Join([]string{
 		`scrub-anchor "com.apple/*"`,
@@ -243,9 +237,7 @@ func TestInsertAnchors(t *testing.T) {
 	}
 }
 
-// TestInsertAnchorsElsewhere checks the hooks in rulesets of other shapes:
-// every filter rule of the system comes after the inbound anchor and before
-// the tproxy anchor, and the translation anchors come before both.
+// TestInsertAnchorsElsewhere checks the hooks in rulesets of other shapes: every filter rule of the system comes after the inbound anchor and before the tproxy anchor, and the translation anchors come before both.
 func TestInsertAnchorsElsewhere(t *testing.T) {
 	for _, test := range []struct {
 		name       string
@@ -283,9 +275,7 @@ func TestInsertAnchorsElsewhere(t *testing.T) {
 	}
 }
 
-// TestInboundRuleset checks the rule that keeps track of the UDP flows other
-// machines open: it is only there with the UDP traffic, and it creates a state
-// without deciding anything.
+// TestInboundRuleset checks the rule that keeps track of the UDP flows other machines open: it is only there with the UDP traffic, and it creates a state without deciding anything.
 func TestInboundRuleset(t *testing.T) {
 	pf := &Redirector{bypassCidrs: cidr.Whitelist(), eni: "en0"}
 	const rule = "pass in on $dev inet proto udp from any to ($dev) keep state"
@@ -302,8 +292,7 @@ func TestInboundRuleset(t *testing.T) {
 		if !strings.Contains(ruleset, rule+"\n") {
 			t.Errorf("the inbound ruleset for %+v is missing %q:\n%s", ports, rule, ruleset)
 		}
-		// A quick rule would decide over the rules that come after it, a
-		// block of the firewall among them.
+		// A quick rule would decide over the rules that come after it, a block of the firewall among them.
 		if strings.Contains(ruleset, "quick") {
 			t.Errorf("the inbound ruleset for %+v decides over the rules after it:\n%s", ports, ruleset)
 		}

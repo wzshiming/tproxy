@@ -19,14 +19,9 @@ func (pf *Redirector) anchorRuleset(ports spec.Ports) string {
 	fmt.Fprintf(buf, "lo = %q\n", loopbackDev)
 	fmt.Fprintf(buf, "dev = %q\n", pf.eni)
 
-	// Every rule is bound to inet, only IPv4 is redirected. Without it the
-	// route-to rules below would send IPv6 traffic to lo0 as well, where no rdr
-	// rule can pick it up because the proxy listens on an IPv4 address.
+	// Every rule is bound to inet, only IPv4 is redirected. Without it the route-to rules below would send IPv6 traffic to lo0 as well, where no rdr rule can pick it up because the proxy listens on an IPv4 address.
 	//
-	// Translation rules have to be declared before any filter rule, and the
-	// first matching one wins, so the exceptions come first.
-	// Traffic between local addresses reaches lo0 without ever passing through
-	// the physical interface, without these rules it would be redirected too.
+	// Translation rules have to be declared before any filter rule, and the first matching one wins, so the exceptions come first. Traffic between local addresses reaches lo0 without ever passing through the physical interface, without these rules it would be redirected too.
 	bypassPorts := pf.bypassPortList()
 	udpPorts := ""
 	switch {
@@ -37,13 +32,7 @@ func (pf *Redirector) anchorRuleset(ports spec.Ports) string {
 		udpPorts = "53"
 	}
 	if udpPorts != "" {
-		// A datagram gets a source of its own on its way to lo0, an address
-		// and a port no other flow has. pf knows a translated flow by the two
-		// ends the relay sees, the socket of the relay and the source of the
-		// datagram, and a socket that talks to two destinations would be one
-		// source for both: the rdr rule could not translate the second one,
-		// and its datagrams would be dropped. The answers find their way back
-		// through the same state.
+		// A datagram gets a source of its own on its way to lo0, an address and a port no other flow has. pf knows a translated flow by the two ends the relay sees, the socket of the relay and the source of the datagram, and a socket that talks to two destinations would be one source for both: the rdr rule could not translate the second one, and its datagrams would be dropped. The answers find their way back through the same state.
 		fmt.Fprintf(buf, "no nat on $lo inet proto udp from any to <%s>\n", bypassTableName)
 		if ports.UDP != 0 && bypassPorts != "" {
 			fmt.Fprintf(buf, "no nat on $lo inet proto udp from any to any port %s\n", bypassPorts)
@@ -64,57 +53,33 @@ func (pf *Redirector) anchorRuleset(ports spec.Ports) string {
 		fmt.Fprintf(buf, "rdr on $lo inet proto udp from any to any port 1:65535 -> %s port %d\n", localHost, ports.UDP)
 	}
 
-	// The proxy marks its own traffic with a TOS value, that traffic has to
-	// leave the machine directly or it would be redirected to the proxy again.
+	// The proxy marks its own traffic with a TOS value, that traffic has to leave the machine directly or it would be redirected to the proxy again.
 	fmt.Fprintf(buf, "pass out quick on $dev inet proto { tcp, udp } from any to any tos 0x%02x\n", mark.TOS)
 	fmt.Fprintf(buf, "pass out quick on $dev inet proto { tcp, udp } from any to <%s>\n", bypassTableName)
 	if ports.UDP != 0 && bypassPorts != "" {
-		// The bypassed ports carry the traffic the machine needs to find its
-		// way around the local network, it has to leave directly.
+		// The bypassed ports carry the traffic the machine needs to find its way around the local network, it has to leave directly.
 		fmt.Fprintf(buf, "pass out quick on $dev inet proto udp from any to any port %s\n", bypassPorts)
 	}
 
-	// Everything else is sent to the loopback interface where the rdr rules
-	// above pick it up.
+	// Everything else is sent to the loopback interface where the rdr rules above pick it up.
 	//
-	// Only the packet that opens a connection starts a redirection, the rest
-	// of the connection follows the state it creates. What the machine answers
-	// to a connection another machine opened, and the packets of a connection
-	// that is older than these rules, match no state and leave the way they
-	// are, sending them to the proxy would cut the connection off.
+	// Only the packet that opens a connection starts a redirection, the rest of the connection follows the state it creates. What the machine answers to a connection another machine opened, and the packets of a connection that is older than these rules, match no state and leave the way they are, sending them to the proxy would cut the connection off.
 	if ports.TCP != 0 {
 		fmt.Fprintf(buf, "pass out on $dev route-to $lo inet proto tcp from any to any port 1:65535 flags S/SA keep state\n")
 	}
 	if udpPorts != "" {
-		// A datagram is sent to lo0 without a state, the state of its flow is
-		// the one the nat rule creates there. Both would be known by the
-		// socket of the client and the destination, pf keeps only one of
-		// them. That state is bound to lo0: a state follows its flow on every
-		// interface otherwise, and the next datagram would be translated on
-		// its way out of $dev and never reach lo0.
+		// A datagram is sent to lo0 without a state, the state of its flow is the one the nat rule creates there. Both would be known by the socket of the client and the destination, pf keeps only one of them. That state is bound to lo0: a state follows its flow on every interface otherwise, and the next datagram would be translated on its way out of $dev and never reach lo0.
 		fmt.Fprintf(buf, "pass out on $dev route-to $lo inet proto udp from any to any port %s no state\n", udpPorts)
 		fmt.Fprintf(buf, "pass out quick on $lo inet proto udp from any to ! <%s> port %s keep state (if-bound)\n", bypassTableName, udpPorts)
 	}
 	return buf.String()
 }
 
-// inboundRuleset returns the rules of the anchor that is hooked in before every
-// other filter rule.
+// inboundRuleset returns the rules of the anchor that is hooked in before every other filter rule.
 //
-// A datagram has no flags that tell the first one of a flow apart, the rules
-// of anchorRuleset send every datagram of the machine to lo0 that no state
-// lets out. What a UDP server of the machine answers to a client on the
-// network would be sent to the relay, and reach the client from another
-// address. So the datagrams that come in on the interface create a state, the
-// answers follow it and leave the way they are.
+// A datagram has no flags that tell the first one of a flow apart, the rules of anchorRuleset send every datagram of the machine to lo0 that no state lets out. What a UDP server of the machine answers to a client on the network would be sent to the relay, and reach the client from another address. So the datagrams that come in on the interface create a state, the answers follow it and leave the way they are.
 //
-// The rule creates the state and decides nothing else: it is the first filter
-// rule pf sees and it is not quick, so the last rule that matches a datagram
-// still decides what becomes of it, and passes it with a state of its own or
-// none. Only a datagram no other rule matches is passed with this state
-// instead of without one, which is what pf does with it otherwise. Only the
-// datagrams to an address of the interface are kept track of, a broadcast is
-// nobody's flow.
+// The rule creates the state and decides nothing else: it is the first filter rule pf sees and it is not quick, so the last rule that matches a datagram still decides what becomes of it, and passes it with a state of its own or none. Only a datagram no other rule matches is passed with this state instead of without one, which is what pf does with it otherwise. Only the datagrams to an address of the interface are kept track of, a broadcast is nobody's flow.
 func (pf *Redirector) inboundRuleset(ports spec.Ports) string {
 	buf := &strings.Builder{}
 	fmt.Fprintf(buf, "dev = %q\n", pf.eni)
@@ -124,8 +89,7 @@ func (pf *Redirector) inboundRuleset(ports spec.Ports) string {
 	return buf.String()
 }
 
-// bypassPortList formats the bypassed ports as a pf port list, it is empty when
-// there is nothing to bypass.
+// bypassPortList formats the bypassed ports as a pf port list, it is empty when there is nothing to bypass.
 func (pf *Redirector) bypassPortList() string {
 	if len(pf.bypassPorts) == 0 {
 		return ""
@@ -137,8 +101,7 @@ func (pf *Redirector) bypassPortList() string {
 	return "{ " + strings.Join(ports, ", ") + " }"
 }
 
-// mainRuleset returns the ruleset shipped by the system with the hooks of the
-// tproxy anchor added to it.
+// mainRuleset returns the ruleset shipped by the system with the hooks of the tproxy anchor added to it.
 func mainRuleset() (string, error) {
 	base, err := os.ReadFile(pfConfPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -147,11 +110,7 @@ func mainRuleset() (string, error) {
 	return insertAnchors(string(base)), nil
 }
 
-// insertAnchors hooks the anchors of tproxy into the given main ruleset, pf
-// wants the translation anchors to come after the other translation rules and
-// before the first filter rule. The filter rules of the inbound anchor come
-// before every other filter rule, and the ones of the tproxy anchor after
-// them.
+// insertAnchors hooks the anchors of tproxy into the given main ruleset, pf wants the translation anchors to come after the other translation rules and before the first filter rule. The filter rules of the inbound anchor come before every other filter rule, and the ones of the tproxy anchor after them.
 func insertAnchors(base string) string {
 	natLine := fmt.Sprintf("nat-anchor %q", anchorName)
 	rdrLine := fmt.Sprintf("rdr-anchor %q", anchorName)
@@ -184,8 +143,7 @@ func insertAnchors(base string) string {
 		}
 	}
 
-	// The hooks go before the line a ruleset that ends with a newline ends
-	// with, pfctl refuses a last line without one.
+	// The hooks go before the line a ruleset that ends with a newline ends with, pfctl refuses a last line without one.
 	anchorPos := len(lines)
 	if lines[len(lines)-1] == "" {
 		anchorPos--
@@ -202,8 +160,7 @@ func insertAnchors(base string) string {
 		rdrPos = min(rdrAt, inboundPos)
 	}
 
-	// From the last line to the first, a line inserted at the position of an
-	// earlier one goes before it.
+	// From the last line to the first, a line inserted at the position of an earlier one goes before it.
 	lines = slices.Insert(lines, anchorPos, anchorLine)
 	lines = slices.Insert(lines, inboundPos, inboundLine)
 	lines = slices.Insert(lines, rdrPos, natLine, rdrLine)

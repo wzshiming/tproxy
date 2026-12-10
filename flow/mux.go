@@ -11,15 +11,11 @@ import (
 	"sync"
 )
 
-// Mux dispatches each flow by its network and destination to the handler whose pattern matches it, else to Fallback, else rejects it.
-// A UDP session goes by its first datagram's destination, its handler then serving its datagrams to every target.
+// Mux dispatches each flow by its network and destination to the handler whose pattern matches it, else to Fallback, else rejects it. A UDP session goes by its first datagram's destination, its handler then serving its datagrams to every target.
 //
-// A pattern is "" for any address and port, host for that host and any port, host:port, or :port for any address and that port.
-// host is an IP address or a CIDR prefix, its host bits masked off, IPv6 in brackets when a port follows; an IPv4-mapped IPv6 address, or prefix of /96 or longer, is taken as IPv4; a zone is rejected.
-// Port 0 means any port; an "icmp" flow has no port, so its pattern names none.
+// A pattern is "" for any address and port, host for that host and any port, host:port, or :port for any address and that port. host is an IP address or a CIDR prefix, its host bits masked off, IPv6 in brackets when a port follows; an IPv4-mapped IPv6 address, or prefix of /96 or longer, is taken as IPv4; a zone is rejected. Port 0 means any port.
 //
-// The registered hosts form layers, longest prefix first, an address being a full-length prefix, and the any-address layer last.
-// A flow goes to the first layer containing its destination address, of its family, with a handler for its port or for any port; one with neither passes the flow on to the next layer.
+// The registered hosts form layers, longest prefix first, an address being a full-length prefix, and the any-address layer last. A flow goes to the first layer containing its destination address, of its family, with a handler for its port or for any port; one with neither passes the flow on to the next layer.
 //
 // A Mux is a Handler, so one can serve a layer of another; it then dispatches with its own patterns and Fallback, never handing a flow back to the outer Mux.
 type Mux struct {
@@ -43,11 +39,10 @@ func NewMux() *Mux {
 	return &Mux{handlers: make(map[muxRoute]Handler), layers: make(map[string][]netip.Prefix)}
 }
 
-// Handle registers h for the flows of network, "tcp", "udp" or "icmp", whose destination matches pattern.
-// It panics on another network, a nil handler, an invalid pattern, an "icmp" one with a port, or one already registered for network.
+// Handle registers h for the flows of network, "tcp" or "udp", whose destination matches pattern. It panics on another network, a nil handler, an invalid pattern, or one already registered for network.
 func (m *Mux) Handle(network, pattern string, h Handler) {
-	if network != "tcp" && network != "udp" && network != "icmp" {
-		panic(fmt.Sprintf("flow: Mux.Handle of network %q, want tcp, udp or icmp", network))
+	if network != "tcp" && network != "udp" {
+		panic(fmt.Sprintf("flow: Mux.Handle of network %q, want tcp or udp", network))
 	}
 	if h == nil {
 		panic(fmt.Sprintf("flow: Mux.Handle of a nil handler for %s %q", network, pattern))
@@ -55,9 +50,6 @@ func (m *Mux) Handle(network, pattern string, h Handler) {
 	prefix, port, err := parseMuxPattern(pattern)
 	if err != nil {
 		panic(fmt.Sprintf("flow: Mux.Handle of %s pattern %q: %v", network, pattern, err))
-	}
-	if network == "icmp" && port != 0 {
-		panic(fmt.Sprintf("flow: Mux.Handle of icmp pattern %q: icmp has no port", pattern))
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

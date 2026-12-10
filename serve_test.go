@@ -8,6 +8,8 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -19,17 +21,12 @@ import (
 	"github.com/wzshiming/tproxy/internal/redirect"
 )
 
-// The tests of this file run the calls of the proxy on rules that are not
-// real, on every platform and without privileges. Nothing is redirected, the
-// clients of the tests send straight to the sockets of the relays, and the
-// rules tell the relays a destination of their own. What the packet filter of
-// the system does with real rules is checked by the end to end tests.
+// The tests of this file run the calls of the proxy on rules that are not real, on every platform and without privileges. Nothing is redirected, the clients of the tests send straight to the sockets of the relays, and the rules tell the relays a destination of their own. What the packet filter of the system does with real rules is checked by the end to end tests.
 
 const (
 	fakeDestination       = "1.2.3.4:8080"
 	fakePacketDestination = "1.2.3.4:9053"
-	// fakeDNSTarget is the target of the queries the DNS capture cannot place,
-	// the fake rules know nothing about them.
+	// fakeDNSTarget is the target of the queries the DNS capture cannot place, the fake rules know nothing about them.
 	fakeDNSTarget = "0.0.0.0:53"
 )
 
@@ -37,10 +34,7 @@ func (f *fakeRules) OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
 	return net.ResolveTCPAddr("tcp", fakeDestination)
 }
 
-// PacketFlow tells the capture that every datagram was meant for the same
-// destination, the client is the socket the datagram was received from. It
-// cannot tell where the datagrams of the DNS capture were meant to go, like
-// a Linux kernel without nf_conntrack_netlink.
+// PacketFlow tells the capture that every datagram was meant for the same destination, the client is the socket the datagram was received from. It cannot tell where the datagrams of the DNS capture were meant to go, like a Linux kernel without nf_conntrack_netlink.
 func (f *fakeRules) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error) {
 	f.mut.Lock()
 	var dns int
@@ -54,10 +48,7 @@ func (f *fakeRules) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.Ad
 	return remote.AddrPort(), netip.MustParseAddrPort(fakePacketDestination), nil
 }
 
-// testHandler serves the flows of the tests the way the command does: the
-// connections and the datagrams through dialer, and the datagrams through
-// listen too when it is set. The DNS flows are echoed, and their targets sent
-// to dns.
+// testHandler serves the flows of the tests the way the command does: the connections and the datagrams through dialer, and the datagrams through listen too when it is set. The DNS flows are echoed, and their targets sent to dns.
 func testHandler(dialer flow.Dialer, listen flow.ListenConfig, dns chan<- string) flow.Handler {
 	m := flow.NewMux()
 	m.Handle("tcp", "", &tcp.Handler{Dialer: dialer})
@@ -81,8 +72,7 @@ func testHandler(dialer flow.Dialer, listen flow.ListenConfig, dns chan<- string
 	return m
 }
 
-// waitRedirects returns the ports of the n-th call of Redirect, once it was
-// made.
+// waitRedirects returns the ports of the n-th call of Redirect, once it was made.
 func (f *fakeMachine) waitRedirects(t *testing.T, n int) redirect.Ports {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -108,8 +98,7 @@ func (f *fakeMachine) waitRedirects(t *testing.T, n int) redirect.Ports {
 	}
 }
 
-// useFakeMachine puts rules that are not real in the place of the rules of
-// the machine for the time of a test.
+// useFakeMachine puts rules that are not real in the place of the rules of the machine for the time of a test.
 func useFakeMachine(t *testing.T) *fakeMachine {
 	t.Helper()
 	fake := newFakeMachine()
@@ -119,8 +108,7 @@ func useFakeMachine(t *testing.T) *fakeMachine {
 	return fake
 }
 
-// echoDialer connects every flow to an echo on the loopback interface, and
-// records what it was asked for.
+// echoDialer connects every flow to an echo on the loopback interface, and records what it was asked for.
 type echoDialer struct {
 	stream, packet string
 	asked          chan string
@@ -221,24 +209,29 @@ func (w testWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// served is a call of serve that runs in the background of a test.
+// served is a Serve that runs in the background of a test, on a Capture of fake rules.
 type served struct {
-	cancel context.CancelFunc
-	done   chan error
+	capture *Capture
+	cancel  context.CancelFunc
+	done    chan error
 }
 
-func startServe(t *testing.T, h flow.Handler, opts Options, ln net.Listener, pc net.PacketConn) *served {
+func startServe(t *testing.T, h flow.Handler, cfg Config, opts Options) *served {
 	t.Helper()
+	c, err := open(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &served{cancel: cancel, done: make(chan error, 1)}
-	go func() { s.done <- serve(ctx, h, opts, ln, pc) }()
+	s := &served{capture: c, cancel: cancel, done: make(chan error, 1)}
+	go func() { s.done <- Serve(ctx, c, h, opts) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
 		case err := <-s.done:
 			s.done <- err
 		case <-time.After(10 * time.Second):
-			t.Error("the call did not return at the end of the test")
+			t.Error("Serve did not return at the end of the test")
 		}
 	})
 	return s
@@ -251,203 +244,175 @@ func (s *served) wait(t *testing.T) error {
 		s.done <- err
 		return err
 	case <-time.After(10 * time.Second):
-		t.Fatal("the call did not return")
+		t.Fatal("Serve did not return")
 		return nil
 	}
 }
 
-func listenBoth(t *testing.T) (net.Listener, net.PacketConn) {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		ln.Close()
-		t.Fatalf("ListenPacket: %v", err)
-	}
-	t.Cleanup(func() {
-		ln.Close()
-		pc.Close()
-	})
-	return ln, pc
+func testOptions(t *testing.T) Options {
+	return Options{Logger: log.New(testWriter{t}, "", 0)}
 }
 
-// TestServeSharesTheRules runs the call for the connections and the call for
-// the datagrams side by side, the way Serve and ServePacket run them, and
-// checks that every relay gets its traffic, that the rules follow the calls
-// as they come and go, and that the one that is left keeps running.
-func TestServeSharesTheRules(t *testing.T) {
+// TestServe checks that the connections and the DNS queries reach the handler, and that Serve removes the rules and closes the listener once ctx ends, returning ctx.Err().
+func TestServe(t *testing.T) {
 	fake := useFakeMachine(t)
 	dialer := startEchoDialer(t)
-	ln, pc := listenBoth(t)
-	h := testHandler(dialer, nil, dialer.asked)
-	opts := Options{DNS: true, Logger: log.New(testWriter{t}, "", 0)}
-
-	stream := startServe(t, h, opts, ln, nil)
-	first := fake.waitRedirects(t, 1)
-	if first.TCP != portOf(ln.Addr()) || first.UDP != 0 || first.DNS == 0 {
-		t.Fatalf("the rules redirect to %+v, want the listener and a DNS relay", first)
+	call := startServe(t, testHandler(dialer, nil, dialer.asked), Config{DNS: true}, testOptions(t))
+	ports := fake.waitRedirects(t, 1)
+	if ports.TCP == 0 || ports.UDP != 0 || ports.DNS == 0 {
+		t.Fatalf("the rules redirect to %+v, want the listener and a DNS relay", ports)
 	}
 
-	packet := startServe(t, h, opts, nil, pc)
-	merged := fake.waitRedirects(t, 2)
-	if want := (redirect.Ports{TCP: first.TCP, UDP: portOf(pc.LocalAddr()), DNS: first.DNS}); merged != want {
-		t.Fatalf("the rules redirect to %+v, want %+v", merged, want)
-	}
-
-	conn := dialLoopback(t, "tcp", merged.TCP)
-	echoed(t, conn, "hello-stream")
+	echoed(t, dialLoopback(t, "tcp", ports.TCP), "hello-stream")
 	dialer.expect(t, "tcp "+fakeDestination)
-
-	socket := dialLoopback(t, "udp", merged.UDP)
-	echoed(t, socket, "hello-packet")
-	dialer.expect(t, "udp "+fakePacketDestination)
-
-	// The queries go to the capture of the call that started first.
-	query := dialLoopback(t, "udp", merged.DNS)
-	echoed(t, query, "who-is-example")
+	echoed(t, dialLoopback(t, "udp", ports.DNS), "who-is-example")
 	dialer.expect(t, "dns "+fakeDNSTarget)
 
-	stream.cancel()
-	if err := stream.wait(t); err != nil {
-		t.Fatalf("the call for the connections returned %v", err)
+	call.cancel()
+	if err := call.wait(t); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Serve returned %v, want context.Canceled", err)
 	}
-	if left, want := fake.waitRedirects(t, 3), (redirect.Ports{UDP: merged.UDP}); left != want {
-		t.Fatalf("the rules redirect to %+v after the call for the connections stopped, want %+v", left, want)
-	}
-	if conn, err := ln.Accept(); err == nil {
+	fake.rulesCreated(t, 1).expect(t, 1, ports)
+	if conn, err := call.capture.ln.Accept(); err == nil {
 		conn.Close()
-		t.Fatal("the listener is still open after its call returned")
-	}
-
-	// The call for the datagrams goes on, with the flow that is open.
-	echoed(t, socket, "hello-again")
-	select {
-	case asked := <-dialer.asked:
-		t.Fatalf("the dialer was asked for %q, the flow should still be open", asked)
-	default:
-	}
-
-	packet.cancel()
-	if err := packet.wait(t); err != nil {
-		t.Fatalf("the call for the datagrams returned %v", err)
-	}
-	fake.rulesCreated(t, 1).expect(t, 1, first, merged, redirect.Ports{UDP: merged.UDP})
-	if _, _, err := pc.ReadFrom(make([]byte, 16)); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("ReadFrom after the call returned: %v, want net.ErrClosed", err)
+		t.Fatal("the listener is still open after Serve returned")
 	}
 }
 
-// TestServeClosedSocket checks that the call for the datagrams takes its part
-// of the rules out when its socket is closed under it, and says why.
-func TestServeClosedSocket(t *testing.T) {
+// TestServeClosed checks that Serve stops, with an error that wraps net.ErrClosed, when its Capture is closed under it, and removes the rules once.
+func TestServeClosed(t *testing.T) {
 	fake := useFakeMachine(t)
 	dialer := startEchoDialer(t)
-	ln, pc := listenBoth(t)
-	h := testHandler(dialer, nil, dialer.asked)
-	opts := Options{Logger: log.New(testWriter{t}, "", 0)}
+	call := startServe(t, testHandler(dialer, nil, dialer.asked), Config{UDP: true}, testOptions(t))
+	ports := fake.waitRedirects(t, 1)
 
-	stream := startServe(t, h, opts, ln, nil)
-	first := fake.waitRedirects(t, 1)
-	packet := startServe(t, h, opts, nil, pc)
-	merged := fake.waitRedirects(t, 2)
-
-	pc.Close()
-	if err := packet.wait(t); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("the call for the datagrams returned %v, want an error that wraps net.ErrClosed", err)
+	if err := call.capture.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
-	if left := fake.waitRedirects(t, 3); left != first {
-		t.Fatalf("the rules redirect to %+v, want %+v again", left, first)
+	if err := call.wait(t); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Serve returned %v, want an error that wraps net.ErrClosed", err)
 	}
-
-	// The call for the connections is not disturbed.
-	echoed(t, dialLoopback(t, "tcp", first.TCP), "hello-stream")
-	dialer.expect(t, "tcp "+fakeDestination)
-
-	stream.cancel()
-	if err := stream.wait(t); err != nil {
-		t.Fatalf("the call for the connections returned %v", err)
-	}
-	fake.rulesCreated(t, 1).expect(t, 1, first, merged, first)
+	fake.rulesCreated(t, 1).expect(t, 1, ports)
 }
 
-// TestServeStopsWithoutRules checks that a call stops, with an error, when
-// the rules had to be removed under it: nothing is redirected to its relays
-// any more, a caller that waits for it would wait for nothing.
-func TestServeStopsWithoutRules(t *testing.T) {
+// TestServeNilHandler checks that a nil handler refuses the connections.
+func TestServeNilHandler(t *testing.T) {
 	fake := useFakeMachine(t)
-	dialer := startEchoDialer(t)
-	ln, pc := listenBoth(t)
-	h := testHandler(dialer, nil, dialer.asked)
-	opts := Options{Logger: log.New(testWriter{t}, "", 0)}
+	startServe(t, nil, Config{}, testOptions(t))
+	ports := fake.waitRedirects(t, 1)
 
-	stream := startServe(t, h, opts, ln, nil)
-	first := fake.waitRedirects(t, 1)
-	packet := startServe(t, h, opts, nil, pc)
-	merged := fake.waitRedirects(t, 2)
-
-	// The rules cannot be changed when the call for the datagrams stops.
-	failed := errors.New("the packet filter said no")
-	rules := fake.rulesCreated(t, 1)
-	rules.failNext(failed)
-	packet.cancel()
-	if err := packet.wait(t); err != nil {
-		t.Fatalf("the call for the datagrams returned %v", err)
-	}
-
-	if err := stream.wait(t); !errors.Is(err, failed) {
-		t.Fatalf("the call for the connections returned %v, want the error of the rules", err)
-	}
-	rules.expect(t, 1, first, merged, first)
-	if conn, err := ln.Accept(); err == nil {
-		conn.Close()
-		t.Fatal("the listener is still open after its call returned")
-	}
-}
-
-// TestServeRefused checks that a call that cannot join the rules returns
-// without touching them, and leaves the relays of the call that runs alone.
-func TestServeRefused(t *testing.T) {
-	fake := useFakeMachine(t)
-	dialer := startEchoDialer(t)
-	ln, pc := listenBoth(t)
-	h := testHandler(dialer, nil, dialer.asked)
-	opts := Options{DNS: true, Logger: log.New(testWriter{t}, "", 0)}
-
-	startServe(t, h, opts, nil, pc)
-	first := fake.waitRedirects(t, 1)
-
-	other, err := net.ListenPacket("udp", "127.0.0.1:0")
+	// The reset may come before the dial returns, as on macOS, or after.
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(ports.TCP)), 10*time.Second)
 	if err != nil {
-		t.Fatalf("ListenPacket: %v", err)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Dial of a refused connection: %v, want it to be reset", err)
+		}
+		return
 	}
-	defer other.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := serve(ctx, h, opts, nil, other); err == nil || ctx.Err() != nil {
-		t.Fatalf("a second call for the datagrams returned %v, want it to be refused", err)
-	}
-
-	differently := opts
-	differently.Backend = "other"
-	if err := serve(ctx, h, differently, ln, nil); err == nil || ctx.Err() != nil {
-		t.Fatalf("a call with another backend returned %v, want it to be refused", err)
-	}
-
-	fake.rulesCreated(t, 1).expect(t, 0, first)
-	echoed(t, dialLoopback(t, "udp", first.UDP), "hello-packet")
-	dialer.expect(t, "udp "+fakePacketDestination)
-	// The queries come with the rest of the datagrams.
-	if first.DNS != 0 {
-		t.Fatalf("the call for the datagrams opened a DNS capture as well: %+v", first)
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Read of a refused connection: %v, want it to fail at once", err)
 	}
 }
 
-// echoListen is a ListenConfig whose sockets are on no network, every
-// destination answers with the datagram it was sent. It records what it was
-// asked for and where its sockets sent to.
+// TestServeOnce checks that a Capture is served once: a second Serve fails and leaves the first one running.
+func TestServeOnce(t *testing.T) {
+	fake := useFakeMachine(t)
+	dialer := startEchoDialer(t)
+	h := testHandler(dialer, nil, dialer.asked)
+	call := startServe(t, h, Config{}, testOptions(t))
+	ports := fake.waitRedirects(t, 1)
+
+	// The first Serve serves once a connection gets through.
+	echoed(t, dialLoopback(t, "tcp", ports.TCP), "hello-stream")
+	dialer.expect(t, "tcp "+fakeDestination)
+	if err := Serve(context.Background(), call.capture, h, testOptions(t)); err == nil {
+		t.Fatal("a second Serve of the Capture succeeded")
+	}
+	echoed(t, dialLoopback(t, "tcp", ports.TCP), "hello-again")
+	dialer.expect(t, "tcp "+fakeDestination)
+	fake.rulesCreated(t, 1).expect(t, 0, ports)
+}
+
+// TestOpenOneAtATime checks that a machine has one Capture open at a time, and that closing it lets another open.
+func TestOpenOneAtATime(t *testing.T) {
+	fake := useFakeMachine(t)
+	first, err := open(context.Background(), Config{})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if second, err := open(context.Background(), Config{UDP: true}); err == nil {
+		second.Close()
+		t.Fatal("a second Capture opened while the first one is open")
+	}
+	fake.rulesCreated(t, 1)
+	if err := first.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("Close again: %v", err)
+	}
+	fake.rulesCreated(t, 1).expect(t, 1, redirect.Ports{TCP: portOf(first.ln.Addr())})
+
+	again, err := open(context.Background(), Config{})
+	if err != nil {
+		t.Fatalf("open after Close: %v", err)
+	}
+	again.Close()
+}
+
+// TestOpenFails checks that an Open whose rules cannot redirect removes them, closes its sockets and leaves the machine free.
+func TestOpenFails(t *testing.T) {
+	fake := useFakeMachine(t)
+	failed := errors.New("the packet filter said no")
+	fake.next = &fakeRules{failures: []error{failed}}
+	if c, err := open(context.Background(), Config{UDP: true}); !errors.Is(err, failed) {
+		if c != nil {
+			c.Close()
+		}
+		t.Fatalf("open returned %v, want the error of the rules", err)
+	}
+	rules := fake.rulesCreated(t, 1)
+	rules.mut.Lock()
+	tried := rules.redirects[0]
+	closed := rules.closed
+	rules.mut.Unlock()
+	if closed != 1 {
+		t.Fatalf("the rules were removed %d times, want 1", closed)
+	}
+	// The sockets are closed: their ports can be bound again.
+	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(tried.TCP)))
+	if err != nil {
+		t.Fatalf("the listener of the failed Open is still open: %v", err)
+	}
+	ln.Close()
+
+	c, err := open(context.Background(), Config{})
+	if err != nil {
+		t.Fatalf("open after the failure: %v", err)
+	}
+	c.Close()
+}
+
+// TestOpenBypass checks that the rules are created with the bypass lists of the Config.
+func TestOpenBypass(t *testing.T) {
+	fake := useFakeMachine(t)
+	cfg := Config{Backend: "other", Bypass: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("1.2.3.4/32")}, UDPBypassPorts: []int{4500}}
+	c, err := open(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer c.Close()
+	if want := []string{"10.0.0.0/8", "1.2.3.4/32"}; !slices.Equal(fake.bypassRoutes, want) || !slices.Equal(fake.bypassPorts, cfg.UDPBypassPorts) {
+		t.Fatalf("the rules were created with %v and %v, want %v and %v", fake.bypassRoutes, fake.bypassPorts, want, cfg.UDPBypassPorts)
+	}
+	if c.Backend != "other" {
+		t.Fatalf("Backend = %q, want other", c.Backend)
+	}
+}
+
+// echoListen is a ListenConfig whose sockets are on no network, every destination answers with the datagram it was sent. It records what it was asked for and where its sockets sent to.
 type echoListen struct {
 	asked chan string
 }
@@ -506,18 +471,12 @@ func (s *echoSocket) SetDeadline(t time.Time) error      { return nil }
 func (s *echoSocket) SetReadDeadline(t time.Time) error  { return nil }
 func (s *echoSocket) SetWriteDeadline(t time.Time) error { return nil }
 
-// TestServeListenConfig checks which way the datagrams go when the options
-// handler has a ListenConfig: through a socket of it for every client, while
-// the connections keep going through the Dialer.
+// TestServeListenConfig checks which way the datagrams go when the handler has a ListenConfig: through a socket of it for every client, while the connections keep going through the Dialer.
 func TestServeListenConfig(t *testing.T) {
 	fake := useFakeMachine(t)
 	dialer := startEchoDialer(t)
 	listen := &echoListen{asked: make(chan string, 64)}
-	ln, pc := listenBoth(t)
-	h := testHandler(dialer, listen, dialer.asked)
-	opts := Options{DNS: true, Logger: log.New(testWriter{t}, "", 0)}
-
-	call := startServe(t, h, opts, ln, pc)
+	call := startServe(t, testHandler(dialer, listen, dialer.asked), Config{UDP: true, DNS: true}, testOptions(t))
 	ports := fake.waitRedirects(t, 1)
 
 	socket := dialLoopback(t, "udp", ports.UDP)
@@ -535,12 +494,12 @@ func TestServeListenConfig(t *testing.T) {
 	echoed(t, dialLoopback(t, "tcp", ports.TCP), "hello-stream")
 	dialer.expect(t, "tcp "+fakeDestination)
 	if ports.DNS != 0 {
-		t.Fatalf("a call that captures the datagrams opened a DNS capture as well: %+v", ports)
+		t.Fatalf("a Capture of the datagrams opened a DNS capture as well: %+v", ports)
 	}
 
 	call.cancel()
-	if err := call.wait(t); err != nil {
-		t.Fatalf("the call returned %v", err)
+	if err := call.wait(t); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Serve returned %v, want context.Canceled", err)
 	}
 	select {
 	case got := <-dialer.asked:

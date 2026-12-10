@@ -1,5 +1,4 @@
-// Package udp relays the datagrams of a UDP session to their targets and the replies back to the client.
-// Mount its Handler on a flow.Mux for the "udp" network, e.g. m.Handle("udp", "", &udp.Handler{Dialer: d, ListenConfig: lc}); the package registers nothing itself.
+// Package udp relays the datagrams of a UDP session to their targets and the replies back to the client. Mount its Handler on a flow.Mux for the "udp" network, e.g. m.Handle("udp", "", &udp.Handler{Dialer: d, ListenConfig: lc}); the package registers nothing itself.
 package udp
 
 import (
@@ -30,10 +29,7 @@ type Handler struct {
 	QueueLen int
 }
 
-// ServeFlow accepts a UDP session and relays it until it idles, its conn fails or ctx ends, and then closes the session and every dialled conn or socket.
-// With ListenConfig set, it listens on one "udp4" or "udp6" socket, by the client's family, which sends the session's datagrams to their targets and returns every datagram it receives from its source; a failed listen ends the session.
-// Without ListenConfig, each target it sends to gets its own dialled conn, its datagrams relayed one for one and the replies sent back from that target; a failed dial or conn drops that target's datagrams until the next one dials again.
-// It uses such a dialled conn as a datagram conn: one Write per datagram, each Read taken as one reply into a buffer that holds any datagram, 65535 bytes, and Close; it calls no other method.
+// ServeFlow accepts a UDP session and relays it until it idles, its conn fails or ctx ends, and then closes the session and every dialled conn or socket. With ListenConfig set, it listens on one "udp4" or "udp6" socket, by the client's family, which sends the session's datagrams to their targets and returns every datagram it receives from its source; a failed listen ends the session. Without ListenConfig, each target it sends to gets its own dialled conn, its datagrams relayed one for one and the replies sent back from that target; a failed dial or conn drops that target's datagrams until the next one dials again. It uses such a dialled conn as a datagram conn: one Write per datagram, each Read taken as one reply into a buffer that holds any datagram, 65535 bytes, and Close; it calls no other method.
 func (h *Handler) ServeFlow(ctx context.Context, f flow.Flow) {
 	if f.Network() != "udp" {
 		f.Reject()
@@ -116,9 +112,7 @@ func relayPackets(src, dst net.PacketConn, touch func()) {
 // relayQueueLen is the default of Handler.QueueLen.
 const relayQueueLen = 64
 
-// relaySession sends each datagram of conn, a UDP session's, to the remote dial opened for its target on the target's first datagram, and each remote's replies back from its target, until conn fails, ctx ends or idleFor passes without a datagram either way; it then closes conn and every remote.
-// Each target dials and sends on its own goroutine, so a slow one delays no other; a remote failing to dial, send or receive is dropped alone, and its target's next datagram dials again.
-// A target holds queueLen datagrams while it dials or sends; more are dropped.
+// relaySession sends each datagram of conn, a UDP session's, to the remote dial opened for its target on the target's first datagram, and each remote's replies back from its target, until conn fails, ctx ends or idleFor passes without a datagram either way; it then closes conn and every remote. Each target dials and sends on its own goroutine, so a slow one delays no other; a remote failing to dial, send or receive is dropped alone, and its target's next datagram dials again. A target holds queueLen datagrams while it dials or sends; more are dropped.
 func relaySession(ctx context.Context, conn net.Conn, idleFor time.Duration, queueLen int, dial func(target string) (net.Conn, error)) {
 	pc, ok := conn.(net.PacketConn)
 	if !ok {

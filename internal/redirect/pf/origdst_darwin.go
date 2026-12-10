@@ -19,16 +19,13 @@ const (
 	// https://github.com/apple/darwin-xnu/blob/master/bsd/net/pfvar.h#L2096
 	_DIOCNATLOOK = 3226747927
 
-	// The UDP states of pf are keyed by how strictly they filter the external
-	// address, see pf_state_compare_lan_ext.
+	// The UDP states of pf are keyed by how strictly they filter the external address, see pf_state_compare_lan_ext.
 	_PF_EXTFILTER_APD = 1
 	_PF_EXTFILTER_AD  = 2
 	_PF_EXTFILTER_EI  = 3
 )
 
-// udpExtFilters are the variants a UDP lookup has to try, the rule that created
-// the state picked one and it cannot be read back, pf_test_state_udp tries them
-// all the same way.
+// udpExtFilters are the variants a UDP lookup has to try, the rule that created the state picked one and it cannot be read back, pf_test_state_udp tries them all the same way.
 var udpExtFilters = [...]uint8{_PF_EXTFILTER_APD, _PF_EXTFILTER_AD, _PF_EXTFILTER_EI}
 
 // OriginalDestination implements the backend interface of the redirect package.
@@ -36,21 +33,16 @@ func (pf *Redirector) OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
 	return originalDestination(conn)
 }
 
-// PacketFlow implements the backend interface of the redirect package, pf
-// keeps the state of a translated UDP flow just like a TCP one. A datagram has
-// two of them: the nat rule gave it the source the relay sees, and the rdr
-// rule sent it to the relay.
+// PacketFlow implements the backend interface of the redirect package, pf keeps the state of a translated UDP flow just like a TCP one. A datagram has two of them: the nat rule gave it the source the relay sees, and the rdr rule sent it to the relay.
 func (pf *Redirector) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error) {
 	from := addrPort(remote.IP, remote.Port)
 	if !from.IsValid() {
 		return client, dst, fmt.Errorf("the datagram from %s is not an IPv4 datagram", remote)
 	}
-	// The rdr rules translate to localHost whatever address the relay is bound
-	// to, the address of a wildcard socket would find no state.
+	// The rdr rules translate to localHost whatever address the relay is bound to, the address of a wildcard socket would find no state.
 	relay := netip.AddrPortFrom(netip.MustParseAddr(localHost), uint16(local.Port))
 
-	// The state of the rdr rule is known by the two ends the relay sees, and
-	// tells the destination that was translated away.
+	// The state of the rdr rule is known by the two ends the relay sees, and tells the destination that was translated away.
 	found := false
 	for _, variant := range udpExtFilters {
 		var look natLookup
@@ -64,22 +56,18 @@ func (pf *Redirector) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.
 		return client, dst, fmt.Errorf("pf has no state for the datagram from %s: %w", remote, err)
 	}
 
-	// The state of the nat rule is known by the source it gave the flow and
-	// the destination, and tells the socket the flow really comes from.
+	// The state of the nat rule is known by the source it gave the flow and the destination, and tells the socket the flow really comes from.
 	for _, variant := range udpExtFilters {
 		look, err := natLook(_PF_IN, syscall.IPPROTO_UDP, variant, from, dst)
 		if err == nil && look.src.IsValid() {
 			return look.src, dst, nil
 		}
 	}
-	// A flow whose source was not translated comes from where the relay sees
-	// it come from. Should pf not find the state of one that was, every flow
-	// of the socket is taken for a socket of its own.
+	// A flow whose source was not translated comes from where the relay sees it come from. Should pf not find the state of one that was, every flow of the socket is taken for a socket of its own.
 	return from, dst, nil
 }
 
-// originalDestination reads the address back from the state pf keeps for the
-// translated connection.
+// originalDestination reads the address back from the state pf keeps for the translated connection.
 func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 	ra, ok := conn.RemoteAddr().(*net.TCPAddr)
 	if !ok {
@@ -101,18 +89,12 @@ func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 	return net.TCPAddrFromAddrPort(look.dst), nil
 }
 
-// natLookup is what pf answers about a translated flow: the source and the
-// destination it had on the other side of the translation.
+// natLookup is what pf answers about a translated flow: the source and the destination it had on the other side of the translation.
 type natLookup struct {
 	src, dst netip.AddrPort
 }
 
-// natLook asks pf for the state of the IPv4 flow from src to dst, as a packet
-// of the given direction carries them once it is translated: _PF_OUT finds the
-// state by the two ends a redirected flow has behind the translation and
-// returns the destination it was translated away from, _PF_IN finds it by the
-// source a nat rule gave the flow and returns the source it had before.
-// variant only matters for UDP, it selects the state to look for.
+// natLook asks pf for the state of the IPv4 flow from src to dst, as a packet of the given direction carries them once it is translated: _PF_OUT finds the state by the two ends a redirected flow has behind the translation and returns the destination it was translated away from, _PF_IN finds it by the source a nat rule gave the flow and returns the source it had before. variant only matters for UDP, it selects the state to look for.
 func natLook(direction, proto, variant uint8, src, dst netip.AddrPort) (natLookup, error) {
 	f, err := getDevFd()
 	if err != nil {
@@ -141,8 +123,7 @@ func natLook(direction, proto, variant uint8, src, dst netip.AddrPort) (natLooku
 	}, nil
 }
 
-// addrPort returns the IPv4 address and the port of a socket address, the
-// result is not valid for anything else.
+// addrPort returns the IPv4 address and the port of a socket address, the result is not valid for anything else.
 func addrPort(ip net.IP, port int) netip.AddrPort {
 	addr, ok := netip.AddrFromSlice(ip.To4())
 	if !ok || port <= 0 || port > 65535 {
@@ -151,8 +132,7 @@ func addrPort(ip net.IP, port int) netip.AddrPort {
 	return netip.AddrPortFrom(addr, uint16(port))
 }
 
-// pfDev is the opened /dev/pf, it is shared by every lookup and stays open
-// for the life of the process.
+// pfDev is the opened /dev/pf, it is shared by every lookup and stays open for the life of the process.
 var (
 	pfDev   *os.File
 	pfDevMu sync.Mutex
