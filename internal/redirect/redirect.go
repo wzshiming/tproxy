@@ -33,7 +33,7 @@ type Redirector interface {
 	Close() error
 }
 
-// Backend opens the Redirector of one mechanism. bypassRoutes are the networks that must never be redirected, the reserved ranges included, and bypassPorts the UDP ports, DefaultBypassPorts included, both already validated.
+// Backend opens the Redirector of one mechanism. bypassRoutes are the networks that must never be redirected and bypassPorts the UDP ports, both already validated.
 type Backend func(bypassRoutes []string, bypassPorts []int) (Redirector, error)
 
 var (
@@ -78,7 +78,7 @@ func lookup(name string) (Backend, string, error) {
 	return backend, name, nil
 }
 
-// New returns the Redirector of the backend registered under name, the one of the platform when name is empty. bypassRoutes are extra IP addresses or CIDRs that must never be redirected, they are added to the reserved ranges that are always bypassed. An IPv6 route is accepted but does nothing, only IPv4 is redirected. bypassPorts are extra UDP ports that must never be redirected, they are added to DefaultBypassPorts.
+// New returns the Redirector of the backend registered under name, the one of the platform when name is empty. bypassRoutes are the IP addresses or CIDRs that must never be redirected, nothing else is bypassed. An IPv6 route is accepted but does nothing, only IPv4 is redirected. bypassPorts are the UDP ports that must never be redirected.
 func New(name string, bypassRoutes []string, bypassPorts []int) (Redirector, error) {
 	backend, _, err := lookup(name)
 	if err != nil {
@@ -116,9 +116,9 @@ func Clean(name string, bypassRoutes []string) error {
 	return r.Close()
 }
 
-// normalizeRoutes prepends the reserved ranges that are always bypassed and validates the routes of the user.
+// normalizeRoutes validates the routes of the user.
 func normalizeRoutes(bypassRoutes []string) ([]string, error) {
-	routes := cidr.Whitelist()
+	routes := make([]string, 0, len(bypassRoutes))
 	for _, route := range bypassRoutes {
 		route, err := cidr.Normalize(route)
 		if err != nil {

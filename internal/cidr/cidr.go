@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// whitelist is never redirected, those ranges are not routable on the Internet. https://en.wikipedia.org/wiki/Reserved_IP_addresses#Reserved_IPv4_addresses
+// whitelist are the reserved networks, those ranges are not routable on the Internet. https://en.wikipedia.org/wiki/Reserved_IP_addresses#Reserved_IPv4_addresses
 var whitelist = []string{
 	"0.0.0.0/8",
 	"10.0.0.0/8",
@@ -26,7 +26,7 @@ var whitelist = []string{
 	"255.255.255.255/32",
 }
 
-// Whitelist returns the reserved networks that are never redirected. The result is a copy, the caller is free to append to it.
+// Whitelist returns the reserved networks, which the default configuration never redirects. The result is a copy, the caller is free to append to it.
 func Whitelist() []string {
 	return append([]string(nil), whitelist...)
 }

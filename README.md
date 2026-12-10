@@ -15,7 +15,7 @@ It has two pluggable sides:
 | Linux | `iptables` | UDP needs the `nf_conntrack_netlink` module; uses `ipset` when installed |
 | Windows | `windivert` | [WinDivert](https://reqrypt.org/windivert.html) is embedded in the binary; the firewall has to let `tproxy.exe` accept incoming connections |
 
-Only IPv4 is captured. Reserved ranges (`10.0.0.0/8`, `127.0.0.0/8`, `192.168.0.0/16`, …) and the UDP ports 67, 68, 137, 138, 1900 and 5353 are never captured.
+Only IPv4 is captured. By default the reserved ranges (`10.0.0.0/8`, `127.0.0.0/8`, `192.168.0.0/16`, …) and the UDP ports 67, 68, 137, 138, 1900 and 5353 are left alone: they are the defaults of `-bypass` and `-udp-bypass-port`, and of `tproxy.DefaultConfig()`.
 
 ## Install
 
@@ -31,7 +31,7 @@ Needs root, or Administrator on Windows. Every flow is forwarded directly and lo
 sudo tproxy                                 # capture TCP
 sudo tproxy -udp                            # capture UDP too, DNS mirrors the server queried
 sudo tproxy -dns 8.8.8.8:53 -dns 1.1.1.1:53 # capture DNS, answer from these servers
-sudo tproxy -bypass 1.2.3.0/24              # never capture these destinations
+sudo tproxy -bypass 10.0.0.0/8 -bypass 1.2.3.0/24 # capture every destination but these, in place of the reserved ranges
 sudo tproxy -clean                          # remove rules left by a killed run
 ```
 
@@ -54,7 +54,9 @@ m.Handle("udp", ":53", queries)
 m.Handle("tcp", ":53", queries)
 go (&dns.Handler{Dialer: dialer, Upstreams: []string{"8.8.8.8:53"}}).Serve(queries)
 
-c, err := tproxy.Open(ctx, tproxy.Config{UDP: true})
+cfg := tproxy.DefaultConfig()
+cfg.UDP = true
+c, err := tproxy.Open(ctx, cfg)
 if err != nil {
 	return err
 }
@@ -64,6 +66,7 @@ err = tproxy.Serve(ctx, c, flowlog.Handler(m, nil), tproxy.Options{})
 - A `"tcp"` flow is an established connection: `Accept` returns it, `Reject` resets it.
 - A `"udp"` flow is everything one client socket sends: its conn is a `net.PacketConn` whose `ReadFrom` returns each datagram with its destination, and whose `WriteTo` answers from a destination the client sent to.
 - The sockets a handler opens must stay out of the capture: open them with `bypass.NewDialer()` and `bypass.NewListenConfig()`.
+- `tproxy.DefaultConfig()` leaves the reserved ranges and the UDP ports of the local network alone; a zero `tproxy.Config` bypasses nothing, its `Bypass` and `UDPBypassPorts` are all that is left alone.
 - `tproxy.Open` installs the rules a `tproxy.Config` describes and returns a `*tproxy.Capture`; `tproxy.Serve` serves it: it always closes it, removing the rules, waits for every handler, and returns `ctx.Err()` once `ctx` ends. A nil handler refuses every flow.
 - One `Capture` is open at a time; `Capture.Close` removes its rules without `Serve`.
 
