@@ -1,6 +1,6 @@
 //go:build windows || darwin
 
-package bypass
+package sockets
 
 import (
 	"context"

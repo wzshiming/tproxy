@@ -1,4 +1,4 @@
-package udp
+package udprelay
 
 import (
 	"bytes"

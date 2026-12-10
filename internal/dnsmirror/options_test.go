@@ -1,4 +1,4 @@
-package dns
+package dnsmirror
 
 import (
 	"slices"
