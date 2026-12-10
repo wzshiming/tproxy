@@ -6,7 +6,11 @@
 package bypass
 
 import (
+	"context"
+	"net"
 	"time"
+
+	"github.com/wzshiming/tproxy/internal/sockets"
 )
 
 // Dialer dials the connections the redirection leaves alone.
@@ -22,10 +26,20 @@ func NewDialer() *Dialer {
 	return &Dialer{}
 }
 
+// DialContext connects to the address on the named network, "tcp" or "udp" with or without a family, with a socket the redirection leaves alone.
+func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return sockets.Dial(ctx, d.Timeout, network, address)
+}
+
 // ListenConfig opens the packet sockets the redirection leaves alone.
 type ListenConfig struct{}
 
 // NewListenConfig returns a ListenConfig.
 func NewListenConfig() *ListenConfig {
 	return &ListenConfig{}
+}
+
+// ListenPacket opens a packet socket on the named network and address whose datagrams the redirection leaves alone. A "udp" socket is opened as "udp4" on Linux and macOS, a socket of both families would send its IPv4 datagrams without the mark on some platforms. On macOS and Windows port 0 asks for any port and gets one of the reserved range; a socket on a port the caller picked is only left alone there when that port is one of the range.
+func (c *ListenConfig) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	return sockets.ListenPacket(ctx, network, address)
 }
