@@ -4,10 +4,12 @@ import (
 	"github.com/wzshiming/tproxy/internal/redirect/iptables"
 )
 
-// BackendName is the mechanism that redirects the traffic, the rules are
-// managed with iptables(8) on Linux.
-const BackendName = "iptables"
+// DefaultBackend is the backend of the platform, the rules are managed
+// with iptables(8) on Linux.
+const DefaultBackend = "iptables"
 
-func newBackend(bypassRoutes []string, bypassPorts []int) (Redirector, error) {
-	return iptables.New(bypassRoutes, bypassPorts)
+func init() {
+	Register(DefaultBackend, func(bypassRoutes []string, bypassPorts []int) (Redirector, error) {
+		return iptables.New(bypassRoutes, bypassPorts)
+	})
 }

@@ -1,4 +1,6 @@
 github.com/wzshiming/windivert v0.0.0-20261209073724-555dcabf92a6 h1:M30iIL+FOddWMiddPII/inW3IDR9WC0i/hgWKNs1VsY=
 github.com/wzshiming/windivert v0.0.0-20261209073724-555dcabf92a6/go.mod h1:JMzxJ/GxP2ee/ERZ9YuYRzJw+txkNR7xMhLlL6RDS5Q=
+golang.org/x/net v0.63.0 h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0=
+golang.org/x/net v0.63.0/go.mod h1:15JLg3IX1bLjHK264EZQEbIpTiR/KVLuo9CTRWd0pig=
 golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
 golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=

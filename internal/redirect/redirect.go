@@ -5,7 +5,13 @@
 package redirect
 
 import (
+	"errors"
+	"fmt"
+	"maps"
 	"net"
+	"slices"
+	"sync"
+
 	"net/netip"
 
 	"github.com/wzshiming/tproxy/internal/cidr"
@@ -42,14 +48,69 @@ type Redirector interface {
 	Close() error
 }
 
-// New returns the Redirector of the platform, BackendName says which mechanism
-// it drives.
+// Backend opens the Redirector of one mechanism. bypassRoutes are the
+// networks that must never be redirected, the reserved ranges included, and
+// bypassPorts the UDP ports, DefaultBypassPorts included, both already
+// validated.
+type Backend func(bypassRoutes []string, bypassPorts []int) (Redirector, error)
+
+var (
+	backendsMut sync.RWMutex
+	backends    = map[string]Backend{}
+)
+
+// Register makes a backend available under name, the platform registers
+// DefaultBackend. It panics on an empty name, a nil backend or a name that is
+// registered already.
+func Register(name string, backend Backend) {
+	if name == "" || backend == nil {
+		panic("redirect: Register of an empty name or a nil backend")
+	}
+	backendsMut.Lock()
+	defer backendsMut.Unlock()
+	if _, ok := backends[name]; ok {
+		panic(fmt.Sprintf("redirect: backend %q registered twice", name))
+	}
+	backends[name] = backend
+}
+
+// Backends returns the names of the registered backends, sorted.
+func Backends() []string {
+	backendsMut.RLock()
+	defer backendsMut.RUnlock()
+	return slices.Sorted(maps.Keys(backends))
+}
+
+// lookup returns the backend registered under name, DefaultBackend when name
+// is empty.
+func lookup(name string) (Backend, string, error) {
+	if name == "" {
+		name = DefaultBackend
+	}
+	backendsMut.RLock()
+	backend, ok := backends[name]
+	backendsMut.RUnlock()
+	if !ok {
+		if name == "" {
+			return nil, "", errors.New("the platform is not supported yet")
+		}
+		return nil, "", fmt.Errorf("unknown redirect backend %q, want one of %q", name, Backends())
+	}
+	return backend, name, nil
+}
+
+// New returns the Redirector of the backend registered under name, the one of
+// the platform when name is empty.
 // bypassRoutes are extra IP addresses or CIDRs that must never be redirected,
 // they are added to the reserved ranges that are always bypassed. An IPv6 route
 // is accepted but does nothing, only IPv4 is redirected.
 // bypassPorts are extra UDP ports that must never be redirected, they are added
 // to DefaultBypassPorts.
-func New(bypassRoutes []string, bypassPorts []int) (Redirector, error) {
+func New(name string, bypassRoutes []string, bypassPorts []int) (Redirector, error) {
+	backend, _, err := lookup(name)
+	if err != nil {
+		return nil, err
+	}
 	routes, err := normalizeRoutes(bypassRoutes)
 	if err != nil {
 		return nil, err
@@ -58,17 +119,25 @@ func New(bypassRoutes []string, bypassPorts []int) (Redirector, error) {
 	if err != nil {
 		return nil, err
 	}
-	r, err := newBackend(routes, ports)
+	r, err := backend(routes, ports)
 	if err != nil {
 		return nil, err
 	}
 	return checked{r}, nil
 }
 
-// Clean removes the rules left over by an earlier run that did not shut down
-// cleanly. It is idempotent.
-func Clean(bypassRoutes []string) error {
-	r, err := New(bypassRoutes, nil)
+// Name returns the name of the backend New opens for name.
+func Name(name string) string {
+	if name == "" {
+		return DefaultBackend
+	}
+	return name
+}
+
+// Clean removes the rules left over by an earlier run of the backend that did
+// not shut down cleanly. It is idempotent.
+func Clean(name string, bypassRoutes []string) error {
+	r, err := New(name, bypassRoutes, nil)
 	if err != nil {
 		return err
 	}

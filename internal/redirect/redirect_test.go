@@ -16,7 +16,7 @@ import (
 func TestRedirect(t *testing.T) {
 	requirePrivileges(t)
 
-	r, err := New(bypassAllExcept(t, testDestination), nil)
+	r, err := New("", bypassAllExcept(t, testDestination), nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -56,7 +56,7 @@ func TestRedirect(t *testing.T) {
 func TestBypass(t *testing.T) {
 	requirePrivileges(t)
 
-	r, err := New(bypassAllExcept(t, testDestination), nil)
+	r, err := New("", bypassAllExcept(t, testDestination), nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -92,7 +92,7 @@ func TestBypass(t *testing.T) {
 func TestDialerBypass(t *testing.T) {
 	requirePrivileges(t)
 
-	r, err := New(bypassAllExcept(t, testDestination), nil)
+	r, err := New("", bypassAllExcept(t, testDestination), nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -125,7 +125,7 @@ func TestDialerBypass(t *testing.T) {
 func TestLifecycle(t *testing.T) {
 	requirePrivileges(t)
 
-	r, err := New(bypassAllExcept(t, testDestination), nil)
+	r, err := New("", bypassAllExcept(t, testDestination), nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

@@ -80,7 +80,7 @@ type fakeMachine struct {
 func newFakeMachine() *fakeMachine {
 	f := &fakeMachine{}
 	f.redirection = &redirection{
-		newRedirector: func(bypassRoutes []string, bypassPorts []int) (redirect.Redirector, error) {
+		newRedirector: func(backend string, bypassRoutes []string, bypassPorts []int) (redirect.Redirector, error) {
 			f.createdMut.Lock()
 			defer f.createdMut.Unlock()
 			rules := f.next
@@ -106,10 +106,7 @@ func (f *fakeMachine) rulesCreated(t *testing.T, want int) *fakeRules {
 	return f.created[want-1]
 }
 
-const (
-	testDNS      = "8.8.8.8:53"
-	testOtherDNS = "9.9.9.9:53"
-)
+const ()
 
 var (
 	testStream = redirect.Ports{TCP: 1080, DNS: 5300}
@@ -158,11 +155,11 @@ func TestRedirectionIsShared(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				machine := newFakeMachine()
 
-				firstRules, first, err := machine.join(opts, test.first, testDNS)
+				firstRules, first, err := machine.join(opts, test.first)
 				if err != nil {
 					t.Fatalf("the first call failed to join: %v", err)
 				}
-				secondRules, second, err := machine.join(opts, test.second, testDNS)
+				secondRules, second, err := machine.join(opts, test.second)
 				if err != nil {
 					t.Fatalf("the second call failed to join: %v", err)
 				}
@@ -176,7 +173,7 @@ func TestRedirectionIsShared(t *testing.T) {
 				if first.ports != test.first {
 					t.Errorf("the first call holds %+v, want %+v", first.ports, test.first)
 				}
-				// The queries are relayed by the relay of the first call.
+				// The queries are captured by the first call.
 				shared := test.second
 				shared.DNS = 0
 				if second.ports != shared {
@@ -207,7 +204,7 @@ func TestRedirectionIsShared(t *testing.T) {
 				}
 
 				// The next call starts from nothing.
-				if _, _, err := machine.join(opts, testStream, testOtherDNS); err != nil {
+				if _, _, err := machine.join(opts, testStream); err != nil {
 					t.Fatalf("a call after the rules were removed failed to join: %v", err)
 				}
 				machine.rulesCreated(t, 2).expect(t, 0, testStream)
@@ -225,22 +222,21 @@ func TestRedirectionConflicts(t *testing.T) {
 		name  string
 		opts  Options
 		ports redirect.Ports
-		dns   string
 	}{
 		{name: "a second listener", opts: opts, ports: redirect.Ports{TCP: 2080}},
 		{name: "a second listener with a socket", opts: opts, ports: redirect.Ports{TCP: 2080, UDP: 2081}},
-		{name: "another DNS server", opts: opts, ports: testPacket, dns: testOtherDNS},
-		{name: "other bypass networks", opts: Options{Bypass: []string{"10.0.0.0/8"}, UDPBypassPorts: opts.UDPBypassPorts}, ports: testPacket, dns: testDNS},
-		{name: "other bypass ports", opts: Options{Bypass: opts.Bypass}, ports: testPacket, dns: testDNS},
+		{name: "another backend", opts: Options{Backend: "other", Bypass: opts.Bypass, UDPBypassPorts: opts.UDPBypassPorts}, ports: testPacket},
+		{name: "other bypass networks", opts: Options{Bypass: []string{"10.0.0.0/8"}, UDPBypassPorts: opts.UDPBypassPorts}, ports: testPacket},
+		{name: "other bypass ports", opts: Options{Bypass: opts.Bypass}, ports: testPacket},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			machine := newFakeMachine()
-			_, running, err := machine.join(opts, testStream, testDNS)
+			_, running, err := machine.join(opts, testStream)
 			if err != nil {
 				t.Fatalf("the first call failed to join: %v", err)
 			}
 
-			_, _, err = machine.join(test.opts, test.ports, test.dns)
+			_, _, err = machine.join(test.opts, test.ports)
 			if err == nil {
 				t.Fatal("the call should be refused")
 			}
@@ -257,10 +253,10 @@ func TestRedirectionConflicts(t *testing.T) {
 
 	t.Run("a second socket", func(t *testing.T) {
 		machine := newFakeMachine()
-		if _, _, err := machine.join(opts, testPacket, testDNS); err != nil {
+		if _, _, err := machine.join(opts, testPacket); err != nil {
 			t.Fatalf("the first call failed to join: %v", err)
 		}
-		if _, _, err := machine.join(opts, redirect.Ports{UDP: 2081}, ""); err == nil {
+		if _, _, err := machine.join(opts, redirect.Ports{UDP: 2081}); err == nil {
 			t.Fatal("the call should be refused")
 		}
 		machine.rulesCreated(t, 1).expect(t, 0, testPacket)
@@ -269,11 +265,11 @@ func TestRedirectionConflicts(t *testing.T) {
 	// The same networks and ports in another order are the same bypass list.
 	t.Run("the same bypass list", func(t *testing.T) {
 		machine := newFakeMachine()
-		if _, _, err := machine.join(opts, redirect.Ports{TCP: 1080}, ""); err != nil {
+		if _, _, err := machine.join(opts, redirect.Ports{TCP: 1080}); err != nil {
 			t.Fatalf("the first call failed to join: %v", err)
 		}
 		same := Options{Bypass: []string{"192.168.0.0/16", "10.0.0.0/8", "10.0.0.0/8"}, UDPBypassPorts: []int{500, 4500}}
-		if _, _, err := machine.join(same, redirect.Ports{UDP: 1081}, ""); err != nil {
+		if _, _, err := machine.join(same, redirect.Ports{UDP: 1081}); err != nil {
 			t.Fatalf("the second call failed to join: %v", err)
 		}
 		machine.rulesCreated(t, 1).expect(t, 0, redirect.Ports{TCP: 1080}, redirect.Ports{TCP: 1080, UDP: 1081})
@@ -287,12 +283,12 @@ func TestRedirectionFirstCallFails(t *testing.T) {
 	failed := errors.New("the packet filter said no")
 	machine.next = &fakeRules{failures: []error{failed}}
 
-	if _, _, err := machine.join(Options{}, testStream, testDNS); !errors.Is(err, failed) {
+	if _, _, err := machine.join(Options{}, testStream); !errors.Is(err, failed) {
 		t.Fatalf("join = %v, want the error of the rules", err)
 	}
 	machine.rulesCreated(t, 1).expect(t, 1, testStream)
 
-	if _, _, err := machine.join(Options{}, testStream, testDNS); err != nil {
+	if _, _, err := machine.join(Options{}, testStream); err != nil {
 		t.Fatalf("a call after the failure failed to join: %v", err)
 	}
 	machine.rulesCreated(t, 2).expect(t, 0, testStream)
@@ -302,7 +298,7 @@ func TestRedirectionFirstCallFails(t *testing.T) {
 // to the rules leaves the call that runs with the rules it had.
 func TestRedirectionSecondCallFails(t *testing.T) {
 	machine := newFakeMachine()
-	_, running, err := machine.join(Options{}, testStream, testDNS)
+	_, running, err := machine.join(Options{}, testStream)
 	if err != nil {
 		t.Fatalf("the first call failed to join: %v", err)
 	}
@@ -310,7 +306,7 @@ func TestRedirectionSecondCallFails(t *testing.T) {
 
 	failed := errors.New("the packet filter said no")
 	rules.failNext(failed)
-	if _, _, err := machine.join(Options{}, testPacket, testDNS); !errors.Is(err, failed) {
+	if _, _, err := machine.join(Options{}, testPacket); !errors.Is(err, failed) {
 		t.Fatalf("join = %v, want the error of the rules", err)
 	}
 	merged := redirect.Ports{TCP: 1080, UDP: 1081, DNS: 5300}
@@ -322,7 +318,7 @@ func TestRedirectionSecondCallFails(t *testing.T) {
 	}
 
 	// The call that failed left nothing behind, it may try again.
-	_, second, err := machine.join(Options{}, testPacket, testDNS)
+	_, second, err := machine.join(Options{}, testPacket)
 	if err != nil {
 		t.Fatalf("the second attempt failed to join: %v", err)
 	}
@@ -346,14 +342,14 @@ func TestRedirectionCannotBeRestored(t *testing.T) {
 
 	t.Run("when a call joins", func(t *testing.T) {
 		machine := newFakeMachine()
-		_, running, err := machine.join(Options{}, testStream, testDNS)
+		_, running, err := machine.join(Options{}, testStream)
 		if err != nil {
 			t.Fatalf("the first call failed to join: %v", err)
 		}
 		rules := machine.rulesCreated(t, 1)
 
 		rules.failNext(failed, broken)
-		if _, _, err := machine.join(Options{}, testPacket, testDNS); !errors.Is(err, failed) {
+		if _, _, err := machine.join(Options{}, testPacket); !errors.Is(err, failed) {
 			t.Fatalf("join = %v, want the error of the rules", err)
 		}
 		rules.expect(t, 1, testStream, merged, testStream)
@@ -373,7 +369,7 @@ func TestRedirectionCannotBeRestored(t *testing.T) {
 		}
 		rules.expect(t, 1, testStream, merged, testStream)
 
-		if _, _, err := machine.join(Options{}, testStream, testDNS); err != nil {
+		if _, _, err := machine.join(Options{}, testStream); err != nil {
 			t.Fatalf("a call after the rules were removed failed to join: %v", err)
 		}
 		machine.rulesCreated(t, 2).expect(t, 0, testStream)
@@ -386,11 +382,11 @@ func TestRedirectionCannotBeRestored(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			machine := newFakeMachine()
-			_, first, err := machine.join(Options{}, testStream, testDNS)
+			_, first, err := machine.join(Options{}, testStream)
 			if err != nil {
 				t.Fatalf("the first call failed to join: %v", err)
 			}
-			_, second, err := machine.join(Options{}, testPacket, testDNS)
+			_, second, err := machine.join(Options{}, testPacket)
 			if err != nil {
 				t.Fatalf("the second call failed to join: %v", err)
 			}
@@ -432,7 +428,7 @@ func TestRedirectionConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 200 {
-				_, joined, err := machine.join(Options{}, ports, testDNS)
+				_, joined, err := machine.join(Options{}, ports)
 				if err != nil {
 					t.Errorf("join: %v", err)
 					return

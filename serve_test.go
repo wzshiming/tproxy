@@ -13,6 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wzshiming/tproxy/flow"
+	"github.com/wzshiming/tproxy/handler/tcp"
+	"github.com/wzshiming/tproxy/handler/udp"
 	"github.com/wzshiming/tproxy/internal/redirect"
 )
 
@@ -25,17 +28,57 @@ import (
 const (
 	fakeDestination       = "1.2.3.4:8080"
 	fakePacketDestination = "1.2.3.4:9053"
-	fakeDNSServer         = "9.9.9.9:53"
+	// fakeDNSTarget is the target of the queries the DNS capture cannot place,
+	// the fake rules know nothing about them.
+	fakeDNSTarget = "0.0.0.0:53"
 )
 
 func (f *fakeRules) OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
 	return net.ResolveTCPAddr("tcp", fakeDestination)
 }
 
-// PacketFlow tells the relay that every datagram was meant for the same
-// destination, the client is the socket the datagram was received from.
+// PacketFlow tells the capture that every datagram was meant for the same
+// destination, the client is the socket the datagram was received from. It
+// cannot tell where the datagrams of the DNS capture were meant to go, like
+// a Linux kernel without nf_conntrack_netlink.
 func (f *fakeRules) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error) {
+	f.mut.Lock()
+	var dns int
+	if len(f.redirects) != 0 {
+		dns = f.redirects[len(f.redirects)-1].DNS
+	}
+	f.mut.Unlock()
+	if dns != 0 && local.Port == dns {
+		return client, dst, errors.New("the fake rules cannot place a DNS query")
+	}
 	return remote.AddrPort(), netip.MustParseAddrPort(fakePacketDestination), nil
+}
+
+// testHandler serves the flows of the tests the way the command does: the
+// connections and the datagrams through dialer, and the datagrams through
+// listen too when it is set. The DNS flows are echoed, and their targets sent
+// to dns.
+func testHandler(dialer flow.Dialer, listen flow.ListenConfig, dns chan<- string) flow.Handler {
+	m := flow.NewMux()
+	m.Handle("tcp", "", &tcp.Handler{Dialer: dialer})
+	m.Handle("udp", "", &udp.Handler{Dialer: dialer, ListenConfig: listen})
+	m.Handle("udp", ":53", flow.HandlerFunc(func(ctx context.Context, f flow.Flow) {
+		dns <- "dns " + f.Target().String()
+		conn, err := f.Accept()
+		if err != nil {
+			return
+		}
+		pc := conn.(net.PacketConn)
+		buf := make([]byte, 65535)
+		for {
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			pc.WriteTo(buf[:n], from)
+		}
+	}))
+	return m
 }
 
 // waitRedirects returns the ports of the n-th call of Redirect, once it was
@@ -184,11 +227,11 @@ type served struct {
 	done   chan error
 }
 
-func startServe(t *testing.T, opts Options, ln net.Listener, pc net.PacketConn) *served {
+func startServe(t *testing.T, h flow.Handler, opts Options, ln net.Listener, pc net.PacketConn) *served {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &served{cancel: cancel, done: make(chan error, 1)}
-	go func() { s.done <- serve(ctx, opts, ln, pc) }()
+	go func() { s.done <- serve(ctx, h, opts, ln, pc) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -239,15 +282,16 @@ func TestServeSharesTheRules(t *testing.T) {
 	fake := useFakeMachine(t)
 	dialer := startEchoDialer(t)
 	ln, pc := listenBoth(t)
-	opts := Options{Dialer: dialer, DNS: fakeDNSServer, Logger: log.New(testWriter{t}, "", 0)}
+	h := testHandler(dialer, nil, dialer.asked)
+	opts := Options{DNS: true, Logger: log.New(testWriter{t}, "", 0)}
 
-	stream := startServe(t, opts, ln, nil)
+	stream := startServe(t, h, opts, ln, nil)
 	first := fake.waitRedirects(t, 1)
 	if first.TCP != portOf(ln.Addr()) || first.UDP != 0 || first.DNS == 0 {
 		t.Fatalf("the rules redirect to %+v, want the listener and a DNS relay", first)
 	}
 
-	packet := startServe(t, opts, nil, pc)
+	packet := startServe(t, h, opts, nil, pc)
 	merged := fake.waitRedirects(t, 2)
 	if want := (redirect.Ports{TCP: first.TCP, UDP: portOf(pc.LocalAddr()), DNS: first.DNS}); merged != want {
 		t.Fatalf("the rules redirect to %+v, want %+v", merged, want)
@@ -261,11 +305,10 @@ func TestServeSharesTheRules(t *testing.T) {
 	echoed(t, socket, "hello-packet")
 	dialer.expect(t, "udp "+fakePacketDestination)
 
-	// The queries go to the relay of the call that started first, over TCP
-	// because the calls have a Dialer.
+	// The queries go to the capture of the call that started first.
 	query := dialLoopback(t, "udp", merged.DNS)
 	echoed(t, query, "who-is-example")
-	dialer.expect(t, "tcp "+fakeDNSServer)
+	dialer.expect(t, "dns "+fakeDNSTarget)
 
 	stream.cancel()
 	if err := stream.wait(t); err != nil {
@@ -303,11 +346,12 @@ func TestServeClosedSocket(t *testing.T) {
 	fake := useFakeMachine(t)
 	dialer := startEchoDialer(t)
 	ln, pc := listenBoth(t)
-	opts := Options{Dialer: dialer, Logger: log.New(testWriter{t}, "", 0)}
+	h := testHandler(dialer, nil, dialer.asked)
+	opts := Options{Logger: log.New(testWriter{t}, "", 0)}
 
-	stream := startServe(t, opts, ln, nil)
+	stream := startServe(t, h, opts, ln, nil)
 	first := fake.waitRedirects(t, 1)
-	packet := startServe(t, opts, nil, pc)
+	packet := startServe(t, h, opts, nil, pc)
 	merged := fake.waitRedirects(t, 2)
 
 	pc.Close()
@@ -336,11 +380,12 @@ func TestServeStopsWithoutRules(t *testing.T) {
 	fake := useFakeMachine(t)
 	dialer := startEchoDialer(t)
 	ln, pc := listenBoth(t)
-	opts := Options{Dialer: dialer, Logger: log.New(testWriter{t}, "", 0)}
+	h := testHandler(dialer, nil, dialer.asked)
+	opts := Options{Logger: log.New(testWriter{t}, "", 0)}
 
-	stream := startServe(t, opts, ln, nil)
+	stream := startServe(t, h, opts, ln, nil)
 	first := fake.waitRedirects(t, 1)
-	packet := startServe(t, opts, nil, pc)
+	packet := startServe(t, h, opts, nil, pc)
 	merged := fake.waitRedirects(t, 2)
 
 	// The rules cannot be changed when the call for the datagrams stops.
@@ -368,9 +413,10 @@ func TestServeRefused(t *testing.T) {
 	fake := useFakeMachine(t)
 	dialer := startEchoDialer(t)
 	ln, pc := listenBoth(t)
-	opts := Options{Dialer: dialer, DNS: fakeDNSServer, Logger: log.New(testWriter{t}, "", 0)}
+	h := testHandler(dialer, nil, dialer.asked)
+	opts := Options{DNS: true, Logger: log.New(testWriter{t}, "", 0)}
 
-	startServe(t, opts, nil, pc)
+	startServe(t, h, opts, nil, pc)
 	first := fake.waitRedirects(t, 1)
 
 	other, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -380,21 +426,23 @@ func TestServeRefused(t *testing.T) {
 	defer other.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := serve(ctx, opts, nil, other); err == nil || ctx.Err() != nil {
+	if err := serve(ctx, h, opts, nil, other); err == nil || ctx.Err() != nil {
 		t.Fatalf("a second call for the datagrams returned %v, want it to be refused", err)
 	}
 
 	differently := opts
-	differently.DNS = "8.8.4.4"
-	if err := serve(ctx, differently, ln, nil); err == nil || ctx.Err() != nil {
-		t.Fatalf("a call with another DNS server returned %v, want it to be refused", err)
+	differently.Backend = "other"
+	if err := serve(ctx, h, differently, ln, nil); err == nil || ctx.Err() != nil {
+		t.Fatalf("a call with another backend returned %v, want it to be refused", err)
 	}
 
 	fake.rulesCreated(t, 1).expect(t, 0, first)
 	echoed(t, dialLoopback(t, "udp", first.UDP), "hello-packet")
 	dialer.expect(t, "udp "+fakePacketDestination)
-	echoed(t, dialLoopback(t, "udp", first.DNS), "who-is-example")
-	dialer.expect(t, "tcp "+fakeDNSServer)
+	// The queries come with the rest of the datagrams.
+	if first.DNS != 0 {
+		t.Fatalf("the call for the datagrams opened a DNS capture as well: %+v", first)
+	}
 }
 
 // echoListen is a ListenConfig whose sockets are on no network, every
@@ -459,16 +507,17 @@ func (s *echoSocket) SetReadDeadline(t time.Time) error  { return nil }
 func (s *echoSocket) SetWriteDeadline(t time.Time) error { return nil }
 
 // TestServeListenConfig checks which way the datagrams go when the options
-// carry a ListenConfig: through a socket of it for every client, while the
-// connections and the DNS queries keep going through the Dialer.
+// handler has a ListenConfig: through a socket of it for every client, while
+// the connections keep going through the Dialer.
 func TestServeListenConfig(t *testing.T) {
 	fake := useFakeMachine(t)
 	dialer := startEchoDialer(t)
 	listen := &echoListen{asked: make(chan string, 64)}
 	ln, pc := listenBoth(t)
-	opts := Options{Dialer: dialer, ListenConfig: listen, DNS: fakeDNSServer, Logger: log.New(testWriter{t}, "", 0)}
+	h := testHandler(dialer, listen, dialer.asked)
+	opts := Options{DNS: true, Logger: log.New(testWriter{t}, "", 0)}
 
-	call := startServe(t, opts, ln, pc)
+	call := startServe(t, h, opts, ln, pc)
 	ports := fake.waitRedirects(t, 1)
 
 	socket := dialLoopback(t, "udp", ports.UDP)
@@ -485,8 +534,9 @@ func TestServeListenConfig(t *testing.T) {
 
 	echoed(t, dialLoopback(t, "tcp", ports.TCP), "hello-stream")
 	dialer.expect(t, "tcp "+fakeDestination)
-	echoed(t, dialLoopback(t, "udp", ports.DNS), "who-is-example")
-	dialer.expect(t, "tcp "+fakeDNSServer)
+	if ports.DNS != 0 {
+		t.Fatalf("a call that captures the datagrams opened a DNS capture as well: %+v", ports)
+	}
 
 	call.cancel()
 	if err := call.wait(t); err != nil {

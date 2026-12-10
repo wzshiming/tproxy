@@ -27,8 +27,8 @@ func TestE2EServePacket(t *testing.T) {
 	pc := &trackingPacketConn{PacketConn: inner}
 
 	fwd := startForwarder(t)
-	stop := startTProxy(t, tproxy.Options{Dialer: fwd, Verbose: true}, func(ctx context.Context, opts tproxy.Options) error {
-		return tproxy.ServePacket(ctx, pc, opts)
+	stop := startTProxy(t, testOptions{Dialer: fwd, Verbose: true}, func(ctx context.Context, opts testOptions) error {
+		return opts.servePacket(ctx, pc)
 	})
 	requireRedirectionInstalled(t)
 
@@ -83,15 +83,15 @@ func TestE2EServeAndServePacket(t *testing.T) {
 		pc := listenPacket(t)
 
 		fwd := startForwarder(t)
-		opts := tproxy.Options{Dialer: fwd, DNS: dnsUpstream, Verbose: true}
+		opts := testOptions{Dialer: fwd, DNS: dnsUpstream, Verbose: true}
 		stream := func() *call {
-			return launchCall(t, opts, func(ctx context.Context, opts tproxy.Options) error {
-				return tproxy.Serve(ctx, ln, opts)
+			return launchCall(t, opts, func(ctx context.Context, opts testOptions) error {
+				return opts.serveListener(ctx, ln)
 			})
 		}
 		packet := func() *call {
-			return launchCall(t, opts, func(ctx context.Context, opts tproxy.Options) error {
-				return tproxy.ServePacket(ctx, pc, opts)
+			return launchCall(t, opts, func(ctx context.Context, opts testOptions) error {
+				return opts.servePacket(ctx, pc)
 			})
 		}
 
@@ -133,13 +133,10 @@ func TestE2EServeAndServePacket(t *testing.T) {
 		roundTripPacket(t, socket, []byte("hello-packet"))
 		expectDestination(t, c.fwd.destinations, testDestinationUDP)
 
-		query := []byte("who-is-example-shared")
-		if answer := queryDNS(t, query); !bytes.Equal(answer, query) {
-			t.Fatalf("the DNS answer is %q, want the echoed query %q", answer, query)
-		}
+		expectDNSAnswer(t, "who-is-example-shared.example.")
 		expectDestination(t, c.fwd.destinations, dnsUpstream)
-		// A query that was sent twice was relayed twice, what comes next
-		// starts with nothing left over.
+		// A query that was sent twice was asked twice, what comes next starts
+		// with nothing left over.
 		drainDestinations(c.fwd)
 		return conn, socket
 	}
@@ -169,7 +166,8 @@ func TestE2EServeAndServePacket(t *testing.T) {
 	})
 
 	t.Run("the socket is left", func(t *testing.T) {
-		// ServePacket starts first, the DNS relay is its own and stays with it.
+		// ServePacket starts first, the DNS capture still belongs to Serve, and
+		// the queries go to the handler of ServePacket once it stops.
 		c := launch(t, "packet")
 		_, socket := everything(t, c)
 
@@ -186,10 +184,7 @@ func TestE2EServeAndServePacket(t *testing.T) {
 		}
 		expectDestination(t, c.fwd.destinations, testDestinationUDP)
 
-		query := []byte("who-is-example-left")
-		if answer := queryDNS(t, query); !bytes.Equal(answer, query) {
-			t.Fatalf("the DNS answer is %q, want the echoed query %q", answer, query)
-		}
+		expectDNSAnswer(t, "who-is-example-left.example.")
 		expectDestination(t, c.fwd.destinations, dnsUpstream)
 
 		expectNotRedirectedTCP(t, c.fwd)
@@ -200,20 +195,18 @@ func TestE2EServeAndServePacket(t *testing.T) {
 		requireSystemRestored(t)
 	})
 
-	t.Run("the DNS relay stops with its call", func(t *testing.T) {
-		// Serve starts first, the DNS relay is its own and stops with it. The
-		// queries are datagrams like any other then.
+	t.Run("the DNS capture stops with its call", func(t *testing.T) {
+		// The DNS capture belongs to Serve and stops with it. The queries are
+		// datagrams like any other then, and the handler of ServePacket
+		// answers them on port 53 as well.
 		c := launch(t, "stream")
 		everything(t, c)
 
 		if !c.stream.stop() {
 			t.Fatal("Serve did not return")
 		}
-		query := []byte("who-is-example-datagram")
-		if answer := queryDNS(t, query); !bytes.Equal(answer, query) {
-			t.Fatalf("the answer is %q, want the echoed datagram %q", answer, query)
-		}
-		expectDestination(t, c.fwd.destinations, testDestinationDNS)
+		expectDNSAnswer(t, "who-is-example-datagram.example.")
+		expectDestination(t, c.fwd.destinations, dnsUpstream)
 
 		if !c.packet.stop() {
 			t.Fatal("ServePacket did not return")
@@ -230,10 +223,10 @@ func TestE2EServePacketNextToOthers(t *testing.T) {
 	requireUDPSupport(t)
 
 	fwd := startForwarder(t)
-	opts := tproxy.Options{Dialer: fwd, Bypass: bypassAllExcept(t, testDestination)}
+	opts := testOptions{Dialer: fwd, Bypass: bypassAllExcept(t, testDestination)}
 	running := listenPacket(t)
-	startTProxy(t, opts, func(ctx context.Context, opts tproxy.Options) error {
-		return tproxy.ServePacket(ctx, running, opts)
+	startTProxy(t, opts, func(ctx context.Context, opts testOptions) error {
+		return opts.servePacket(ctx, running)
 	})
 	opts.Logger = testLogger(t)
 
@@ -242,20 +235,20 @@ func TestE2EServePacketNextToOthers(t *testing.T) {
 
 	for _, test := range []struct {
 		name string
-		opts func(tproxy.Options) tproxy.Options
+		opts func(testOptions) testOptions
 		// stream runs Serve, ServePacket otherwise.
 		stream bool
 	}{
-		{name: "a second socket", opts: func(o tproxy.Options) tproxy.Options { return o }},
-		{name: "a listener with a socket of its own", stream: true, opts: func(o tproxy.Options) tproxy.Options {
+		{name: "a second socket", opts: func(o testOptions) testOptions { return o }},
+		{name: "a listener with a socket of its own", stream: true, opts: func(o testOptions) testOptions {
 			o.UDP = true
 			return o
 		}},
-		{name: "another bypass list", stream: true, opts: func(o tproxy.Options) tproxy.Options {
+		{name: "another bypass list", stream: true, opts: func(o testOptions) testOptions {
 			o.Bypass = o.Bypass[1:]
 			return o
 		}},
-		{name: "other bypass ports", stream: true, opts: func(o tproxy.Options) tproxy.Options {
+		{name: "other bypass ports", stream: true, opts: func(o testOptions) testOptions {
 			o.UDPBypassPorts = []int{4500}
 			return o
 		}},
@@ -267,14 +260,14 @@ func TestE2EServePacketNextToOthers(t *testing.T) {
 				if listenErr != nil {
 					t.Fatalf("failed to listen on %s: %v", tproxy.ListenAddr, listenErr)
 				}
-				err = tproxy.Serve(ctx, ln, test.opts(opts))
+				err = test.opts(opts).serveListener(ctx, ln)
 				if conn, acceptErr := ln.Accept(); acceptErr == nil {
 					conn.Close()
 					t.Error("Serve left the listener open")
 				}
 			} else {
 				pc := listenPacket(t)
-				err = tproxy.ServePacket(ctx, pc, test.opts(opts))
+				err = test.opts(opts).servePacket(ctx, pc)
 				if _, _, readErr := pc.ReadFrom(make([]byte, 16)); !errors.Is(readErr, net.ErrClosed) {
 					t.Errorf("ReadFrom after ServePacket returned: %v, want net.ErrClosed", readErr)
 				}
@@ -303,13 +296,13 @@ func TestE2EServePacketClosedSocket(t *testing.T) {
 
 	pc := listenPacket(t)
 	watcher := &logWatcher{t: t, marker: redirectedMarker, ready: make(chan struct{})}
-	opts := tproxy.Options{
+	opts := testOptions{
 		Logger: log.New(watcher, "[e2e] ", log.LstdFlags),
 		Bypass: bypassAllExcept(t, testDestination),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- tproxy.ServePacket(ctx, pc, opts) }()
+	go func() { done <- opts.servePacket(ctx, pc) }()
 	// Whatever happens, the rules do not outlive the test.
 	finished := false
 	t.Cleanup(func() {
@@ -368,7 +361,7 @@ func TestE2EServePacketErrors(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 
-			err := tproxy.ServePacket(ctx, pc, tproxy.Options{Logger: testLogger(t)})
+			err := (testOptions{Logger: testLogger(t)}).servePacket(ctx, pc)
 			if err == nil || ctx.Err() != nil {
 				t.Fatalf("ServePacket returned %v, want it to refuse the socket", err)
 			}
