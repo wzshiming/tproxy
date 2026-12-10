@@ -4,8 +4,8 @@ Captures a machine's IPv4 traffic with the system packet filter for your program
 
 It has two pluggable sides:
 
-- **Capture** (left): a redirect backend turns every TCP connection, and optionally every UDP session, into a `flow.Flow`.
-- **Handlers** (right): a `flow.Mux` dispatches the flows by network and destination to the TCP, UDP and DNS handlers, or to your own.
+- **Capture**: a redirect backend turns every TCP connection, and optionally every UDP session, into a `flow.Flow`.
+- **Handlers**: a `flow.Mux` dispatches the flows by network and destination to the TCP, UDP and DNS handlers, or to your own.
 
 ## Platforms
 
