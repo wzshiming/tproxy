@@ -15,8 +15,7 @@ import (
 	"github.com/wzshiming/tproxy/handler/tcp"
 )
 
-// TestServerKeepsAccepting checks that a failing Accept does not end the
-// server, the rules of the system keep sending the traffic to it.
+// TestServerKeepsAccepting checks that a failing Accept does not end the server, the rules of the system keep sending the traffic to it.
 func TestServerKeepsAccepting(t *testing.T) {
 	inner, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -72,8 +71,7 @@ func TestServerKeepsAccepting(t *testing.T) {
 	}
 }
 
-// TestServerReportsClosedListener checks that Serve says so when the listener
-// goes away under it, the caller has to take the rules down then.
+// TestServerReportsClosedListener checks that Serve says so when the listener goes away under it, the caller has to take the rules down then.
 func TestServerReportsClosedListener(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -94,12 +92,7 @@ func TestServerReportsClosedListener(t *testing.T) {
 	}
 }
 
-// TestServerLooksThroughWrappers checks a listener that wraps its connections,
-// the way a program that keeps track of them does. The original destination
-// is read from the TCP connection underneath, and the end of what the
-// destination sends is passed on to the client although the wrapper cannot
-// shut down its sending half: the client is still sending, the tunnel must
-// not be closed over it.
+// TestServerLooksThroughWrappers checks a listener that wraps its connections, the way a program that keeps track of them does. The original destination is read from the TCP connection underneath, and the end of what the destination sends is passed on to the client although the wrapper cannot shut down its sending half: the client is still sending, the tunnel must not be closed over it.
 func TestServerLooksThroughWrappers(t *testing.T) {
 	inner, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -191,10 +184,7 @@ func TestServerLooksThroughWrappers(t *testing.T) {
 	}
 }
 
-// TestServerRefusesOpaqueConnections checks that a listener whose connections
-// keep the TCP connection to themselves ends Serve. None of them could be
-// forwarded, and the rules of the system would keep sending the traffic of
-// the machine to it.
+// TestServerRefusesOpaqueConnections checks that a listener whose connections keep the TCP connection to themselves ends Serve. None of them could be forwarded, and the rules of the system would keep sending the traffic of the machine to it.
 func TestServerRefusesOpaqueConnections(t *testing.T) {
 	inner, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -280,8 +270,7 @@ type opaqueConn struct {
 	net.Conn
 }
 
-// flakyListener fails its first accepts the way a process that ran out of file
-// descriptors does.
+// flakyListener fails its first accepts the way a process that ran out of file descriptors does.
 type flakyListener struct {
 	net.Listener
 	failures int
@@ -368,8 +357,7 @@ func assertTransferred(t *testing.T, src net.Conn, dst net.Conn, message string)
 	}
 }
 
-// serveTCP serves a TCP capture of h on a listener of its own, whose
-// connections are taken for connections to dst.
+// serveTCP serves a TCP capture of h on a listener of its own, whose connections are taken for connections to dst.
 func serveTCP(t *testing.T, h flow.Handler, dst net.Addr, answerTimeout time.Duration) net.Listener {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -395,8 +383,7 @@ func serveTCP(t *testing.T, h flow.Handler, dst net.Addr, answerTimeout time.Dur
 	return ln
 }
 
-// TestTCPFlow checks what a handler is told about a captured connection, and
-// that the conn it accepts is the connection of the client.
+// TestTCPFlow checks what a handler is told about a captured connection, and that the conn it accepts is the connection of the client.
 func TestTCPFlow(t *testing.T) {
 	dst := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 443}
 	type seen struct{ network, target, client string }
@@ -415,7 +402,11 @@ func TestTCPFlow(t *testing.T) {
 
 	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
 	if err != nil {
-		t.Fatalf("Dial: %v", err)
+		// The reset may come before the dial returns.
+		if !isReset(err) {
+			t.Fatalf("Dial: %v, want it to succeed or the connection reset", err)
+		}
+		return
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
@@ -434,8 +425,7 @@ func TestTCPReject(t *testing.T) {
 	assertReset(t, ln)
 }
 
-// TestTCPAnswerTimeout checks that a flow the handler leaves unanswered is
-// rejected, and the ctx of the handler ended.
+// TestTCPAnswerTimeout checks that a flow the handler leaves unanswered is rejected, and the ctx of the handler ended.
 func TestTCPAnswerTimeout(t *testing.T) {
 	ended := make(chan struct{})
 	ln := serveTCP(t, flow.HandlerFunc(func(ctx context.Context, f flow.Flow) {
@@ -458,7 +448,11 @@ func assertReset(t *testing.T, ln net.Listener) {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
 	if err != nil {
-		t.Fatalf("Dial: %v", err)
+		// The reset may come before the dial returns.
+		if !isReset(err) {
+			t.Fatalf("Dial: %v, want it to succeed or the connection reset", err)
+		}
+		return
 	}
 	defer conn.Close()
 	conn.SetReadDeadline(time.Now().Add(5 * time.Second))

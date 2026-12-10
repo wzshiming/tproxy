@@ -15,10 +15,7 @@ import (
 	"github.com/wzshiming/tproxy/handler/udp"
 )
 
-// PacketServer is a UDP capture served by the UDP handler, the way the command
-// assembles them: the handler forwards the datagrams through Dialer, every
-// destination over a connection of its own, or through one socket of
-// ListenConfig for every session.
+// PacketServer is a UDP capture served by the UDP handler, the way the command assembles them: the handler forwards the datagrams through Dialer, every destination over a connection of its own, or through one socket of ListenConfig for every session.
 type PacketServer struct {
 	Packet
 	Dialer       flow.Dialer
@@ -35,8 +32,7 @@ func (s *PacketServer) Serve(ctx context.Context, pc net.PacketConn) error {
 	return s.Packet.Serve(ctx, pc)
 }
 
-// startPacketServer runs a relay in front of two fake destinations, it reports
-// the address of the relay and the destination every session was opened for.
+// startPacketServer runs a relay in front of two fake destinations, it reports the address of the relay and the destination every session was opened for.
 func startPacketServer(t *testing.T, server *PacketServer) (*net.UDPConn, chan string) {
 	t.Helper()
 
@@ -62,8 +58,7 @@ func startPacketServer(t *testing.T, server *PacketServer) (*net.UDPConn, chan s
 	return conn, dialed
 }
 
-// startEcho answers every datagram with the payload it received, prefixed with
-// a tag so the answers of two destinations can be told apart.
+// startEcho answers every datagram with the payload it received, prefixed with a tag so the answers of two destinations can be told apart.
 func startEcho(t *testing.T, tag string) *net.UDPAddr {
 	t.Helper()
 
@@ -105,8 +100,7 @@ func roundTripPacket(t *testing.T, client *net.UDPConn, relay *net.UDPConn, payl
 	return string(buf[:n])
 }
 
-// flowTo places every datagram: it comes from the socket the relay received it
-// from and was meant for dst.
+// flowTo places every datagram: it comes from the socket the relay received it from and was meant for dst.
 func flowTo(dst *net.UDPAddr) func(local, remote *net.UDPAddr) (netip.AddrPort, netip.AddrPort, error) {
 	return func(local, remote *net.UDPAddr) (netip.AddrPort, netip.AddrPort, error) {
 		return remote.AddrPort(), dst.AddrPort(), nil
@@ -123,14 +117,12 @@ func newClient(t *testing.T) *net.UDPConn {
 	return pc.(*net.UDPConn)
 }
 
-// TestPacketServer checks that a datagram reaches the destination the client
-// originally asked for and that the answer finds its way back.
+// TestPacketServer checks that a datagram reaches the destination the client originally asked for and that the answer finds its way back.
 func TestPacketServer(t *testing.T) {
 	first := startEcho(t, "first:")
 	second := startEcho(t, "second:")
 
-	// The destination alternates so the relay has to key its sessions by both
-	// the client and the destination.
+	// The destination alternates so the relay has to key its sessions by both the client and the destination.
 	var mut sync.Mutex
 	next := 0
 	server := &PacketServer{
@@ -163,8 +155,7 @@ func TestPacketServer(t *testing.T) {
 	}
 }
 
-// TestPacketServerIdle checks that a session without traffic is closed and the
-// next datagram of the same flow opens a new one.
+// TestPacketServerIdle checks that a session without traffic is closed and the next datagram of the same flow opens a new one.
 func TestPacketServerIdle(t *testing.T) {
 	echo := startEcho(t, "echo:")
 	server := &PacketServer{
@@ -200,10 +191,7 @@ func TestPacketServerIdle(t *testing.T) {
 	}
 }
 
-// TestPacketServerLostFlow checks the answer of a destination that comes after
-// the packet filter forgot the flow. The address the client was seen at means
-// nothing then, or it is the address of another flow: the answer is dropped
-// and the session forgets the destination. An answer that is merely late still arrives.
+// TestPacketServerLostFlow checks the answer of a destination that comes after the packet filter forgot the flow. The address the client was seen at means nothing then, or it is the address of another flow: the answer is dropped and the session forgets the destination. An answer that is merely late still arrives.
 func TestPacketServerLostFlow(t *testing.T) {
 	for _, test := range []struct {
 		name string
@@ -281,8 +269,7 @@ func TestPacketServerLostFlow(t *testing.T) {
 			if err == nil {
 				t.Fatalf("the client received %q for a flow that is gone", buf[:n])
 			}
-			// The session of the client carries its other destinations on,
-			// it only forgot this one.
+			// The session of the client carries its other destinations on, it only forgot this one.
 			server.mu.Lock()
 			for _, s := range server.sessions {
 				if _, _, ok := s.lookup(dst.AddrPort()); ok {
@@ -309,8 +296,7 @@ func TestPacketServerLostFlow(t *testing.T) {
 	}
 }
 
-// TestPacketServerWithoutOriginalDestination checks that a datagram nobody can
-// place is dropped instead of crashing the relay.
+// TestPacketServerWithoutOriginalDestination checks that a datagram nobody can place is dropped instead of crashing the relay.
 func TestPacketServerWithoutOriginalDestination(t *testing.T) {
 	echo := startEcho(t, "echo:")
 	failed := true
@@ -341,9 +327,7 @@ func (f dialFunc) DialContext(ctx context.Context, network, address string) (net
 	return f(ctx, network, address)
 }
 
-// TestPacketServerSlowDial checks that a session whose connection takes its
-// time to open does not hold up the datagrams of the other flows, and that the
-// datagrams it received in the meantime are sent once it is open.
+// TestPacketServerSlowDial checks that a session whose connection takes its time to open does not hold up the datagrams of the other flows, and that the datagrams it received in the meantime are sent once it is open.
 func TestPacketServerSlowDial(t *testing.T) {
 	slow := startEcho(t, "slow:")
 	fast := startEcho(t, "fast:")
@@ -364,8 +348,7 @@ func TestPacketServerSlowDial(t *testing.T) {
 			}
 			return remote.AddrPort(), fast.AddrPort(), nil
 		},
-		// The handshake with an upstream proxy, it only ends when the test
-		// says so.
+		// The handshake with an upstream proxy, it only ends when the test says so.
 		Dialer: dialFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
 			if address == slow.String() {
 				dialing <- struct{}{}
@@ -421,9 +404,7 @@ func TestPacketServerSlowDial(t *testing.T) {
 	}
 }
 
-// TestPacketServerEvicts checks that a new client is served when the table of
-// sessions is full, the session that was quiet for the longest time makes
-// room and its handler sees its conn closed.
+// TestPacketServerEvicts checks that a new client is served when the table of sessions is full, the session that was quiet for the longest time makes room and its handler sees its conn closed.
 func TestPacketServerEvicts(t *testing.T) {
 	echo := startEcho(t, "echo:")
 
@@ -466,8 +447,7 @@ func TestPacketServerEvicts(t *testing.T) {
 	if open != limit {
 		t.Fatalf("%d sessions are open, want the %d the table holds", open, limit)
 	}
-	// The first session was the quietest one, its handler closed what it
-	// dialled.
+	// The first session was the quietest one, its handler closed what it dialled.
 	mut.Lock()
 	conn := first
 	mut.Unlock()
@@ -484,8 +464,7 @@ func TestPacketServerEvicts(t *testing.T) {
 	}
 }
 
-// TestPacketServerReportsClosedConn checks that Serve says so when its socket
-// goes away under it, the caller has to take the rules down then.
+// TestPacketServerReportsClosedConn checks that Serve says so when its socket goes away under it, the caller has to take the rules down then.
 func TestPacketServerReportsClosedConn(t *testing.T) {
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -506,8 +485,7 @@ func TestPacketServerReportsClosedConn(t *testing.T) {
 	}
 }
 
-// recordingListen opens the sockets a relay forwards through and keeps them,
-// a test tells from them how many there were.
+// recordingListen opens the sockets a relay forwards through and keeps them, a test tells from them how many there were.
 type recordingListen struct {
 	mut   sync.Mutex
 	conns []net.PacketConn
@@ -534,8 +512,7 @@ func (r *recordingListen) opened() []net.PacketConn {
 	return append([]net.PacketConn(nil), r.conns...)
 }
 
-// startListenServer runs a relay that forwards through one socket for every
-// client, it returns the socket of the relay and the sockets it opens.
+// startListenServer runs a relay that forwards through one socket for every client, it returns the socket of the relay and the sockets it opens.
 func startListenServer(t *testing.T, server *PacketServer) (*net.UDPConn, *recordingListen) {
 	t.Helper()
 
@@ -584,9 +561,7 @@ func startWhoami(t *testing.T) *net.UDPAddr {
 	return pc.LocalAddr().(*net.UDPAddr)
 }
 
-// destinations places the datagrams of a test: the payload names the
-// destination, and every datagram comes from the same socket of a client
-// whichever address the relay received it from.
+// destinations places the datagrams of a test: the payload names the destination, and every datagram comes from the same socket of a client whichever address the relay received it from.
 type destinations struct {
 	mut  sync.Mutex
 	next netip.AddrPort
@@ -634,9 +609,7 @@ func noPacket(t *testing.T, client *net.UDPConn, why string) {
 	}
 }
 
-// TestPacketServerListen checks the relay with a ListenConfig: whatever a
-// socket of a client sends leaves through one socket, every destination sees
-// the client behind the same address, and each answer finds its way back.
+// TestPacketServerListen checks the relay with a ListenConfig: whatever a socket of a client sends leaves through one socket, every destination sees the client behind the same address, and each answer finds its way back.
 func TestPacketServerListen(t *testing.T) {
 	first, second := startWhoami(t), startWhoami(t)
 	echo := startEcho(t, "echo:")
@@ -675,8 +648,7 @@ func TestPacketServerListen(t *testing.T) {
 	}
 }
 
-// TestPacketServerListenClients checks that every socket of a client gets a
-// socket of its own.
+// TestPacketServerListenClients checks that every socket of a client gets a socket of its own.
 func TestPacketServerListenClients(t *testing.T) {
 	whoami := startWhoami(t)
 	server := &PacketServer{Flow: flowTo(whoami)}
@@ -697,10 +669,7 @@ func TestPacketServerListenClients(t *testing.T) {
 	}
 }
 
-// TestPacketServerListenUnsolicited checks what the socket of a client
-// receives from an address the client never sent to: nothing in the packet
-// filter would carry it back, it is dropped. It arrives once the client sent
-// there.
+// TestPacketServerListenUnsolicited checks what the socket of a client receives from an address the client never sent to: nothing in the packet filter would carry it back, it is dropped. It arrives once the client sent there.
 func TestPacketServerListenUnsolicited(t *testing.T) {
 	whoami := startWhoami(t)
 	stranger := newClient(t)
@@ -743,11 +712,7 @@ func TestPacketServerListenUnsolicited(t *testing.T) {
 	}
 }
 
-// TestPacketServerListenFlows checks that the answer of a destination goes to
-// the address the datagrams for that destination came from. The packet filter
-// may show every flow of one socket at another address, an answer sent to the
-// address of another flow would reach the client as one of the wrong
-// destination.
+// TestPacketServerListenFlows checks that the answer of a destination goes to the address the datagrams for that destination came from. The packet filter may show every flow of one socket at another address, an answer sent to the address of another flow would reach the client as one of the wrong destination.
 func TestPacketServerListenFlows(t *testing.T) {
 	first, second := startEcho(t, "first:"), startEcho(t, "second:")
 
@@ -774,8 +739,7 @@ func TestPacketServerListenFlows(t *testing.T) {
 		t.Fatalf("the relay opened %d sockets for one client, want 1", got)
 	}
 
-	// The packet filter forgot the first flow and knows it by another address
-	// now, the answers follow.
+	// The packet filter forgot the first flow and knows it by another address now, the answers follow.
 	moved := newClient(t)
 	if got := roundTripPacket(t, moved, relay, "four"); got != "first:four" {
 		t.Fatalf("the answer is %q, want %q", got, "first:four")
@@ -783,9 +747,7 @@ func TestPacketServerListenFlows(t *testing.T) {
 	noPacket(t, flowFirst, "at the address the flow had before")
 }
 
-// TestPacketServerListenLostFlow checks the answer of a destination that comes
-// after the packet filter forgot the flow: it is dropped, and the socket of
-// the client goes on with its other destinations.
+// TestPacketServerListenLostFlow checks the answer of a destination that comes after the packet filter forgot the flow: it is dropped, and the socket of the client goes on with its other destinations.
 func TestPacketServerListenLostFlow(t *testing.T) {
 	echo := startEcho(t, "echo:")
 	// The destination answers when the test says so.
@@ -824,8 +786,7 @@ func TestPacketServerListenLostFlow(t *testing.T) {
 		t.Fatalf("WriteTo: %v", err)
 	}
 	noPacket(t, client, "for a flow that is gone")
-	// Nothing is known about the flow any more, the next answer is not even
-	// looked up.
+	// Nothing is known about the flow any more, the next answer is not even looked up.
 	to.mut.Lock()
 	asked := to.asked
 	to.mut.Unlock()
@@ -863,9 +824,7 @@ func TestPacketServerListenLostFlow(t *testing.T) {
 	}
 }
 
-// TestPacketServerListenIdle checks that the socket of a client is closed once
-// nothing went through it for a while, and that the client gets a new one when
-// it sends again.
+// TestPacketServerListenIdle checks that the socket of a client is closed once nothing went through it for a while, and that the client gets a new one when it sends again.
 func TestPacketServerListenIdle(t *testing.T) {
 	echo := startEcho(t, "echo:")
 	server := &PacketServer{IdleTimeout: 50 * time.Millisecond, Flow: flowTo(echo)}
@@ -908,8 +867,7 @@ func TestPacketServerListenIdle(t *testing.T) {
 	}
 }
 
-// TestPacketServerListenFails checks that a client whose socket cannot be
-// opened is served again once it can.
+// TestPacketServerListenFails checks that a client whose socket cannot be opened is served again once it can.
 func TestPacketServerListenFails(t *testing.T) {
 	echo := startEcho(t, "echo:")
 
@@ -971,9 +929,7 @@ func (f listenFunc) ListenPacket(ctx context.Context, network, address string) (
 	return f(ctx, network, address)
 }
 
-// TestPacketServerStream checks that a session is not over while its
-// destination keeps sending, a client that only listens after its first
-// datagram hears all of it.
+// TestPacketServerStream checks that a session is not over while its destination keeps sending, a client that only listens after its first datagram hears all of it.
 func TestPacketServerStream(t *testing.T) {
 	for _, test := range []struct {
 		name  string

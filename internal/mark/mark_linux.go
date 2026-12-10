@@ -2,8 +2,7 @@ package mark
 
 import "syscall"
 
-// SocketMark is set on the sockets of the proxy with SO_MARK, the iptables
-// rules match it to let the traffic pass.
+// SocketMark is set on the sockets of the proxy with SO_MARK, the iptables rules match it to let the traffic pass.
 const SocketMark = 0x2e
 
 // Control marks the traffic of the proxy itself.

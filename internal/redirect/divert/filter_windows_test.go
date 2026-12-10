@@ -71,9 +71,7 @@ func TestFilter(t *testing.T) {
 			t.Fatalf("the filter is missing %s:\n%s", want, withDNS)
 		}
 	}
-	// The queries of the relay leave from a port of the reserved range like
-	// the rest of the traffic of the proxy, no single server is left out of
-	// the redirection.
+	// The queries of the relay leave from a port of the reserved range like the rest of the traffic of the proxy, no single server is left out of the redirection.
 	if strings.Contains(withDNS, "ip.DstAddr !=") {
 		t.Fatalf("the filter leaves a single address out of the redirection:\n%s", withDNS)
 	}
@@ -89,8 +87,7 @@ func TestFilter(t *testing.T) {
 		"udp.SrcPort == 1053",
 		"udp.SrcPort == 1081",
 		"udp.DstPort != 67 and udp.DstPort != 68 and udp.DstPort != 5353",
-		// The datagrams of another machine are looked at, but for the ones
-		// the sockets of the proxy receive and the ones of a bypassed network.
+		// The datagrams of another machine are looked at, but for the ones the sockets of the proxy receive and the ones of a bypassed network.
 		"(inbound and (udp and (udp.DstPort < 40000 or udp.DstPort > 44999) and (ip.SrcAddr < 0.0.0.0 or ip.SrcAddr > 0.255.255.255) and ",
 	} {
 		if !strings.Contains(withUDP, want) {
@@ -113,8 +110,7 @@ func TestFilter(t *testing.T) {
 		}
 	}
 
-	// Without the networks the filter names no address at all, the loop
-	// leaves their traffic alone itself.
+	// Without the networks the filter names no address at all, the loop leaves their traffic alone itself.
 	plain := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, nil)
 	if strings.Contains(plain, "Addr") {
 		t.Fatalf("the filter without networks still names an address:\n%s", plain)
@@ -124,9 +120,7 @@ func TestFilter(t *testing.T) {
 	}
 }
 
-// bypassAllExcept returns the routes that cover every IPv4 address but the
-// given one, they are the sibling network of the address at every prefix
-// length.
+// bypassAllExcept returns the routes that cover every IPv4 address but the given one, they are the sibling network of the address at every prefix length.
 func bypassAllExcept(t *testing.T, address string) []string {
 	t.Helper()
 	ip := net.ParseIP(address).To4()

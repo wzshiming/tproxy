@@ -16,8 +16,7 @@ import (
 )
 
 const (
-	// maxPacketSize is the largest payload a UDP datagram can carry, a smaller
-	// buffer would silently truncate what a client sent.
+	// maxPacketSize is the largest payload a UDP datagram can carry, a smaller buffer would silently truncate what a client sent.
 	maxPacketSize = 65535
 
 	// defaultMaxSessions is how many sessions may be live at once.
@@ -26,44 +25,28 @@ const (
 	// defaultQueueLen is how many datagrams a session holds for its handler.
 	defaultQueueLen = 128
 
-	// maxTargets bounds the destinations a session remembers, the ones its
-	// client sent to and may be answered from. The one that was quiet for the
-	// longest time makes room for a new one.
+	// maxTargets bounds the destinations a session remembers, the ones its client sent to and may be answered from. The one that was quiet for the longest time makes room for a new one.
 	maxTargets = 1024
 
-	// defaultFlowCheck is how long a destination may be quiet before the
-	// capture asks again where its answers go, see answerable.
+	// defaultFlowCheck is how long a destination may be quiet before the capture asks again where its answers go, see answerable.
 	defaultFlowCheck = 5 * time.Second
 )
 
-// Packet turns the datagrams redirected to a socket into "udp" flows: a
-// session for every socket of a client, which carries what it sends to any
-// destination, the way a TUN stack captures UDP.
+// Packet turns the datagrams redirected to a socket into "udp" flows: a session for every socket of a client, which carries what it sends to any destination.
 type Packet struct {
 	// Handler serves every session.
 	Handler flow.Handler
 
-	// Flow reports where a redirected datagram comes from and where it was
-	// meant to go, the Redirector of the redirect package does it for the
-	// platform. local is the address of the socket, remote the address the
-	// datagram was received from, client names the socket that sent it and
-	// dst is the address it was sent to.
+	// Flow reports where a redirected datagram comes from and where it was meant to go, the Redirector of the redirect package does it for the platform. local is the address of the socket, remote the address the datagram was received from, client names the socket that sent it and dst is the address it was sent to.
 	Flow func(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error)
 
-	// FallbackPort, unless 0, keeps the datagrams whose flow Flow cannot tell:
-	// they are taken for datagrams to port FallbackPort of the unspecified
-	// address, from the address they were received from. The DNS capture
-	// sets it to 53, where the handler may answer from servers of its own.
-	// Without it such a datagram is dropped.
+	// FallbackPort, unless 0, keeps the datagrams whose flow Flow cannot tell: they are taken for datagrams to port FallbackPort of the unspecified address, from the address they were received from. The DNS capture sets it to 53, where the handler may answer from servers of its own. Without it such a datagram is dropped.
 	FallbackPort uint16
 
-	// MaxSessions is how many sessions may be live at once; a client socket
-	// starting one more ends the session whose last datagram, either way, is
-	// the oldest. 0 means 4096, a negative value no limit.
+	// MaxSessions is how many sessions may be live at once; a client socket starting one more ends the session whose last datagram, either way, is the oldest. 0 means 4096, a negative value no limit.
 	MaxSessions int
 
-	// QueueLen is how many datagrams a session holds for its handler; a
-	// datagram arriving at a full queue is dropped. 0 means 128.
+	// QueueLen is how many datagrams a session holds for its handler; a datagram arriving at a full queue is dropped. 0 means 128.
 	QueueLen int
 
 	// Logger reports the datagrams that could not be captured, it may be nil.
@@ -79,20 +62,11 @@ type Packet struct {
 	clock atomic.Uint64
 }
 
-// Serve captures the datagrams received on pc until the context is done, it
-// returns nil then, and the error that closed pc otherwise. It returns once
-// the handler is done with every session, and ctx ends theirs.
+// Serve captures the datagrams received on pc until the context is done, it returns nil then, and the error that closed pc otherwise. It returns once the handler is done with every session, and ctx ends theirs.
 //
-// The conn a session's Accept returns is a net.PacketConn: ReadFrom returns
-// every datagram the client sends, with the destination it sent it to, and
-// WriteTo sends a datagram to the client from one of those destinations. The
-// packet filter only knows how to carry back what comes from an address the
-// client sent to, WriteTo fails for any other. Read and Write are the view of
-// the conn connected to the destination of the first datagram.
+// The conn a session's Accept returns is a net.PacketConn: ReadFrom returns every datagram the client sends, with the destination it sent it to, and WriteTo sends a datagram to the client from one of those destinations. The packet filter only knows how to carry back what comes from an address the client sent to, WriteTo fails for any other. Read and Write are the view of the conn connected to the destination of the first datagram.
 //
-// The socket has to be a UDP socket, or a wrapper of one that reports the
-// addresses of the socket it wraps. The flow of a datagram is looked up with
-// them, a socket with addresses of another kind ends Serve with an error.
+// The socket has to be a UDP socket, or a wrapper of one that reports the addresses of the socket it wraps. The flow of a datagram is looked up with them, a socket with addresses of another kind ends Serve with an error.
 func (p *Packet) Serve(ctx context.Context, pc net.PacketConn) error {
 	stop := context.AfterFunc(ctx, func() { pc.Close() })
 	defer stop()
@@ -119,9 +93,7 @@ func (p *Packet) Serve(ctx context.Context, pc net.PacketConn) error {
 			if errors.Is(err, net.ErrClosed) {
 				return err
 			}
-			// Anything else passes, the datagrams of the machine keep being
-			// redirected to this socket, giving up would leave them
-			// unanswered.
+			// Anything else passes, the datagrams of the machine keep being redirected to this socket, giving up would leave them unanswered.
 			if !retry(ctx, p.Logger, &delay, "read a datagram", err) {
 				return nil
 			}
@@ -131,16 +103,14 @@ func (p *Packet) Serve(ctx context.Context, pc net.PacketConn) error {
 
 		remote, ok := from.(*net.UDPAddr)
 		if !ok {
-			// No datagram of this socket can be captured, and the traffic of
-			// the machine keeps being redirected to it.
+			// No datagram of this socket can be captured, and the traffic of the machine keeps being redirected to it.
 			return fmt.Errorf("the socket of the relay received a datagram from the %T %s, want a UDP address", from, from)
 		}
 		p.receive(ctx, g, pc, local, remote, buf[:n])
 	}
 }
 
-// receive queues a datagram on the session of its client, first starting the
-// session and its flow if none is live.
+// receive queues a datagram on the session of its client, first starting the session and its flow if none is live.
 func (p *Packet) receive(ctx context.Context, g *flows, pc net.PacketConn, local, remote *net.UDPAddr, payload []byte) {
 	client, dst, known, err := p.flow(local, remote)
 	if err != nil {
@@ -175,10 +145,7 @@ func (p *Packet) receive(ctx context.Context, g *flows, pc net.PacketConn, local
 	s.deliver(datagram{payload: append([]byte(nil), payload...), target: dst}, remote, known)
 }
 
-// flow asks where a datagram the relay received from remote comes from and
-// where it was meant to go, the addresses are IPv4 addresses the way the
-// sessions and their destinations are named. known is false when the flow is
-// the one of FallbackPort.
+// flow asks where a datagram the relay received from remote comes from and where it was meant to go, the addresses are IPv4 addresses the way the sessions and their destinations are named. known is false when the flow is the one of FallbackPort.
 func (p *Packet) flow(local, remote *net.UDPAddr) (client, dst netip.AddrPort, known bool, err error) {
 	client, dst, err = p.Flow(local, remote)
 	if err != nil {
@@ -190,9 +157,7 @@ func (p *Packet) flow(local, remote *net.UDPAddr) (client, dst netip.AddrPort, k
 	return unmap(client), unmap(dst), true, nil
 }
 
-// evict returns the session that makes room for one more, the one whose last
-// datagram is the oldest, removed from the live ones; nil while there is room.
-// The caller holds mu and closes it once it released mu.
+// evict returns the session that makes room for one more, the one whose last datagram is the oldest, removed from the live ones; nil while there is room. The caller holds mu and closes it once it released mu.
 func (p *Packet) evict() *session {
 	limit := p.MaxSessions
 	if limit == 0 {
@@ -250,17 +215,9 @@ func (p *Packet) stop() {
 	}
 }
 
-// answerable reports whether what the relay sends to remote still reaches the
-// client of a session as an answer of dst.
+// answerable reports whether what the relay sends to remote still reaches the client of a session as an answer of dst.
 //
-// The packet filter gives the answer the address of the destination for as
-// long as it knows the flow, and it forgets a flow that is quiet before the
-// session is over, after half a minute on Linux. The address the datagrams of
-// the client came from means nothing after that, or it is the address of
-// another flow by then: the answer would reach a socket that never asked, or
-// carry the address of a destination that never sent it. A flow that was
-// quiet is looked up again, and the answer is dropped when the flow is gone.
-// The next datagram of the client opens it again.
+// The packet filter gives the answer the address of the destination for as long as it knows the flow, and it forgets a flow that is quiet before the session is over, after half a minute on Linux. The address the datagrams of the client came from means nothing after that, or it is the address of another flow by then: the answer would reach a socket that never asked, or carry the address of a destination that never sent it. A flow that was quiet is looked up again, and the answer is dropped when the flow is gone. The next datagram of the client opens it again.
 func (p *Packet) answerable(local *net.UDPAddr, s *session, dst netip.AddrPort, remote *net.UDPAddr, quiet time.Duration) bool {
 	check := p.flowCheck
 	if check <= 0 {
@@ -281,19 +238,14 @@ type datagram struct {
 
 // target is what a session knows about one of its destinations.
 type target struct {
-	// remote is the address the relay receives the datagrams of the flow
-	// from, what is sent there reaches the client as an answer of the
-	// destination. It is not the same for every destination of a client.
+	// remote is the address the relay receives the datagrams of the flow from, what is sent there reaches the client as an answer of the destination. It is not the same for every destination of a client.
 	remote *net.UDPAddr
 	seen   time.Time
-	// known is false for a destination of FallbackPort, which the packet
-	// filter cannot be asked about.
+	// known is false for a destination of FallbackPort, which the packet filter cannot be asked about.
 	known bool
 }
 
-// session is the side of a UDP session the capture keeps: the datagrams
-// queued for the handler, the destinations the client sent to, the read
-// deadline, and the end.
+// session is the side of a UDP session the capture keeps: the datagrams queued for the handler, the destinations the client sent to, the read deadline, and the end.
 type session struct {
 	client       netip.AddrPort
 	queue        chan datagram
@@ -301,8 +253,7 @@ type session struct {
 	closed       chan struct{}
 	closeOnce    sync.Once
 	onClose      func()
-	// active is the tick of the capture's clock at the session's last
-	// datagram, either way.
+	// active is the tick of the capture's clock at the session's last datagram, either way.
 	active atomic.Uint64
 	clock  *atomic.Uint64
 
@@ -313,8 +264,7 @@ type session struct {
 // touch marks the session as the one most recently active.
 func (s *session) touch() { s.active.Store(s.clock.Add(1)) }
 
-// deliver queues d for the handler, dropping it if the queue is full, and
-// records where the answers of its target go.
+// deliver queues d for the handler, dropping it if the queue is full, and records where the answers of its target go.
 func (s *session) deliver(d datagram, remote *net.UDPAddr, known bool) {
 	s.touch()
 	now := time.Now()
@@ -326,8 +276,7 @@ func (s *session) deliver(d datagram, remote *net.UDPAddr, known bool) {
 		s.targets[d.target] = t
 	}
 	t.seen, t.known = now, known
-	// The packet filter may know the flow by another address than before,
-	// when it forgot the flow in between.
+	// The packet filter may know the flow by another address than before, when it forgot the flow in between.
 	if t.remote == nil || t.remote.Port != remote.Port || !t.remote.IP.Equal(remote.IP) {
 		t.remote = &net.UDPAddr{IP: append(net.IP(nil), remote.IP...), Port: remote.Port, Zone: remote.Zone}
 	}
@@ -338,8 +287,7 @@ func (s *session) deliver(d datagram, remote *net.UDPAddr, known bool) {
 	}
 }
 
-// makeRoom drops the destination that was quiet for the longest time when the
-// session cannot remember another one. The caller holds mu.
+// makeRoom drops the destination that was quiet for the longest time when the session cannot remember another one. The caller holds mu.
 func (s *session) makeRoom() {
 	if len(s.targets) < maxTargets {
 		return
@@ -382,8 +330,7 @@ func (s *session) forget(dst netip.AddrPort) {
 	delete(s.targets, dst)
 }
 
-// next returns the next datagram; a closed session or a passed deadline fails
-// it even with datagrams queued.
+// next returns the next datagram; a closed session or a passed deadline fails it even with datagrams queued.
 func (s *session) next() (datagram, error) {
 	select {
 	case <-s.closed:
@@ -433,8 +380,7 @@ func (s *session) SetReadDeadline(t time.Time) error {
 // SetWriteDeadline does nothing, as writes never block.
 func (s *session) SetWriteDeadline(time.Time) error { return nil }
 
-// udpConn is the conn of a UDP session: it reads the datagrams its client sends
-// to any destination and writes datagrams to its client from those.
+// udpConn is the conn of a UDP session: it reads the datagrams its client sends to any destination and writes datagrams to its client from those.
 type udpConn struct {
 	*session
 	p              *Packet
@@ -445,8 +391,7 @@ type udpConn struct {
 
 var _ net.PacketConn = (*udpConn)(nil)
 
-// ReadFrom returns the next datagram and the destination the client sent it
-// to.
+// ReadFrom returns the next datagram and the destination the client sent it to.
 func (c *udpConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	d, err := c.next()
 	if err != nil {
@@ -460,8 +405,7 @@ func (c *udpConn) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// WriteTo sends b to the client as a datagram from addr, a destination the
-// client sent to.
+// WriteTo sends b to the client as a datagram from addr, a destination the client sent to.
 func (c *udpConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	src, ok := addr.(*net.UDPAddr)
 	if !ok {
@@ -480,8 +424,7 @@ func (c *udpConn) writeFrom(b []byte, src netip.AddrPort) (int, error) {
 	}
 	t, quiet, ok := c.lookup(src)
 	if !ok {
-		// The client never sent there, it is not waiting for anything from
-		// this address and nothing could carry it back.
+		// The client never sent there, it is not waiting for anything from this address and nothing could carry it back.
 		return 0, fmt.Errorf("capture: write udp from %v: the client %v never sent there", src, c.client)
 	}
 	if t.known && !c.p.answerable(c.local, c.session, src, t.remote, quiet) {
@@ -499,8 +442,7 @@ func (c *udpConn) writeFrom(b []byte, src netip.AddrPort) (int, error) {
 func (c *udpConn) LocalAddr() net.Addr  { return net.UDPAddrFromAddrPort(c.target) }
 func (c *udpConn) RemoteAddr() net.Addr { return net.UDPAddrFromAddrPort(c.client) }
 
-// deadline closes its passed channel once the time last set passes; setting it
-// again reopens the channel.
+// deadline closes its passed channel once the time last set passes; setting it again reopens the channel.
 type deadline struct {
 	mu     sync.Mutex
 	timer  *time.Timer

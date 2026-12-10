@@ -12,11 +12,7 @@ import (
 // relayHost is where a REDIRECT rule sends what the machine itself sends.
 var relayHost = netip.AddrFrom4([4]byte{127, 0, 0, 1})
 
-// PacketFlow implements the backend interface of the redirect package. The
-// kernel is asked for the flow whose answers go from the socket of the relay
-// to the address the datagram was received from, and tells what that flow was
-// before it was redirected: the socket of the client and the address it sent
-// to.
+// PacketFlow implements the backend interface of the redirect package. The kernel is asked for the flow whose answers go from the socket of the relay to the address the datagram was received from, and tells what that flow was before it was redirected: the socket of the client and the address it sent to.
 func (r *Redirector) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error) {
 	flows := r.flows.Load()
 	if flows == nil {
@@ -34,19 +30,14 @@ func (r *Redirector) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.A
 	if err != nil {
 		return client, dst, err
 	}
-	// The kernel tracks every flow, a datagram that was sent to the relay
-	// itself gets the address of the relay back. Forwarding it would send the
-	// relay its own datagrams, over and over.
+	// The kernel tracks every flow, a datagram that was sent to the relay itself gets the address of the relay back. Forwarding it would send the relay its own datagrams, over and over.
 	if orig.dst == relay {
 		return client, dst, fmt.Errorf("the datagram from %s was not redirected", remote)
 	}
 	return orig.src, orig.dst, nil
 }
 
-// trackFlows opens the connection tracking of the kernel for the relay on
-// port. The module that answers for it is not part of every kernel, and a
-// datagram whose destination cannot be read back cannot be forwarded: the
-// error wraps errors.ErrUnsupported then. The caller holds the lock.
+// trackFlows opens the connection tracking of the kernel for the relay on port. The module that answers for it is not part of every kernel, and a datagram whose destination cannot be read back cannot be forwarded: the error wraps errors.ErrUnsupported then. The caller holds the lock.
 func (r *Redirector) trackFlows(port int) error {
 	flows := r.flows.Load()
 	opened := flows == nil
@@ -71,8 +62,7 @@ func (r *Redirector) trackFlows(port int) error {
 	return nil
 }
 
-// unsupportedError is why the datagrams of the machine cannot be redirected,
-// it is an errors.ErrUnsupported and the error of the kernel at once.
+// unsupportedError is why the datagrams of the machine cannot be redirected, it is an errors.ErrUnsupported and the error of the kernel at once.
 type unsupportedError struct {
 	cause error
 }
@@ -89,14 +79,9 @@ func (e unsupportedError) Unwrap() []error {
 	return []error{errors.ErrUnsupported, e.cause}
 }
 
-// forgetFlows makes the kernel forget the flows it still sends to the stale
-// ports, except the ports of keep, their relays are running. A flow is
-// redirected for as long as the kernel tracks it, whatever becomes of the
-// rules, and a socket that keeps sending keeps its flow alive: a tunnel would
-// send its datagrams to a relay that is gone until it falls silent.
+// forgetFlows makes the kernel forget the flows it still sends to the stale ports, except the ports of keep, their relays are running. A flow is redirected for as long as the kernel tracks it, whatever becomes of the rules, and a socket that keeps sending keeps its flow alive: a tunnel would send its datagrams to a relay that is gone until it falls silent.
 //
-// It is done on a best effort basis, a flow that is not forgotten ends by
-// itself once it is idle. The caller holds the lock.
+// It is done on a best effort basis, a flow that is not forgotten ends by itself once it is idle. The caller holds the lock.
 func (r *Redirector) forgetFlows(keep ...int) {
 	var gone []uint16
 	for port := range r.stale {
@@ -132,8 +117,7 @@ func (r *Redirector) forgetFlows(keep ...int) {
 	}
 }
 
-// addrPort returns the IPv4 address and the port of a socket address, the
-// result is not valid for anything else.
+// addrPort returns the IPv4 address and the port of a socket address, the result is not valid for anything else.
 func addrPort(addr *net.UDPAddr) netip.AddrPort {
 	if addr == nil {
 		return netip.AddrPort{}

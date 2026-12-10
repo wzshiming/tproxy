@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Tidy
+        if: matrix.os == 'ubuntu-latest'
+        run: go mod tidy -diff
+      - name: Vet
+        run: go vet ./...
+      - name: Build without cgo
+        shell: bash
+        run: CGO_ENABLED=0 go build ./...
+      - name: Cross-compile for unsupported and 32-bit targets
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 go build ./...
+          GOOS=freebsd GOARCH=amd64 go vet ./...
+          CGO_ENABLED=0 GOOS=windows GOARCH=386 go build ./...
+          GOOS=windows GOARCH=386 go vet ./...
+      # A redirected connection arrives as inbound traffic coming from the address of the destination, which the firewall of the runner would drop.
+      - name: Disable the firewall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled False
+      # The tests change the rules of the system, which are global, so the test binaries must not run in parallel.
+      - name: Test
+        if: runner.os != 'Windows'
+        run: sudo go test ./... -p 1 -count=1 -v
+      - name: Test (Windows)
+        if: runner.os == 'Windows'
+        run: go test ./... -p 1 -count=1 -v

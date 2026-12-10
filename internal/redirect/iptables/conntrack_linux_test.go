@@ -28,9 +28,7 @@ func (r kernelRequest) reply(t *testing.T) flowTuple {
 	return tuple
 }
 
-// fakeKernel plays the kernel on the other end of a conntrack. Every request
-// is handed to answer, which returns the datagrams the kernel sends back, each
-// of them made of messages.
+// fakeKernel plays the kernel on the other end of a conntrack. Every request is handed to answer, which returns the datagrams the kernel sends back, each of them made of messages.
 func fakeKernel(t *testing.T, answer func(request kernelRequest) [][]byte) *conntrack {
 	t.Helper()
 	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
@@ -105,8 +103,7 @@ func kernelFlow(seq uint32, orig, reply flowTuple) []byte {
 	return kernelMessage(nfnlSubsysConntrack<<8, seq, payload)
 }
 
-// kernelError is the message the kernel ends a request with, errno is zero
-// when it only acknowledges the request.
+// kernelError is the message the kernel ends a request with, errno is zero when it only acknowledges the request.
 func kernelError(seq uint32, errno syscall.Errno) []byte {
 	payload := make([]byte, 4+nlmsgHeaderLen)
 	host.PutUint32(payload[0:4], uint32(-int32(errno)))
@@ -134,8 +131,7 @@ func TestConntrackOriginal(t *testing.T) {
 			}
 			t.Errorf("the request is for the flow %v, want %v", got, reply)
 		}
-		// What is left of an earlier request comes first, in a datagram of
-		// its own and next to the answer.
+		// What is left of an earlier request comes first, in a datagram of its own and next to the answer.
 		return [][]byte{
 			kernelFlow(request.seq-1, reply, orig),
 			slices.Concat(kernelFlow(request.seq+7, reply, orig), kernelFlow(request.seq, orig, reply)),
@@ -173,8 +169,7 @@ func TestConntrackOriginal(t *testing.T) {
 	}
 }
 
-// TestConntrackBrokenAnswers checks the answers that tell nothing, the relay
-// must not forward a datagram on the strength of them.
+// TestConntrackBrokenAnswers checks the answers that tell nothing, the relay must not forward a datagram on the strength of them.
 func TestConntrackBrokenAnswers(t *testing.T) {
 	reply := udpTuple("127.0.0.1:1081", "192.168.1.5:40000")
 	for name, answer := range map[string]func(seq uint32) []byte{
@@ -221,8 +216,7 @@ func TestConntrackFlows(t *testing.T) {
 		if len(request.attrs) != 0 {
 			t.Errorf("the request for every flow carries %v", request.attrs)
 		}
-		// A flow without ports, an ICMP flow, is none of the business of the
-		// caller.
+		// A flow without ports, an ICMP flow, is none of the business of the caller.
 		icmp := kernelMessage(nfnlSubsysConntrack<<8, request.seq, []byte{syscall.AF_INET, 0, 0, 0})
 		return [][]byte{
 			slices.Concat(kernelFlow(request.seq, first[0], first[1]), icmp, kernelFlow(request.seq, second[0], second[1])),

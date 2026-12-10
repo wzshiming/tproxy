@@ -1,15 +1,8 @@
-// End to end tests. They run tproxy.Serve with a handler whose Dialer that records where every
-// flow was meant to go, and drive real traffic through the rules of the
-// operating system, so they need root privileges and are skipped without them.
+// End to end tests. They run tproxy.Serve with a handler whose Dialer that records where every flow was meant to go, and drive real traffic through the rules of the operating system, so they need root privileges and are skipped without them.
 //
-// The rules of the system are global, the tests of this module cannot run in
-// parallel with each other: sudo go test -p 1 ./...
+// The rules of the system are global, the tests of this module cannot run in parallel with each other: sudo go test -p 1 ./...
 //
-// Every test bypasses every address but testDestination, the traffic of the
-// machine keeps flowing while they run. Nothing listens on the test
-// destination, a connection to it only succeeds when it is redirected, and the
-// Dialer of the tests connects every flow to a server on the loopback interface
-// instead, so no connection ever has to leave the machine.
+// Every test bypasses every address but testDestination, the traffic of the machine keeps flowing while they run. Nothing listens on the test destination, a connection to it only succeeds when it is redirected, and the Dialer of the tests connects every flow to a server on the loopback interface instead, so no connection ever has to leave the machine.
 package tproxy_test
 
 import (
@@ -21,6 +14,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os/exec"
 	"runtime"
 	"slices"
@@ -37,26 +31,21 @@ import (
 )
 
 const (
-	// testDestination is the only address the tests redirect. Nothing listens
-	// on it, so a connection to it only succeeds when it is redirected.
+	// testDestination is the only address the tests redirect. Nothing listens on it, so a connection to it only succeeds when it is redirected.
 	testDestination     = "1.2.3.4"
 	testDestinationAddr = "1.2.3.4:8080"
 	testDestinationDNS  = "1.2.3.4:53"
 	testDestinationUDP  = "1.2.3.4:9053"
 
-	// testDestinationHalfClose is the destination that only answers once the
-	// client is done sending, see forwarder.
+	// testDestinationHalfClose is the destination that only answers once the client is done sending, see forwarder.
 	testDestinationHalfClose = "1.2.3.4:7001"
 	halfCloseAnswerPrefix    = "answer:"
 
-	// testDestinationRefused is the destination the Dialer of the tests fails
-	// to connect to.
+	// testDestinationRefused is the destination the Dialer of the tests fails to connect to.
 	testDestinationRefused = "1.2.3.4:7002"
 )
 
-// TestE2ETCP sends a redirected connection through the proxy and checks that
-// the Dialer is asked for the address the client wanted to reach, with a
-// payload larger than the buffers of the path.
+// TestE2ETCP sends a redirected connection through the proxy and checks that the Dialer is asked for the address the client wanted to reach, with a payload larger than the buffers of the path.
 func TestE2ETCP(t *testing.T) {
 	requirePrivileges(t)
 
@@ -73,10 +62,7 @@ func TestE2ETCP(t *testing.T) {
 	stop()
 }
 
-// TestE2EHalfClose checks that a client that shuts down its half of the
-// connection after its request still receives the answer. The destination only
-// answers once it has seen the end of the request, so the end has to be passed
-// on through the proxy without closing the connection.
+// TestE2EHalfClose checks that a client that shuts down its half of the connection after its request still receives the answer. The destination only answers once it has seen the end of the request, so the end has to be passed on through the proxy without closing the connection.
 func TestE2EHalfClose(t *testing.T) {
 	requirePrivileges(t)
 
@@ -87,8 +73,7 @@ func TestE2EHalfClose(t *testing.T) {
 	expectDestination(t, fwd.destinations, testDestinationHalfClose)
 }
 
-// halfCloseRoundTrip sends a request to the destination that only answers
-// once the client is done sending, and expects the answer.
+// halfCloseRoundTrip sends a request to the destination that only answers once the client is done sending, and expects the answer.
 func halfCloseRoundTrip(t *testing.T) {
 	t.Helper()
 	conn := dialDestination(t, testDestinationHalfClose)
@@ -111,16 +96,14 @@ func halfCloseRoundTrip(t *testing.T) {
 	}
 }
 
-// TestE2EDialerFails checks that a flow whose destination cannot be reached is
-// closed, and that the proxy keeps serving the others.
+// TestE2EDialerFails checks that a flow whose destination cannot be reached is closed, and that the proxy keeps serving the others.
 func TestE2EDialerFails(t *testing.T) {
 	requirePrivileges(t)
 
 	fwd := startForwarder(t)
 	runTProxy(t, testOptions{Dialer: fwd})
 
-	// The handler resets the client once the dial fails, which may reach the
-	// client before its own connect returns.
+	// The handler resets the client once the dial fails, which may reach the client before its own connect returns.
 	conn, err := net.DialTimeout("tcp", testDestinationRefused, 10*time.Second)
 	switch {
 	case err == nil:
@@ -141,15 +124,11 @@ func TestE2EDialerFails(t *testing.T) {
 	expectDestination(t, fwd.destinations, testDestinationAddr)
 }
 
-// TestE2ENotRedirected checks that a connection that was made to the
-// transparent proxy itself, instead of being redirected to it, is refused. It
-// has no original destination, forwarding it would connect the proxy to itself
-// over and over.
+// TestE2ENotRedirected checks that a connection that was made to the transparent proxy itself, instead of being redirected to it, is refused. It has no original destination, forwarding it would connect the proxy to itself over and over.
 func TestE2ENotRedirected(t *testing.T) {
 	requirePrivileges(t)
 
-	// The port has to be known to connect to it, the address is the one the
-	// platform listens on.
+	// The port has to be known to connect to it, the address is the one the platform listens on.
 	host, _, err := net.SplitHostPort(redirect.ListenAddr)
 	if err != nil {
 		t.Fatalf("SplitHostPort: %v", err)
@@ -182,8 +161,7 @@ func TestE2ENotRedirected(t *testing.T) {
 	expectDestination(t, fwd.destinations, testDestinationAddr)
 }
 
-// TestE2EConcurrent opens several redirected connections at once, every one to
-// a different port, and checks that no connection loses its destination.
+// TestE2EConcurrent opens several redirected connections at once, every one to a different port, and checks that no connection loses its destination.
 func TestE2EConcurrent(t *testing.T) {
 	requirePrivileges(t)
 
@@ -230,9 +208,7 @@ func TestE2EConcurrent(t *testing.T) {
 	}
 }
 
-// TestE2EUDP sends a redirected datagram through the UDP relay and checks that
-// the Dialer is asked for the address the client wanted to reach and that the
-// answer finds its way back.
+// TestE2EUDP sends a redirected datagram through the UDP relay and checks that the Dialer is asked for the address the client wanted to reach and that the answer finds its way back.
 func TestE2EUDP(t *testing.T) {
 	requirePrivileges(t)
 	requireUDPSupport(t)
@@ -246,8 +222,7 @@ func TestE2EUDP(t *testing.T) {
 	}
 	expectDestination(t, fwd.destinations, testDestinationUDP)
 
-	// A datagram that does not fit into one packet of the network. It is
-	// redirected before it would be split up, and reaches the relay whole.
+	// A datagram that does not fit into one packet of the network. It is redirected before it would be split up, and reaches the relay whole.
 	large := bytes.Repeat([]byte("0123456789abcdef"), 250) // 4000 bytes
 	if answer := roundTripUDP(t, testDestinationUDP, large); !bytes.Equal(answer, large) {
 		t.Fatalf("the answer to the large datagram has %d bytes, want the %d that were sent", len(answer), len(large))
@@ -255,9 +230,7 @@ func TestE2EUDP(t *testing.T) {
 	expectDestination(t, fwd.destinations, testDestinationUDP)
 }
 
-// TestE2EUDPBypassPort checks that the ports the machine needs to find its way
-// around the local network are left alone, nothing answers the datagram
-// because it is not redirected.
+// TestE2EUDPBypassPort checks that the ports the machine needs to find its way around the local network are left alone, nothing answers the datagram because it is not redirected.
 func TestE2EUDPBypassPort(t *testing.T) {
 	requirePrivileges(t)
 	requireUDPSupport(t)
@@ -276,11 +249,7 @@ func TestE2EUDPBypassPort(t *testing.T) {
 	expectNoDestination(t, fwd.destinations, 2*time.Second)
 }
 
-// TestE2EUDPSeveralDestinations checks a socket that talks to several
-// destinations at once, which only a UDP socket does: a STUN client asks two
-// ports of its server, a resolver asks two servers. Every answer has to come
-// from the address its datagram was sent to, and every destination is a flow
-// of its own for the Dialer.
+// TestE2EUDPSeveralDestinations checks a socket that talks to several destinations at once, which only a UDP socket does: a STUN client asks two ports of its server, a resolver asks two servers. Every answer has to come from the address its datagram was sent to, and every destination is a flow of its own for the Dialer.
 func TestE2EUDPSeveralDestinations(t *testing.T) {
 	requirePrivileges(t)
 	requireUDPSupport(t)
@@ -289,8 +258,7 @@ func TestE2EUDPSeveralDestinations(t *testing.T) {
 		otherPort    = "1.2.3.4:9054"
 		otherAddress = "1.2.3.5:9053"
 	)
-	// The address next to the test destination is redirected as well, the
-	// last route is the one that would leave it alone.
+	// The address next to the test destination is redirected as well, the last route is the one that would leave it alone.
 	routes := bypassAllExcept(t, testDestination)
 	fwd := startForwarder(t)
 	runTProxy(t, testOptions{Dialer: fwd, UDP: true, Verbose: true, Bypass: routes[:len(routes)-1]})
@@ -302,8 +270,7 @@ func TestE2EUDPSeveralDestinations(t *testing.T) {
 	}
 
 	exchange("first", testDestinationUDP)
-	// The first flow is still open when the socket turns to the others, they
-	// share the port of the client, and the address or the port they go to.
+	// The first flow is still open when the socket turns to the others, they share the port of the client, and the address or the port they go to.
 	exchange("other port", otherPort)
 	exchange("other address", otherAddress)
 	exchange("all at once", testDestinationUDP, otherPort, otherAddress)
@@ -330,8 +297,7 @@ func TestE2EUDPSeveralDestinations(t *testing.T) {
 	}
 
 	if t.Failed() && runtime.GOOS == "darwin" {
-		// What the packet filter made of the flows, a flow it could not keep
-		// track of is counted as state-insert.
+		// What the packet filter made of the flows, a flow it could not keep track of is counted as state-insert.
 		for _, args := range [][]string{{"-v", "-s", "states"}, {"-s", "info"}} {
 			out, _ := exec.Command("pfctl", args...).CombinedOutput()
 			t.Logf("pfctl %s:\n%s", strings.Join(args, " "), out)
@@ -350,10 +316,7 @@ func listenClientUDP(t *testing.T) *net.UDPConn {
 	return socket
 }
 
-// exchangeUDP sends a datagram from a socket to each of the destinations and
-// waits for the answers. A datagram may be lost, it is sent again like a
-// client would. The destinations of the tests echo, so the answer tells where
-// its datagram was sent, and it has to come from that address.
+// exchangeUDP sends a datagram from a socket to each of the destinations and waits for the answers. A datagram may be lost, it is sent again like a client would. The destinations of the tests echo, so the answer tells where its datagram was sent, and it has to come from that address.
 func exchangeUDP(t *testing.T, socket *net.UDPConn, round string, destinations ...string) {
 	t.Helper()
 	pending := map[string]string{}
@@ -389,8 +352,7 @@ func exchangeUDP(t *testing.T, socket *net.UDPConn, round string, destinations .
 				t.Errorf("%s: the answer %q came from %s", round, answer, from)
 				continue
 			}
-			// The answer to an earlier attempt is as good as the one to
-			// the last, and the one to an earlier round is late.
+			// The answer to an earlier attempt is as good as the one to the last, and the one to an earlier round is late.
 			if pending[from.String()] == answer {
 				delete(pending, from.String())
 			}
@@ -403,10 +365,7 @@ func exchangeUDP(t *testing.T, socket *net.UDPConn, round string, destinations .
 	}
 }
 
-// packetNetwork is the ListenConfig of the tests. Its sockets are on no
-// network at all: a destination answers what it is sent with the same
-// datagram, so it does not have to exist, and a test makes any address send to
-// a socket.
+// packetNetwork is the ListenConfig of the tests. Its sockets are on no network at all: a destination answers what it is sent with the same datagram, so it does not have to exist, and a test makes any address send to a socket.
 type packetNetwork struct {
 	mut     sync.Mutex
 	asked   []string
@@ -508,11 +467,7 @@ func (s *packetSocket) SetDeadline(t time.Time) error      { return nil }
 func (s *packetSocket) SetReadDeadline(t time.Time) error  { return nil }
 func (s *packetSocket) SetWriteDeadline(t time.Time) error { return nil }
 
-// TestE2EUDPListenConfig checks Options.ListenConfig: whatever a socket of the
-// machine sends leaves through one socket of the ListenConfig, to every
-// destination, and the next socket of the machine gets another one. What such
-// a socket receives reaches the client from the address that sent it, unless
-// the client never sent there.
+// TestE2EUDPListenConfig checks Options.ListenConfig: whatever a socket of the machine sends leaves through one socket of the ListenConfig, to every destination, and the next socket of the machine gets another one. What such a socket receives reaches the client from the address that sent it, unless the client never sent there.
 func TestE2EUDPListenConfig(t *testing.T) {
 	requirePrivileges(t)
 	requireUDPSupport(t)
@@ -556,9 +511,7 @@ func TestE2EUDPListenConfig(t *testing.T) {
 		t.Errorf("the socket sent to %v, want %v", got, want)
 	}
 
-	// A destination sends on its own, and so does an address the client never
-	// sent to. The second one has nothing to carry it back and is dropped,
-	// the datagrams are relayed in the order the socket received them.
+	// A destination sends on its own, and so does an address the client never sent to. The second one has nothing to carry it back and is dropped, the datagrams are relayed in the order the socket received them.
 	udpAddr := func(address string) *net.UDPAddr {
 		addr, err := net.ResolveUDPAddr("udp4", address)
 		if err != nil {
@@ -618,34 +571,26 @@ func TestE2EUDPListenConfig(t *testing.T) {
 	}
 }
 
-// requireUDPSupport skips the test where the UDP traffic cannot be redirected.
-// Only Linux may say so: the kernel has to tell where a redirected datagram was
-// meant to go, and the module that does is not part of every kernel. The
-// proxy is asked, by a call that is done before it starts.
+// requireUDPSupport skips the test where the UDP traffic cannot be redirected. Only Linux may say so: the kernel has to tell where a redirected datagram was meant to go, and the module that does is not part of every kernel. The proxy is asked, by a call that is done before it starts.
 func requireUDPSupport(t *testing.T) {
 	t.Helper()
 	if runtime.GOOS != "linux" {
 		return
 	}
-	pc, err := net.ListenPacket("udp", tproxy.ListenAddr)
-	if err != nil {
-		t.Fatalf("failed to listen for UDP on %s: %v", tproxy.ListenAddr, err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	err = (testOptions{Bypass: bypassAllExcept(t, testDestination)}).servePacket(ctx, pc)
-	if errors.Is(err, errors.ErrUnsupported) {
+	c, err := (testOptions{UDP: true, Bypass: bypassAllExcept(t, testDestination)}).open(context.Background())
+	if errors.Is(err, tproxy.ErrUnsupported) {
 		t.Skipf("skipping, %v", err)
 	}
 	if err != nil {
-		t.Fatalf("ServePacket: %v", err)
+		t.Fatalf("Open: %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 	requireSystemRestored(t)
 }
 
-// roundTripUDP sends a datagram to an address that only answers when the
-// redirection is active and returns the answer. A datagram may be lost, it is
-// retried like a client would.
+// roundTripUDP sends a datagram to an address that only answers when the redirection is active and returns the answer. A datagram may be lost, it is retried like a client would.
 func roundTripUDP(t *testing.T, address string, payload []byte) []byte {
 	t.Helper()
 	conn, err := net.Dial("udp", address)
@@ -673,10 +618,7 @@ func roundTripUDP(t *testing.T, address string, payload []byte) []byte {
 	return nil
 }
 
-// TestE2EDNSDirect runs the DNS handler without a Dialer, a redirected UDP
-// query is answered as a mirror of the DNS server, a fake on the loopback
-// interface, which the handler asks over TCP through the bypass dialer of the
-// direct mode.
+// TestE2EDNSDirect runs the DNS handler without a Dialer, a redirected UDP query is answered as a mirror of the DNS server, a fake on the loopback interface, which the handler asks over TCP through the bypass dialer of the direct mode.
 func TestE2EDNSDirect(t *testing.T) {
 	requirePrivileges(t)
 
@@ -686,16 +628,12 @@ func TestE2EDNSDirect(t *testing.T) {
 	expectDNSAnswer(t, "direct.example.")
 }
 
-// TestE2EDNSOverDialer runs the DNS handler with a Dialer, a redirected UDP
-// query is asked over TCP through it. The Dialer of the tests connects the
-// queries to the fake DNS server, and has to be asked for the server of the
-// options.
+// TestE2EDNSOverDialer runs the DNS handler with a Dialer, a redirected UDP query is asked over TCP through it. The Dialer of the tests connects the queries to the fake DNS server, and has to be asked for the server of the options.
 func TestE2EDNSOverDialer(t *testing.T) {
 	requirePrivileges(t)
 
 	fwd := startForwarder(t)
-	// The address is never really dialed, the fake DNS server of the
-	// forwarder answers.
+	// The address is never really dialed, the fake DNS server of the forwarder answers.
 	const dnsUpstream = "127.0.0.1:15353"
 	runTProxy(t, testOptions{Dialer: fwd, DNS: dnsUpstream})
 
@@ -703,10 +641,7 @@ func TestE2EDNSOverDialer(t *testing.T) {
 	expectDestination(t, fwd.destinations, dnsUpstream)
 }
 
-// TestE2EDNSToUpstreamServer checks that a query a client sends to the DNS
-// server of the handler itself is answered like the query to any other
-// server, a machine is often configured with the very server its proxy asks.
-// Only the queries of the handler leave untouched.
+// TestE2EDNSToUpstreamServer checks that a query a client sends to the DNS server of the handler itself is answered like the query to any other server, a machine is often configured with the very server its proxy asks. Only the queries of the handler leave untouched.
 func TestE2EDNSToUpstreamServer(t *testing.T) {
 	requirePrivileges(t)
 
@@ -716,8 +651,7 @@ func TestE2EDNSToUpstreamServer(t *testing.T) {
 	expectDNSAnswer(t, "upstream.example.")
 	expectDestination(t, fwd.destinations, testDestinationDNS)
 
-	// The server is not left out of the TCP redirection either, a query over
-	// TCP is answered by the handler as well.
+	// The server is not left out of the TCP redirection either, a query over TCP is answered by the handler as well.
 	conn := dialDestination(t, testDestinationDNS)
 	conn.SetDeadline(time.Now().Add(10 * time.Second))
 	if err := writeDNSMessage(conn, dnsQuery(t, "upstream-tcp.example.")); err != nil {
@@ -732,11 +666,7 @@ func TestE2EDNSToUpstreamServer(t *testing.T) {
 	}
 }
 
-// TestE2EBypassSockets checks that the sockets of the bypass package are left
-// alone by the redirection, a connection, a connected packet socket and an
-// unconnected one. Nothing answers what they send to the test destination,
-// what matters is that it never reaches the proxy. The packet sockets use the
-// DNS port, the one UDP port every platform redirects.
+// TestE2EBypassSockets checks that the sockets of the bypass package are left alone by the redirection, a connection, a connected packet socket and an unconnected one. Nothing answers what they send to the test destination, what matters is that it never reaches the proxy. The packet sockets use the DNS port, the one UDP port every platform redirects.
 func TestE2EBypassSockets(t *testing.T) {
 	requirePrivileges(t)
 
@@ -782,9 +712,7 @@ func TestE2EBypassSockets(t *testing.T) {
 	expectDestination(t, fwd.destinations, testDestinationAddr)
 }
 
-// TestE2EBypass checks that the traffic to a bypassed address, the loopback
-// interface in this case, and the IPv6 traffic of the machine are left alone
-// while everything else is redirected.
+// TestE2EBypass checks that the traffic to a bypassed address, the loopback interface in this case, and the IPv6 traffic of the machine are left alone while everything else is redirected.
 func TestE2EBypass(t *testing.T) {
 	requirePrivileges(t)
 
@@ -814,27 +742,21 @@ func TestE2EBypass(t *testing.T) {
 
 	expectNoDestination(t, fwd.destinations, 0)
 
-	// The redirection was active the whole time, a redirected connection still
-	// arrives at the proxy.
+	// The redirection was active the whole time, a redirected connection still arrives at the proxy.
 	redirected := dialDestination(t, testDestinationAddr)
 	roundTrip(t, redirected, []byte("hello-redirected"))
 	expectDestination(t, fwd.destinations, testDestinationAddr)
 }
 
-// TestE2EManyBypassNetworks runs with a list of bypassed networks that cannot
-// be merged into a few, hundreds of single addresses with a gap between each of
-// them. A backend that keeps the networks in a structure of a limited size has
-// to cope with it, the filter of WinDivert for one.
+// TestE2EManyBypassNetworks runs with a list of bypassed networks that cannot be merged into a few, hundreds of single addresses with a gap between each of them. A backend that keeps the networks in a structure of a limited size has to cope with it, the filter of WinDivert for one.
 func TestE2EManyBypassNetworks(t *testing.T) {
 	requirePrivileges(t)
 
-	// Everything outside of 1.2.0.0/22 is bypassed, and every odd address
-	// inside of it. The even ones are redirected, the test destination is one
-	// of them, nothing of the machine talks to the others.
+	// Everything outside of 1.2.0.0/22 is bypassed, and every odd address inside of it. The even ones are redirected, the test destination is one of them, nothing of the machine talks to the others.
 	block := net.IPv4(1, 2, 0, 0).To4()
 	networks := bypassAllExcept(t, block.String())[:22]
 	for i := 1; i < 1024; i += 2 {
-		networks = append(networks, fmt.Sprintf("1.2.%d.%d/32", i/256, i%256))
+		networks = append(networks, netip.PrefixFrom(netip.AddrFrom4([4]byte{1, 2, byte(i / 256), byte(i % 256)}), 32))
 	}
 
 	fwd := startForwarder(t)
@@ -844,8 +766,7 @@ func TestE2EManyBypassNetworks(t *testing.T) {
 	roundTrip(t, conn, []byte("hello-tproxy"))
 	expectDestination(t, fwd.destinations, testDestinationAddr)
 
-	// The neighbor of the test destination is one of the bypassed addresses,
-	// nothing listens there and the proxy must not answer in its place.
+	// The neighbor of the test destination is one of the bypassed addresses, nothing listens there and the proxy must not answer in its place.
 	if bypassed, err := net.DialTimeout("tcp", "1.2.3.5:8080", 2*time.Second); err == nil {
 		bypassed.Close()
 		t.Error("the connection to a bypassed address was answered")
@@ -853,229 +774,68 @@ func TestE2EManyBypassNetworks(t *testing.T) {
 	expectNoDestination(t, fwd.destinations, 0)
 }
 
-// TestE2EServe checks Serve, the proxy on a listener of the caller. The
-// listener keeps track of its connections by wrapping them, the way the
-// programs that open their listeners themselves do, the proxy has to look
-// through the wrapper for the destination a client asked for.
-func TestE2EServe(t *testing.T) {
+// TestE2EServeClosed checks that Serve takes the rules down and returns an error that wraps net.ErrClosed when its Capture is closed under it.
+func TestE2EServeClosed(t *testing.T) {
 	requirePrivileges(t)
 
-	inner, err := net.Listen("tcp", tproxy.ListenAddr)
-	if err != nil {
-		t.Fatalf("failed to listen on %s: %v", tproxy.ListenAddr, err)
-	}
-	ln := &trackingListener{Listener: inner}
-
-	fwd := startForwarder(t)
-	stop := startTProxy(t, testOptions{Dialer: fwd, Verbose: true}, func(ctx context.Context, opts testOptions) error {
-		return opts.serveListener(ctx, ln)
-	})
-	requireRedirectionInstalled(t)
-
-	conn := dialDestination(t, testDestinationAddr)
-	roundTrip(t, conn, []byte("hello-serve"))
-	expectDestination(t, fwd.destinations, testDestinationAddr)
-	roundTrip(t, conn, bytes.Repeat([]byte("0123456789abcdef"), 16*1024)) // 256 KiB
-
-	halfCloseRoundTrip(t)
-	expectDestination(t, fwd.destinations, testDestinationHalfClose)
-
-	if got := ln.accepted.Load(); got < 2 {
-		t.Fatalf("the listener of the caller accepted %d connections, want the 2 of the test at least", got)
-	}
-
-	// Serve is done with the listener when it returns, and has closed it.
-	stop()
-	if conn, err := inner.Accept(); err == nil {
-		conn.Close()
-		t.Fatal("the listener is still open after Serve returned")
-	} else if !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("Accept: %v, want net.ErrClosed", err)
-	}
-}
-
-// TestE2EServeClosedListener checks that Serve takes the rules down when the
-// listener is closed under it. The traffic of the machine would be sent to a
-// port nothing listens on otherwise.
-func TestE2EServeClosedListener(t *testing.T) {
-	requirePrivileges(t)
-
-	ln, err := net.Listen("tcp", tproxy.ListenAddr)
-	if err != nil {
-		t.Fatalf("failed to listen on %s: %v", tproxy.ListenAddr, err)
-	}
-
-	watcher := &logWatcher{t: t, marker: "all traffic is redirected to", ready: make(chan struct{})}
+	watcher := &logWatcher{t: t, marker: redirectedMarker, ready: make(chan struct{})}
 	opts := testOptions{
 		Logger: log.New(watcher, "[e2e] ", log.LstdFlags),
 		Bypass: bypassAllExcept(t, testDestination),
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- opts.serveListener(ctx, ln) }()
+	c, err := opts.open(context.Background())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
 	// Whatever happens, the rules do not outlive the test.
-	finished := false
-	t.Cleanup(func() {
-		cancel()
-		if !finished {
-			<-done
-		}
-		watcher.mute()
-	})
+	defer c.Close()
+	requireRedirectionInstalled(t)
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- opts.serve(ctx, c) }()
+	defer watcher.mute()
 	select {
 	case <-watcher.ready:
 	case err := <-done:
-		finished = true
-		t.Fatalf("Serve returned before the redirection was installed: %v", err)
+		t.Fatalf("Serve returned before it served: %v", err)
 	case <-time.After(30 * time.Second):
-		t.Fatal("the redirection was not installed in time")
+		t.Fatal("Serve did not start in time")
 	}
 
-	ln.Close()
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 	select {
 	case err := <-done:
-		finished = true
 		if !errors.Is(err, net.ErrClosed) {
 			t.Fatalf("Serve returned %v, want an error that wraps net.ErrClosed", err)
 		}
 		t.Logf("Serve: %v", err)
 	case <-time.After(30 * time.Second):
-		t.Fatal("Serve kept running without its listener")
+		t.Fatal("Serve kept running without its Capture")
 	}
 	requireSystemRestored(t)
 }
 
-// TestE2EServeErrors checks the listeners Serve cannot work with, it has to say
-// so, close them and leave the system the way it was.
-func TestE2EServeErrors(t *testing.T) {
+// TestE2EOpenTwice checks that a second Capture cannot open while one is, and that the first one keeps the machine's traffic.
+func TestE2EOpenTwice(t *testing.T) {
 	requirePrivileges(t)
 
-	// The redirected traffic never reaches a listener on this address.
-	t.Run("unreachable listener", func(t *testing.T) {
-		ln := &fakeListener{addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 1}, closed: make(chan struct{})}
-		if runtime.GOOS != "windows" {
-			ln.addr = &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1).To4(), Port: 1}
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-
-		err := (testOptions{Logger: testLogger(t)}).serveListener(ctx, ln)
-		if err == nil {
-			t.Fatal("Serve should fail")
-		}
-		t.Logf("Serve: %v", err)
-		select {
-		case <-ln.closed:
-		default:
-			t.Fatal("Serve left the listener open")
-		}
-		requireSystemRestored(t)
-	})
-
-	// The connections of this listener keep the TCP connection to themselves,
-	// none of them can be forwarded. The first one ends Serve, a connection
-	// that was not redirected does as well.
-	t.Run("opaque connections", func(t *testing.T) {
-		inner, err := net.Listen("tcp", tproxy.ListenAddr)
-		if err != nil {
-			t.Fatalf("failed to listen on %s: %v", tproxy.ListenAddr, err)
-		}
-		ln := &trackingListener{Listener: inner, opaque: true}
-
-		watcher := &logWatcher{t: t, marker: "all traffic is redirected to", ready: make(chan struct{})}
-		opts := testOptions{
-			Logger: log.New(watcher, "[e2e] ", log.LstdFlags),
-			Bypass: bypassAllExcept(t, testDestination),
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		done := make(chan error, 1)
-		go func() { done <- opts.serveListener(ctx, ln) }()
-		defer watcher.mute()
-
-		select {
-		case <-watcher.ready:
-		case err := <-done:
-			t.Fatalf("Serve returned before the redirection was installed: %v", err)
-		}
-
-		host, _, err := net.SplitHostPort(tproxy.ListenAddr)
-		if err != nil {
-			t.Fatalf("SplitHostPort: %v", err)
-		}
-		if ip := net.ParseIP(host); ip == nil || ip.IsUnspecified() {
-			host = "127.0.0.1"
-		}
-		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(portOf(t, inner.Addr()))), 10*time.Second)
-		if err != nil {
-			t.Fatalf("failed to connect to the listener: %v", err)
-		}
-		defer conn.Close()
-
-		err = <-done
-		if err == nil || ctx.Err() != nil {
-			t.Fatalf("Serve returned %v, want it to say what the listener accepted", err)
-		}
-		t.Logf("Serve: %v", err)
-		requireSystemRestored(t)
-	})
-}
-
-// trackingListener is a listener of a program that keeps track of the
-// connections it accepts, it wraps every one of them.
-type trackingListener struct {
-	net.Listener
-	// opaque connections do not hand out the TCP connection they wrap.
-	opaque   bool
-	accepted atomic.Int64
-}
-
-func (l *trackingListener) Accept() (net.Conn, error) {
-	conn, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
+	fwd := startForwarder(t)
+	runTProxy(t, testOptions{Dialer: fwd})
+	if c, err := (testOptions{Bypass: bypassAllExcept(t, testDestination)}).open(context.Background()); err == nil {
+		c.Close()
+		t.Fatal("a second Capture opened while the first one is open")
+	} else {
+		t.Logf("Open: %v", err)
 	}
-	l.accepted.Add(1)
-	if l.opaque {
-		return opaqueConn{conn}, nil
-	}
-	return &trackedConn{Conn: conn}, nil
+	roundTrip(t, dialDestination(t, testDestinationAddr), []byte("hello-first"))
+	expectDestination(t, fwd.destinations, testDestinationAddr)
 }
 
-// trackedConn only has the methods of net.Conn, and hands out what it wraps the
-// way tls.Conn does.
-type trackedConn struct {
-	net.Conn
-}
-
-func (c *trackedConn) NetConn() net.Conn { return c.Conn }
-
-type opaqueConn struct {
-	net.Conn
-}
-
-// fakeListener has an address and nothing else, Accept waits for Close.
-type fakeListener struct {
-	addr   net.Addr
-	closed chan struct{}
-	once   sync.Once
-}
-
-func (l *fakeListener) Accept() (net.Conn, error) {
-	<-l.closed
-	return nil, net.ErrClosed
-}
-
-func (l *fakeListener) Close() error {
-	l.once.Do(func() { close(l.closed) })
-	return nil
-}
-
-func (l *fakeListener) Addr() net.Addr { return l.addr }
-
-// TestE2EClean simulates a run that did not shut down cleanly, the rules are
-// installed and never removed, and checks that Clean removes them.
+// TestE2EClean simulates a run that did not shut down cleanly, the rules are installed and never removed, and checks that Clean removes them.
 func TestE2EClean(t *testing.T) {
 	requirePrivileges(t)
 
@@ -1085,33 +845,35 @@ func TestE2EClean(t *testing.T) {
 	}
 	defer ln.Close()
 
-	r, err := redirect.New("", bypassAllExcept(t, testDestination), nil)
+	var routes []string
+	for _, p := range bypassAllExcept(t, testDestination) {
+		routes = append(routes, p.String())
+	}
+	r, err := redirect.New("", routes, nil)
 	if err != nil {
 		t.Fatalf("redirect.New: %v", err)
 	}
 	if err := r.Redirect(redirect.Ports{TCP: portOf(t, ln.Addr())}); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
-	// Clean cannot give back the reference on pf another process took, the
-	// leftover redirector returns its own at the end of the test.
+	// Clean cannot give back the reference on pf another process took, the leftover redirector returns its own at the end of the test.
 	t.Cleanup(func() { _ = r.Close() })
 
 	requireRedirectionInstalled(t)
 
-	opts := tproxy.Options{Logger: testLogger(t)}
-	if err := tproxy.Clean(opts); err != nil {
+	var cfg tproxy.Config
+	if err := tproxy.Clean(cfg); err != nil {
 		t.Fatalf("Clean: %v", err)
 	}
 	requireSystemRestored(t)
 
 	// Clean without leftovers is fine too, it is idempotent.
-	if err := tproxy.Clean(opts); err != nil {
+	if err := tproxy.Clean(cfg); err != nil {
 		t.Fatalf("Clean without leftovers: %v", err)
 	}
 }
 
-// TestE2ERunErrors checks that Run fails on invalid options and leaves the
-// system alone when it does.
+// TestE2ERunErrors checks that Open fails on invalid options and leaves the system alone when it does.
 func TestE2ERunErrors(t *testing.T) {
 	requirePrivileges(t)
 
@@ -1120,8 +882,9 @@ func TestE2ERunErrors(t *testing.T) {
 		opts testOptions
 	}{
 		{"invalid listen address", testOptions{Listen: "127.0.0.1:-1"}},
+		{"unreachable listen address", testOptions{Listen: unreachableListen(), UDP: true}},
 		{"unknown backend", testOptions{Backend: "no-such-backend"}},
-		{"invalid bypass route", testOptions{Bypass: []string{"not-a-route"}}},
+		{"invalid bypass route", testOptions{Bypass: []netip.Prefix{{}}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1138,9 +901,15 @@ func TestE2ERunErrors(t *testing.T) {
 	}
 }
 
-// requirePrivileges skips the test when the rules of the system cannot be
-// changed, either because the privileges are missing or because the platform
-// support is not installed.
+// unreachableListen returns a listen address the redirected traffic does not reach.
+func unreachableListen() string {
+	if runtime.GOOS == "windows" {
+		return "127.0.0.1:0"
+	}
+	return "0.0.0.0:0"
+}
+
+// requirePrivileges skips the test when the rules of the system cannot be changed, either because the privileges are missing or because the platform support is not installed.
 func requirePrivileges(t *testing.T) {
 	t.Helper()
 	if err := redirect.CheckPrivileges(); err != nil {
@@ -1148,18 +917,13 @@ func requirePrivileges(t *testing.T) {
 	}
 }
 
-// runTProxy starts tproxy.Serve and returns once the redirection is installed.
-// Every address but the test destination is bypassed unless the test brings
-// networks of its own, the traffic of the machine keeps flowing while the test
-// runs. Stopping shuts the proxy down and fails the test when Run errors or
-// leaves rules behind, it runs at the end of the test at the latest.
+// runTProxy opens a Capture, serves it and returns once the redirection is installed. Every address but the test destination is bypassed unless the test brings networks of its own, the traffic of the machine keeps flowing while the test runs. Stopping shuts the proxy down and fails the test when Run errors or leaves rules behind, it runs at the end of the test at the latest.
 func runTProxy(t *testing.T, opts testOptions) (stop func()) {
 	t.Helper()
 	return startTProxy(t, opts, runOptions)
 }
 
-// startTProxy is runTProxy for any way of running the proxy, run is runOptions
-// or a call of tproxy.ServeListener or tproxy.ServePacket.
+// startTProxy is runTProxy for any way of running the proxy, run is runOptions or one of its own.
 func startTProxy(t *testing.T, opts testOptions, run func(context.Context, testOptions) error) (stop func()) {
 	t.Helper()
 
@@ -1178,8 +942,7 @@ func startTProxy(t *testing.T, opts testOptions, run func(context.Context, testO
 	return stop
 }
 
-// redirectedMarker is in the line a call logs once the traffic it serves is
-// redirected to it.
+// redirectedMarker is in the line a call logs once the traffic it serves is redirected to it.
 const redirectedMarker = "traffic is redirected to"
 
 // call is one call of the proxy that runs in the background of a test.
@@ -1192,9 +955,7 @@ type call struct {
 	stopped bool
 }
 
-// launchCall starts a call of the proxy without waiting for it. Every address
-// but the test destination is bypassed unless the test brings networks of its
-// own. The call is stopped at the end of the test at the latest.
+// launchCall starts a call of the proxy without waiting for it. Every address but the test destination is bypassed unless the test brings networks of its own. The call is stopped at the end of the test at the latest.
 func launchCall(t *testing.T, opts testOptions, run func(context.Context, testOptions) error) *call {
 	t.Helper()
 
@@ -1224,8 +985,7 @@ func (c *call) waitReady() {
 	}
 }
 
-// stop shuts the call down and fails the test when it returns an error, it
-// reports whether the call returned at all.
+// stop shuts the call down and fails the test when it returns an error, it reports whether the call returned at all.
 func (c *call) stop() bool {
 	c.once.Do(func() {
 		c.cancel()
@@ -1243,8 +1003,7 @@ func (c *call) stop() bool {
 	return c.stopped
 }
 
-// logWatcher forwards the log of the proxy to the test and closes ready when
-// the line that reports the redirection shows up.
+// logWatcher forwards the log of the proxy to the test and closes ready when the line that reports the redirection shows up.
 type logWatcher struct {
 	t      *testing.T
 	marker string
@@ -1263,18 +1022,15 @@ func (w *logWatcher) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// mute drops everything that is logged after the test is done with the proxy,
-// a goroutine that is still draining must not log to a finished test.
+// mute drops everything that is logged after the test is done with the proxy, a goroutine that is still draining must not log to a finished test.
 func (w *logWatcher) mute() { w.muted.Store(true) }
 
 func testLogger(t *testing.T) *log.Logger {
 	return log.New(&logWatcher{t: t}, "[e2e] ", log.LstdFlags)
 }
 
-// bypassAllExcept returns the routes that cover every IPv4 address but the
-// given one, they are the sibling network of the address at every prefix
-// length.
-func bypassAllExcept(t *testing.T, address string) []string {
+// bypassAllExcept returns the routes that cover every IPv4 address but the given one, they are the sibling network of the address at every prefix length.
+func bypassAllExcept(t *testing.T, address string) []netip.Prefix {
 	t.Helper()
 	ip := net.ParseIP(address).To4()
 	if ip == nil {
@@ -1282,32 +1038,27 @@ func bypassAllExcept(t *testing.T, address string) []string {
 	}
 
 	value := binary.BigEndian.Uint32(ip)
-	routes := make([]string, 0, 32)
+	routes := make([]netip.Prefix, 0, 32)
 	for bits := 1; bits <= 32; bits++ {
 		flipped := uint32(1) << (32 - bits)
-		network := make(net.IP, net.IPv4len)
-		binary.BigEndian.PutUint32(network, (value^flipped)&^(flipped-1))
-		routes = append(routes, fmt.Sprintf("%s/%d", network, bits))
+		var network [4]byte
+		binary.BigEndian.PutUint32(network[:], (value^flipped)&^(flipped-1))
+		routes = append(routes, netip.PrefixFrom(netip.AddrFrom4(network), bits))
 	}
 	return routes
 }
 
-// forwarder is the Dialer of the tests. It records the destination of every
-// flow and connects the flow to a server on the loopback interface instead, an
-// echo for most of them, so the destination does not have to exist.
+// forwarder is the Dialer of the tests. It records the destination of every flow and connects the flow to a server on the loopback interface instead, an echo for most of them, so the destination does not have to exist.
 type forwarder struct {
 	destinations chan string
-	// dns is the fake DNS server the connections to port 53, and to the port
-	// 15353 the tests give the DNS handler, are connected to.
+	// dns is the fake DNS server the connections to port 53, and to the port 15353 the tests give the DNS handler, are connected to.
 	dns        string
 	echo       string
 	halfClose  string
 	packetEcho string
 }
 
-// startForwarder starts the servers the flows are connected to. They are on
-// the loopback interface, which is in the reserved ranges, so an ordinary
-// socket reaches them while everything else is redirected.
+// startForwarder starts the servers the flows are connected to. They are on the loopback interface, which is in the reserved ranges, so an ordinary socket reaches them while everything else is redirected.
 func startForwarder(t *testing.T) *forwarder {
 	t.Helper()
 
@@ -1322,8 +1073,7 @@ func startForwarder(t *testing.T) *forwarder {
 			if err != nil {
 				return
 			}
-			// This server answers once the client is done sending, the proxy has
-			// to pass the end of the request on to get an answer at all.
+			// This server answers once the client is done sending, the proxy has to pass the end of the request on to get an answer at all.
 			go func() {
 				defer conn.Close()
 				conn.SetDeadline(time.Now().Add(time.Minute))
@@ -1380,8 +1130,7 @@ func (f *forwarder) DialContext(ctx context.Context, network, address string) (n
 	return dialer.DialContext(ctx, network, target)
 }
 
-// queryDNS sends a UDP query to the redirected DNS destination and returns the
-// answer. A datagram may be lost, the query is retried like a resolver would.
+// queryDNS sends a UDP query to the redirected DNS destination and returns the answer. A datagram may be lost, the query is retried like a resolver would.
 func queryDNS(t *testing.T, query []byte) []byte {
 	t.Helper()
 	conn, err := net.Dial("udp", testDestinationDNS)
@@ -1434,8 +1183,7 @@ func serveEcho(ln net.Listener) {
 	}
 }
 
-// dialDestination connects to an address that only answers when the
-// redirection is active, nothing listens on it for real.
+// dialDestination connects to an address that only answers when the redirection is active, nothing listens on it for real.
 func dialDestination(t *testing.T, address string) net.Conn {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", address, 10*time.Second)
@@ -1453,8 +1201,7 @@ func roundTrip(t *testing.T, conn net.Conn, payload []byte) {
 	}
 }
 
-// echo writes the payload and expects to read it back. The write runs
-// concurrently, a payload may be larger than the buffers of the path.
+// echo writes the payload and expects to read it back. The write runs concurrently, a payload may be larger than the buffers of the path.
 func echo(conn net.Conn, payload []byte) error {
 	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
 		return err
@@ -1490,16 +1237,14 @@ func expectDestination(t *testing.T, destinations <-chan string, want string) {
 	}
 }
 
-// expectNoDestination fails the test when the dialer is asked for a destination
-// before the time is up, zero only looks at what it was asked for already.
+// expectNoDestination fails the test when the dialer is asked for a destination before the time is up, zero only looks at what it was asked for already.
 func expectNoDestination(t *testing.T, destinations <-chan string, wait time.Duration) {
 	t.Helper()
 	var timeout <-chan time.Time
 	if wait > 0 {
 		timeout = time.After(wait)
 	} else {
-		// Nothing to wait for, a channel that is closed is ready at once, and
-		// the destination is looked at first.
+		// Nothing to wait for, a channel that is closed is ready at once, and the destination is looked at first.
 		select {
 		case dst := <-destinations:
 			t.Fatalf("the flow to %s was redirected to the proxy", dst)
@@ -1528,9 +1273,7 @@ func portOf(t *testing.T, addr net.Addr) int {
 	return tcpAddr.Port
 }
 
-// requireRedirectionInstalled fails the test when the packet filter of the
-// system shows no trace of tproxy. On Windows nothing is written to the
-// configuration of the system, there is nothing to look at.
+// requireRedirectionInstalled fails the test when the packet filter of the system shows no trace of tproxy. On Windows nothing is written to the configuration of the system, there is nothing to look at.
 func requireRedirectionInstalled(t *testing.T) {
 	t.Helper()
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
@@ -1541,8 +1284,7 @@ func requireRedirectionInstalled(t *testing.T) {
 	}
 }
 
-// requireSystemRestored fails the test when the packet filter of the system
-// still shows a trace of tproxy.
+// requireSystemRestored fails the test when the packet filter of the system still shows a trace of tproxy.
 func requireSystemRestored(t *testing.T) {
 	t.Helper()
 	if leftovers := installedRules(t); len(leftovers) != 0 {
@@ -1550,16 +1292,13 @@ func requireSystemRestored(t *testing.T) {
 	}
 }
 
-// installedRules returns the traces of tproxy in the packet filter of the
-// system.
+// installedRules returns the traces of tproxy in the packet filter of the system.
 func installedRules(t *testing.T) []string {
 	t.Helper()
 	var rules []string
 	switch runtime.GOOS {
 	case "darwin":
-		// The anchors hold the nat, rdr and route-to rules of tproxy and the
-		// rule that keeps track of the inbound flows, and the main ruleset
-		// holds the hooks of the anchors.
+		// The anchors hold the nat, rdr and route-to rules of tproxy and the rule that keeps track of the inbound flows, and the main ruleset holds the hooks of the anchors.
 		for _, args := range [][]string{
 			{"-a", "tproxy", "-s", "rules"},
 			{"-a", "tproxy", "-s", "nat"},
@@ -1579,9 +1318,7 @@ func installedRules(t *testing.T) []string {
 	return rules
 }
 
-// matchingLines returns the lines of the output of the command that contain
-// one of the markers. The command may fail, pfctl does when an anchor does not
-// exist, that counts as no rules.
+// matchingLines returns the lines of the output of the command that contain one of the markers. The command may fail, pfctl does when an anchor does not exist, that counts as no rules.
 func matchingLines(t *testing.T, cmd *exec.Cmd, markers ...string) []string {
 	t.Helper()
 	out, _ := cmd.Output()

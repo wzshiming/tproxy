@@ -4,8 +4,7 @@ import (
 	"github.com/wzshiming/tproxy/internal/redirect/pf"
 )
 
-// DefaultBackend is the backend of the platform, the rules are managed with
-// the pf(4) packet filter on macOS.
+// DefaultBackend is the backend of the platform, the rules are managed with the pf(4) packet filter on macOS.
 const DefaultBackend = "pf"
 
 func init() {

@@ -11,9 +11,7 @@ import (
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
-// TestOpenWithManyNetworks opens a handle with more bypassed networks than fit
-// into a filter of the driver, it has to open either way. The test says which
-// way it went, the limit is the one of the driver that is installed.
+// TestOpenWithManyNetworks opens a handle with more bypassed networks than fit into a filter of the driver, it has to open either way. The test says which way it went, the limit is the one of the driver that is installed.
 func TestOpenWithManyNetworks(t *testing.T) {
 	if err := CheckPrivileges(); err != nil {
 		t.Skipf("skipping, %v", err)
@@ -43,16 +41,13 @@ func TestOpenWithManyNetworks(t *testing.T) {
 	}
 }
 
-// TestRedirectReplacesTheLoop checks that a loop that runs is replaced by one
-// on a handle right below it, that the loop it replaces is stopped, and that
-// the flows that were redirected are still known afterwards.
+// TestRedirectReplacesTheLoop checks that a loop that runs is replaced by one on a handle right below it, that the loop it replaces is stopped, and that the flows that were redirected are still known afterwards.
 func TestRedirectReplacesTheLoop(t *testing.T) {
 	if err := CheckPrivileges(); err != nil {
 		t.Skipf("skipping, %v", err)
 	}
 
-	// Only the traffic to an address nothing is sent to is captured, the
-	// traffic of the machine keeps flowing while the test runs.
+	// Only the traffic to an address nothing is sent to is captured, the traffic of the machine keeps flowing while the test runs.
 	destination := net.IPv4(1, 2, 3, 4).To4()
 	w, err := New(everyNetworkBut(destination), nil)
 	if err != nil {
@@ -86,8 +81,7 @@ func TestRedirectReplacesTheLoop(t *testing.T) {
 		t.Fatalf("the flow of the first loop is %d, %v after it was replaced, want it kept", port, ok)
 	}
 
-	// No handle fits below the last one, the loop is stopped before the next
-	// one starts then.
+	// No handle fits below the last one, the loop is stopped before the next one starts then.
 	second.priority = lowestPriority
 	if err := w.Redirect(spec.Ports{UDP: 1081}); err != nil {
 		t.Fatalf("the third Redirect: %v", err)
@@ -117,8 +111,7 @@ func stopped(s *divertSession) bool {
 	return s.closed
 }
 
-// everyNetworkBut returns the networks that cover every IPv4 address but the
-// given one, the sibling network of the address at every prefix length.
+// everyNetworkBut returns the networks that cover every IPv4 address but the given one, the sibling network of the address at every prefix length.
 func everyNetworkBut(ip net.IP) []string {
 	value := binary.BigEndian.Uint32(ip)
 	networks := make([]string, 0, 32)

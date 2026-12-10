@@ -1,5 +1,4 @@
-// Package cidr normalizes and merges the IPv4 networks that the redirection
-// rules have to let through untouched.
+// Package cidr normalizes and merges the IPv4 networks that the redirection rules have to let through untouched.
 package cidr
 
 import (
@@ -8,8 +7,7 @@ import (
 	"strings"
 )
 
-// whitelist is never redirected, those ranges are not routable on the Internet.
-// https://en.wikipedia.org/wiki/Reserved_IP_addresses#Reserved_IPv4_addresses
+// whitelist is never redirected, those ranges are not routable on the Internet. https://en.wikipedia.org/wiki/Reserved_IP_addresses#Reserved_IPv4_addresses
 var whitelist = []string{
 	"0.0.0.0/8",
 	"10.0.0.0/8",
@@ -28,15 +26,12 @@ var whitelist = []string{
 	"255.255.255.255/32",
 }
 
-// Whitelist returns the reserved networks that are never redirected. The
-// result is a copy, the caller is free to append to it.
+// Whitelist returns the reserved networks that are never redirected. The result is a copy, the caller is free to append to it.
 func Whitelist() []string {
 	return append([]string(nil), whitelist...)
 }
 
-// IPv4Only drops the IPv6 networks of a list of CIDRs. Only IPv4 traffic is
-// redirected, on every platform, so an IPv6 network is never reached by a rule
-// and an exception for it would do nothing.
+// IPv4Only drops the IPv6 networks of a list of CIDRs. Only IPv4 traffic is redirected, on every platform, so an IPv6 network is never reached by a rule and an exception for it would do nothing.
 func IPv4Only(cidrs []string) []string {
 	out := make([]string, 0, len(cidrs))
 	for _, cidr := range cidrs {
@@ -48,8 +43,7 @@ func IPv4Only(cidrs []string) []string {
 	return out
 }
 
-// Normalize turns an IP or a CIDR into its canonical CIDR form, the result is
-// known to be safe to embed into a firewall rule.
+// Normalize turns an IP or a CIDR into its canonical CIDR form, the result is known to be safe to embed into a firewall rule.
 func Normalize(s string) (string, error) {
 	if _, ipNet, err := net.ParseCIDR(s); err == nil {
 		return ipNet.String(), nil

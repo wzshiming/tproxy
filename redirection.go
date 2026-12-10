@@ -3,168 +3,53 @@ package tproxy
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 
 	"github.com/wzshiming/tproxy/internal/redirect"
 )
 
-// machine is the redirection of this machine, every call shares it.
+// machine is the redirection of this machine, which every Capture goes through.
 var machine = &redirection{newRedirector: redirect.New}
 
-// redirection is the set of rules that redirects the traffic of the machine.
-// A machine has only one, so the calls that serve a part of its traffic at the
-// same time, a Serve for the connections and a ServePacket for the datagrams,
-// share it: each one adds the ports of its relays to the rules and takes them
-// out again when it stops, and the last one removes the rules.
+// redirection holds the rules that redirect the traffic of the machine: a machine has one set, so one Capture at a time holds it.
 type redirection struct {
 	// newRedirector is redirect.New, a test puts a fake in its place.
 	newRedirector func(backend string, bypassRoutes []string, bypassPorts []int) (redirect.Redirector, error)
 
 	mut sync.Mutex
-	// rules is nil while nothing is redirected.
+	// rules are the rules installed, nil while nothing is redirected.
 	rules redirect.Redirector
-	// bypass is what rules was created with, see bypassKey. Every call has to
-	// agree on it, the rules cannot leave a network alone for one relay and
-	// redirect it for another.
-	bypass string
-	// ports are the ports the rules redirect to.
-	ports   redirect.Ports
-	members map[*member]struct{}
 }
 
-// member is one call that takes part in a redirection.
-type member struct {
-	// ports are the ports the call added to the rules. A port is zero when the
-	// call has no capture of the kind, and the port of the DNS capture is zero
-	// as well when the queries are captured by an earlier call.
-	ports redirect.Ports
-
-	// lost receives the reason when the rules had to be removed under the
-	// call, see abandon. Nothing is redirected to its relays any more then.
-	lost chan error
-}
-
-// join adds the captures of a call to the rules, the first call installs them.
-// ports are the ports of the captures. It returns the rules, the captures read
-// the destination of what was redirected to them from there.
-func (m *redirection) join(opts Options, ports redirect.Ports) (redirect.Redirector, *member, error) {
+// install creates the rules of cfg and redirects the traffic of the machine to ports with them, unless rules are installed already.
+func (m *redirection) install(cfg Config, ports redirect.Ports) (redirect.Redirector, error) {
 	m.mut.Lock()
 	defer m.mut.Unlock()
-
-	bypass := bypassKey(opts)
-	first := m.rules == nil
-	if first {
-		rules, err := m.newRedirector(opts.Backend, opts.Bypass, opts.UDPBypassPorts)
-		if err != nil {
-			return nil, nil, err
-		}
-		m.rules, m.bypass, m.ports = rules, bypass, redirect.Ports{}
-		m.members = map[*member]struct{}{}
-	} else {
-		switch {
-		case m.bypass != bypass:
-			return nil, nil, errors.New("the traffic of the machine is already redirected with another bypass list, the calls that run at the same time have to be given the same Backend, Bypass and UDPBypassPorts")
-		case ports.TCP != 0 && m.ports.TCP != 0:
-			return nil, nil, errors.New("the TCP traffic of the machine is already redirected to another listener")
-		case ports.UDP != 0 && m.ports.UDP != 0:
-			return nil, nil, errors.New("the UDP traffic of the machine is already redirected to another socket")
-		}
-		if m.ports.DNS != 0 {
-			// The capture of the earlier call takes the queries already.
-			ports.DNS = 0
-		}
+	if m.rules != nil {
+		return nil, errors.New("tproxy: the traffic of the machine is already redirected by another Capture")
 	}
-
-	merged := m.ports
-	if ports.TCP != 0 {
-		merged.TCP = ports.TCP
-	}
-	if ports.UDP != 0 {
-		merged.UDP = ports.UDP
-	}
-	if ports.DNS != 0 {
-		merged.DNS = ports.DNS
-	}
-	if err := m.rules.Redirect(merged); err != nil {
-		if first {
-			// Rules may have been installed before the failure.
-			_ = m.rules.Close()
-			m.rules = nil
-			return nil, nil, err
-		}
-		// The calls that run already get the rules back they had.
-		if restoreErr := m.rules.Redirect(m.ports); restoreErr != nil {
-			m.abandon(fmt.Errorf("another call failed to add its relays to the rules, and the rules could not be put back: %w", restoreErr))
-		}
-		return nil, nil, err
-	}
-
-	m.ports = merged
-	joined := &member{ports: ports, lost: make(chan error, 1)}
-	m.members[joined] = struct{}{}
-	return m.rules, joined, nil
-}
-
-// leave takes the relays of a call out of the rules again, before the relays
-// stop. The last call removes the rules, removed reports that nothing is
-// redirected any more, and err that rules were left behind.
-func (m *redirection) leave(left *member) (removed bool, err error) {
-	m.mut.Lock()
-	defer m.mut.Unlock()
-
-	if _, ok := m.members[left]; !ok {
-		// The rules were removed under the call, it was told so.
-		return false, nil
-	}
-	delete(m.members, left)
-
-	if len(m.members) == 0 {
-		err := m.rules.Close()
-		m.rules = nil
-		return true, err
-	}
-
-	remaining := m.ports
-	if left.ports.TCP != 0 {
-		remaining.TCP = 0
-	}
-	if left.ports.UDP != 0 {
-		remaining.UDP = 0
-	}
-	if left.ports.DNS != 0 {
-		remaining.DNS = 0
-	}
-	if err := m.rules.Redirect(remaining); err != nil {
-		// The rules may still send traffic to the relays that stop now.
-		return true, m.abandon(fmt.Errorf("another call stopped, and its relays could not be taken out of the rules: %w", err))
-	}
-	m.ports = remaining
-	return false, nil
-}
-
-// abandon removes the rules under the calls that are left, when the rules can
-// no longer be made to match the relays that run. Traffic that is redirected
-// to a relay that is gone goes nowhere, so nothing is redirected instead. The
-// calls are told the reason and stop. It reports the rules it could not remove.
-func (m *redirection) abandon(reason error) error {
-	err := m.rules.Close()
+	rules, err := m.newRedirector(cfg.Backend, cfg.bypassRoutes(), cfg.UDPBypassPorts)
 	if err != nil {
-		reason = fmt.Errorf("%w, removing them failed as well: %w", reason, err)
+		return nil, fmt.Errorf("tproxy: %w", err)
 	}
-	for left := range m.members {
-		left.lost <- reason
+	if err := rules.Redirect(ports); err != nil {
+		// Rules may have been installed before the failure.
+		_ = rules.Close()
+		return nil, fmt.Errorf("tproxy: %w", err)
 	}
-	m.rules, m.members = nil, nil
-	return err
+	m.rules = rules
+	return rules, nil
 }
 
-// bypassKey identifies what a call wants to keep out of the redirection, two
-// calls with the same key are served by the same rules.
-func bypassKey(opts Options) string {
-	routes := slices.Clone(opts.Bypass)
-	slices.Sort(routes)
-	ports := slices.Clone(opts.UDPBypassPorts)
-	slices.Sort(ports)
-	return fmt.Sprintf("%q %q %d", redirect.Name(opts.Backend), slices.Compact(routes), slices.Compact(ports))
+// remove removes rules, which install returned, and lets another Capture install its own.
+func (m *redirection) remove(rules redirect.Redirector) error {
+	m.mut.Lock()
+	defer m.mut.Unlock()
+	if m.rules == rules {
+		m.rules = nil
+	}
+	if err := rules.Close(); err != nil {
+		return fmt.Errorf("tproxy: %w", err)
+	}
+	return nil
 }

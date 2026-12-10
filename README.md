@@ -1,6 +1,6 @@
 # tproxy
 
-Captures the whole machine's traffic with the system packet filter and serves it flow by flow, like [wzshiming/tun](https://github.com/wzshiming/tun) does with a TUN device. Stopping it restores the system.
+Captures a machine's IPv4 traffic with the system packet filter for your program to serve flow by flow. Stopping it restores the system.
 
 It has two pluggable sides:
 
@@ -54,20 +54,22 @@ m.Handle("udp", ":53", queries)
 m.Handle("tcp", ":53", queries)
 go (&dns.Handler{Dialer: dialer, Upstreams: []string{"8.8.8.8:53"}}).Serve(queries)
 
-err := tproxy.Serve(ctx, flowlog.Handler(m, nil), tproxy.Options{UDP: true})
+c, err := tproxy.Open(ctx, tproxy.Config{UDP: true})
+if err != nil {
+	return err
+}
+err = tproxy.Serve(ctx, c, flowlog.Handler(m, nil), tproxy.Options{})
 ```
 
 - A `"tcp"` flow is an established connection: `Accept` returns it, `Reject` resets it.
 - A `"udp"` flow is everything one client socket sends: its conn is a `net.PacketConn` whose `ReadFrom` returns each datagram with its destination, and whose `WriteTo` answers from a destination the client sent to.
 - The sockets a handler opens must stay out of the capture: open them with `bypass.NewDialer()` and `bypass.NewListenConfig()`.
-- `tproxy.ServeListener` and `tproxy.ServePacket` capture onto a listener or packet socket you opened on `tproxy.ListenAddr`. Run both at once to split TCP and UDP; they share one set of rules.
-
-The handler packages (`flow`, `flow/flowlog`, `handler/tcp`, `handler/udp`, `handler/dns`) match those of wzshiming/tun.
+- `tproxy.Open` installs the rules a `tproxy.Config` describes and returns a `*tproxy.Capture`; `tproxy.Serve` serves it: it always closes it, removing the rules, waits for every handler, and returns `ctx.Err()` once `ctx` ends. A nil handler refuses every flow.
+- One `Capture` is open at a time; `Capture.Close` removes its rules without `Serve`.
 
 ## Limitations
 
 - A killed process leaves its rules behind and every connection is refused until `tproxy -clean` or the next run. Stop it with Ctrl-C, `SIGTERM` or `SIGHUP`.
-- One instance at a time.
 - A UDP socket only hears back from addresses it sent to, as behind a port-restricted NAT.
 - Without `nf_conntrack_netlink` on Linux, `-udp` fails and a captured DNS query's server is unknown, so only `-dns` servers can answer it.
 

@@ -13,21 +13,17 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// divertSession is a single run of the reflection loop, it owns the WinDivert
-// handle that feeds it.
+// divertSession is a single run of the reflection loop, it owns the WinDivert handle that feeds it.
 type divertSession struct {
 	handle *windivert.Handle
-	// priority is the priority of the handle, the loop that replaces this one
-	// starts right below it, see Redirector.Redirect.
+	// priority is the priority of the handle, the loop that replaces this one starts right below it, see Redirector.Redirect.
 	priority int16
 
 	snetPort uint16
 	udpPort  uint16
 	dnsPort  uint16
 
-	// bypass are the networks that are never redirected when the loop has to
-	// tell them apart itself, nil when the filter of the handle does, see
-	// Redirector.open.
+	// bypass are the networks that are never redirected when the loop has to tell them apart itself, nil when the filter of the handle does, see Redirector.open.
 	bypass []cidr.Range
 
 	wg     sync.WaitGroup
@@ -68,8 +64,7 @@ func (s *divertSession) serve() {
 			if errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) {
 				continue
 			}
-			// The handle was shut down, or it broke down, either way it has to
-			// be closed so the traffic flows again.
+			// The handle was shut down, or it broke down, either way it has to be closed so the traffic flows again.
 			s.closeHandle()
 			return
 		}
@@ -97,11 +92,7 @@ const (
 	actionDrop
 )
 
-// rewrite decides what happens to a captured packet. A packet of a flow a
-// client of this machine opened is reflected: its addresses are swapped and
-// one of its ports is replaced, so it arrives at the proxy, or back at the
-// client, with the addresses both ends expect. Everything else the filter let
-// through is left the way it is, see flowTable.
+// rewrite decides what happens to a captured packet. A packet of a flow a client of this machine opened is reflected: its addresses are swapped and one of its ports is replaced, so it arrives at the proxy, or back at the client, with the addresses both ends expect. Everything else the filter let through is left the way it is, see flowTable.
 func (s *divertSession) rewrite(packet []byte, addr *windivert.Address, now time.Time) action {
 	if len(packet) < 20 || packet[0]>>4 != 4 {
 		return actionPass
@@ -130,8 +121,7 @@ func (s *divertSession) rewrite(packet []byte, addr *windivert.Address, now time
 	}
 
 	if !addr.Outbound() {
-		// The filter only lets the datagrams in that another machine sent, to
-		// tell what this machine answers apart from what its clients start.
+		// The filter only lets the datagrams in that another machine sent, to tell what this machine answers apart from what its clients start.
 		if proto == syscall.IPPROTO_UDP && !s.bypassed(src) {
 			redirected.receive(src, srcPort, dstPort, now)
 		}
@@ -139,12 +129,10 @@ func (s *divertSession) rewrite(packet []byte, addr *windivert.Address, now time
 	}
 
 	if s.isAnswer(proto, srcPort) {
-		// An answer of the proxy, the client is waiting for it on the address
-		// it asked for in the first place.
+		// An answer of the proxy, the client is waiting for it on the address it asked for in the first place.
 		port, client, ok := redirected.answer(proto, dst, dstPort, flags, now)
 		if !ok {
-			// Nothing was redirected to this address, the connection was not
-			// opened by a client of the proxy.
+			// Nothing was redirected to this address, the connection was not opened by a client of the proxy.
 			return actionDrop
 		}
 		reflect(src, dst, addr)
@@ -158,8 +146,7 @@ func (s *divertSession) rewrite(packet []byte, addr *windivert.Address, now time
 		return actionPass
 	}
 
-	// seen is the port the relay sees the flow come from, the port of the
-	// client unless the table had to give the flow another one.
+	// seen is the port the relay sees the flow come from, the port of the client unless the table had to give the flow another one.
 	var seen uint16
 	if proto == syscall.IPPROTO_TCP && flags&(tcpSYN|tcpACK) == tcpSYN {
 		// A client opens a connection, this is where its redirection starts.
@@ -167,10 +154,7 @@ func (s *divertSession) rewrite(packet []byte, addr *windivert.Address, now time
 	} else if port, ok := redirected.forward(proto, dst, srcPort, dstPort, flags, now); ok {
 		seen = port
 	} else if proto == syscall.IPPROTO_TCP {
-		// The connection was not opened by a client while the redirection was
-		// active. The packet answers a connection another machine opened to
-		// this one, or it belongs to a connection that is older than the
-		// redirection.
+		// The connection was not opened by a client while the redirection was active. The packet answers a connection another machine opened to this one, or it belongs to a connection that is older than the redirection.
 		return actionPass
 	} else if redirected.answersReceived(dst, dstPort, srcPort, now) {
 		// The datagram answers one another machine sent first.
@@ -180,16 +164,14 @@ func (s *divertSession) rewrite(packet []byte, addr *windivert.Address, now time
 		seen = redirected.open(proto, dst, srcPort, dstPort, now)
 	}
 
-	// The destination the client asked for is kept so the proxy can read it
-	// back, only the port has to be remembered, the table does that.
+	// The destination the client asked for is kept so the proxy can read it back, only the port has to be remembered, the table does that.
 	reflect(src, dst, addr)
 	binary.BigEndian.PutUint16(header[0:2], seen)
 	binary.BigEndian.PutUint16(header[2:4], localPort)
 	return actionReflect
 }
 
-// bypassed reports whether the address is in one of the networks the loop has
-// to leave alone itself.
+// bypassed reports whether the address is in one of the networks the loop has to leave alone itself.
 func (s *divertSession) bypassed(addr []byte) bool {
 	return s.bypass != nil && cidr.Contains(s.bypass, binary.BigEndian.Uint32(addr))
 }
@@ -205,8 +187,7 @@ func (s *divertSession) isAnswer(proto uint8, srcPort uint16) bool {
 	return false
 }
 
-// localPort is the relay a packet of a client has to be reflected to, 0 when
-// the protocol is not redirected.
+// localPort is the relay a packet of a client has to be reflected to, 0 when the protocol is not redirected.
 func (s *divertSession) localPort(proto uint8, dstPort uint16) uint16 {
 	switch proto {
 	case syscall.IPPROTO_TCP:
@@ -220,8 +201,7 @@ func (s *divertSession) localPort(proto uint8, dstPort uint16) uint16 {
 	return 0
 }
 
-// reflect swaps the addresses of a packet and turns it into an inbound one, so
-// the machine receives what it was about to send.
+// reflect swaps the addresses of a packet and turns it into an inbound one, so the machine receives what it was about to send.
 func reflect(src, dst []byte, addr *windivert.Address) {
 	var tmp [net.IPv4len]byte
 	copy(tmp[:], dst)

@@ -10,9 +10,7 @@ import (
 	"github.com/wzshiming/tproxy/bypass"
 )
 
-// TestRedirect checks that a connection to an address that is not bypassed
-// ends up at the local proxy, and that the proxy can tell where the client
-// wanted to go.
+// TestRedirect checks that a connection to an address that is not bypassed ends up at the local proxy, and that the proxy can tell where the client wanted to go.
 func TestRedirect(t *testing.T) {
 	requirePrivileges(t)
 
@@ -29,8 +27,7 @@ func TestRedirect(t *testing.T) {
 		t.Fatalf("Redirect: %v", err)
 	}
 
-	// Nothing listens on this address, the connection only succeeds because it
-	// is redirected to the proxy.
+	// Nothing listens on this address, the connection only succeeds because it is redirected to the proxy.
 	conn, err := net.DialTimeout("tcp", testDestinationAddr, 10*time.Second)
 	if err != nil {
 		t.Fatalf("failed to dial %s: %v", testDestinationAddr, err)
@@ -51,8 +48,7 @@ func TestRedirect(t *testing.T) {
 	}
 }
 
-// TestBypass checks that traffic to a bypassed address, the loopback interface
-// in this case, is left alone.
+// TestBypass checks that traffic to a bypassed address, the loopback interface in this case, is left alone.
 func TestBypass(t *testing.T) {
 	requirePrivileges(t)
 
@@ -87,8 +83,7 @@ func TestBypass(t *testing.T) {
 	}
 }
 
-// TestDialerBypass checks that the traffic the proxy makes on behalf of a
-// client is not redirected to the proxy again.
+// TestDialerBypass checks that the traffic the proxy makes on behalf of a client is not redirected to the proxy again.
 func TestDialerBypass(t *testing.T) {
 	requirePrivileges(t)
 
@@ -108,8 +103,7 @@ func TestDialerBypass(t *testing.T) {
 	d := &bypass.Dialer{
 		Timeout: 5 * time.Second,
 	}
-	// Nothing listens on this address, a connection of the proxy has to fail
-	// instead of being answered by the proxy.
+	// Nothing listens on this address, a connection of the proxy has to fail instead of being answered by the proxy.
 	conn, err := d.DialContext(context.Background(), "tcp", testDestinationAddr)
 	if err == nil {
 		conn.Close()
@@ -120,8 +114,7 @@ func TestDialerBypass(t *testing.T) {
 	}
 }
 
-// TestLifecycle checks that the rules can be installed and removed again, and
-// that removing them twice is not an error.
+// TestLifecycle checks that the rules can be installed and removed again, and that removing them twice is not an error.
 func TestLifecycle(t *testing.T) {
 	requirePrivileges(t)
 

@@ -7,8 +7,7 @@ import (
 	"time"
 )
 
-// TestFlowTableTCP follows a TCP connection of a client from its first packet
-// to its end, how long it is remembered depends on how far it got.
+// TestFlowTableTCP follows a TCP connection of a client from its first packet to its end, how long it is remembered depends on how far it got.
 func TestFlowTableTCP(t *testing.T) {
 	const tcp = syscall.IPPROTO_TCP
 	addr := []byte{8, 8, 8, 8}
@@ -47,8 +46,7 @@ func TestFlowTableTCP(t *testing.T) {
 		t.Fatal("a TCP connection was taken for a UDP flow")
 	}
 
-	// A connection one end is done with may still carry the answer of the
-	// other for a long time.
+	// A connection one end is done with may still carry the answer of the other for a long time.
 	if !forwarded(table, tcp, addr, 40000, 443, tcpFIN|tcpACK, later) {
 		t.Fatal("the end of the request was not redirected")
 	}
@@ -82,8 +80,7 @@ func TestFlowTableTCP(t *testing.T) {
 	}
 }
 
-// TestFlowTableUDP checks who a UDP conversation belongs to: the client that
-// sent its first datagram, or the machine that sent one in first.
+// TestFlowTableUDP checks who a UDP conversation belongs to: the client that sent its first datagram, or the machine that sent one in first.
 func TestFlowTableUDP(t *testing.T) {
 	const udp = syscall.IPPROTO_UDP
 	addr := []byte{8, 8, 8, 8}
@@ -108,8 +105,7 @@ func TestFlowTableUDP(t *testing.T) {
 		t.Fatal("a conversation that fell silent is still remembered")
 	}
 
-	// The flow a client opened stays redirected when the other end sends a
-	// datagram straight to its port.
+	// The flow a client opened stays redirected when the other end sends a datagram straight to its port.
 	table.open(udp, addr, 6100, 5100, now)
 	table.receive(addr, 5100, 6100, now)
 	if table.answersReceived(addr, 5100, 6100, now) {
@@ -123,10 +119,7 @@ func TestFlowTableUDP(t *testing.T) {
 	}
 }
 
-// TestFlowTableUDPSeveralPorts checks a socket that talks to several ports of
-// one address at once, a STUN client that asks the other port of its server
-// does. The relay sees every flow come from the address of the destination,
-// the flows have to come from different ports for it to tell them apart.
+// TestFlowTableUDPSeveralPorts checks a socket that talks to several ports of one address at once, a STUN client that asks the other port of its server does. The relay sees every flow come from the address of the destination, the flows have to come from different ports for it to tell them apart.
 func TestFlowTableUDPSeveralPorts(t *testing.T) {
 	const udp = syscall.IPPROTO_UDP
 	addr := []byte{8, 8, 8, 8}
@@ -153,8 +146,7 @@ func TestFlowTableUDPSeveralPorts(t *testing.T) {
 		if got, ok := table.forward(udp, addr, 50000, dstPort, 0, now); !ok || got != seen {
 			t.Fatalf("forward to port %d = %d, %v, want %d, true", dstPort, got, ok, seen)
 		}
-		// The relay is told the port of the socket for both of its flows,
-		// whichever port it sees them come from.
+		// The relay is told the port of the socket for both of its flows, whichever port it sees them come from.
 		if got, client, ok := table.lookup(udp, addr, seen); !ok || got != dstPort || client != 50000 {
 			t.Fatalf("lookup of port %d = %d, %d, %v, want %d, 50000, true", seen, got, client, ok, dstPort)
 		}
@@ -171,8 +163,7 @@ func TestFlowTableUDPSeveralPorts(t *testing.T) {
 	expect(3478, 50000)
 	expect(3479, second)
 
-	// A socket that sends from the port the second flow was given, to the
-	// same address, is given another one.
+	// A socket that sends from the port the second flow was given, to the same address, is given another one.
 	third := table.open(udp, addr, second, 53, now)
 	if third == second || third == 50000 {
 		t.Fatalf("a third flow seems to come from port %d, which is taken", third)
@@ -185,8 +176,7 @@ func TestFlowTableUDPSeveralPorts(t *testing.T) {
 	}
 	expect(3479, second)
 
-	// A stray datagram from the second destination does not take the flow out
-	// of the redirection.
+	// A stray datagram from the second destination does not take the flow out of the redirection.
 	table.receive(addr, 3479, 50000, now)
 	if table.answersReceived(addr, 3479, 50000, now) {
 		t.Fatal("a stray datagram took the second flow of a client out of the redirection")
@@ -212,15 +202,13 @@ func TestFlowTableUDPSeveralPorts(t *testing.T) {
 	}
 }
 
-// forwarded reports whether the table takes a packet for one of a flow it
-// redirects.
+// forwarded reports whether the table takes a packet for one of a flow it redirects.
 func forwarded(table *flowTable, proto uint8, addr []byte, port, dstPort uint16, flags uint8, now time.Time) bool {
 	_, ok := table.forward(proto, addr, port, dstPort, flags, now)
 	return ok
 }
 
-// TestFlowTableSweep checks that the entries that are over are dropped without
-// being asked for.
+// TestFlowTableSweep checks that the entries that are over are dropped without being asked for.
 func TestFlowTableSweep(t *testing.T) {
 	now := time.Now()
 	table := newFlowTable()
@@ -234,8 +222,7 @@ func TestFlowTableSweep(t *testing.T) {
 	}
 }
 
-// TestFlowTableBoundsReceived checks that the datagrams of other machines
-// cannot make the table grow without bounds.
+// TestFlowTableBoundsReceived checks that the datagrams of other machines cannot make the table grow without bounds.
 func TestFlowTableBoundsReceived(t *testing.T) {
 	now := time.Now()
 	table := newFlowTable()

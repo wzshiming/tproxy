@@ -138,9 +138,9 @@ func TestHandlerLogsAFlowLeftUnacceptedAsRejected(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			captured, logger := testLogger()
-			served := flowtest.NewFlow("icmp", netip.MustParseAddrPort("198.18.0.2:7"), netip.MustParseAddrPort("192.0.2.9:0"), nil)
+			served := flowtest.NewFlow("udp", netip.MustParseAddrPort("198.18.0.2:7"), netip.MustParseAddrPort("192.0.2.9:53"), nil)
 			Handler(flow.HandlerFunc(func(_ context.Context, f flow.Flow) { serve(f) }), logger).ServeFlow(t.Context(), served)
-			want := "198.18.0.2 -> icmp 192.0.2.9\n198.18.0.2 -> icmp 192.0.2.9 rejected\n"
+			want := "198.18.0.2:7 -> udp 192.0.2.9:53\n198.18.0.2:7 -> udp 192.0.2.9:53 rejected\n"
 			if got := captured.String(); got != want {
 				t.Errorf("logged %q, want %q", got, want)
 			}

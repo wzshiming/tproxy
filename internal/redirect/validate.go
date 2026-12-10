@@ -7,8 +7,7 @@ import (
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
-// checkRedirect validates the arguments of Redirector.Redirect, they end up in
-// firewall rules so they must never be taken on trust.
+// checkRedirect validates the arguments of Redirector.Redirect, they end up in firewall rules so they must never be taken on trust.
 func checkRedirect(ports spec.Ports) error {
 	if ports.TCP < 0 || ports.TCP > 65535 {
 		return fmt.Errorf("invalid proxy port %d", ports.TCP)

@@ -1,5 +1,4 @@
-// Package tcp relays a TCP flow to its target, dialled through a flow.Dialer, passing half-closes on between the two connections.
-// Mount its Handler on a flow.Mux for the "tcp" network, e.g. m.Handle("tcp", "", &tcp.Handler{Dialer: d}); the package registers nothing itself.
+// Package tcp relays a TCP flow to its target, dialled through a flow.Dialer, passing half-closes on between the two connections. Mount its Handler on a flow.Mux for the "tcp" network, e.g. m.Handle("tcp", "", &tcp.Handler{Dialer: d}); the package registers nothing itself.
 package tcp
 
 import (

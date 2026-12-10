@@ -18,8 +18,7 @@ import (
 const (
 	// inboundClientPort is the port of the client on the network.
 	inboundClientPort = 50123
-	// inboundProbePort is where the datagram goes that tells the test which
-	// way the machine reaches the network.
+	// inboundProbePort is where the datagram goes that tells the test which way the machine reaches the network.
 	inboundProbePort = 50124
 
 	tcpSYN = 0x02
@@ -28,16 +27,9 @@ const (
 	tcpACK = 0x10
 )
 
-// TestE2EInbound checks that the flows a client on the network opens to the
-// servers of this machine are left alone. The client is at the test
-// destination, the one address whose traffic is captured: what the machine
-// sends to it is redirected when a program of the machine opens the flow, and
-// has to leave untouched when it answers the client.
+// TestE2EInbound checks that the flows a client on the network opens to the servers of this machine are left alone. The client is at the test destination, the one address whose traffic is captured: what the machine sends to it is redirected when a program of the machine opens the flow, and has to leave untouched when it answers the client.
 //
-// There is no second machine, so the test plays the network with two WinDivert
-// handles of its own around the one of the proxy. The handle above it injects
-// what the client sends, the handle below it takes what leaves the machine for
-// the client off the wire. A packet the proxy redirects never gets there.
+// There is no second machine, so the test plays the network with two WinDivert handles of its own around the one of the proxy. The handle above it injects what the client sends, the handle below it takes what leaves the machine for the client off the wire. A packet the proxy redirects never gets there.
 func TestE2EInbound(t *testing.T) {
 	requirePrivileges(t)
 
@@ -95,8 +87,7 @@ func TestE2EInbound(t *testing.T) {
 	}
 	t.Cleanup(func() { arriving.Close() })
 
-	// A datagram to the client shows the address this machine has on the way
-	// to it, and the interface what the client sends arrives on.
+	// A datagram to the client shows the address this machine has on the way to it, and the interface what the client sends arrives on.
 	probe, err := net.Dial("udp4", net.JoinHostPort(testDestination, strconv.Itoa(inboundProbePort)))
 	if err != nil {
 		t.Fatalf("failed to dial the probe: %v", err)
@@ -124,8 +115,7 @@ func TestE2EInbound(t *testing.T) {
 	fwd := startForwarder(t)
 	runTProxy(t, testOptions{Dialer: fwd, UDP: true, Verbose: true})
 
-	// What a program of this machine opens to the address of the client is
-	// captured all the while.
+	// What a program of this machine opens to the address of the client is captured all the while.
 	conn := dialDestination(t, testDestinationAddr)
 	roundTrip(t, conn, []byte("hello-tproxy"))
 	expectDestination(t, fwd.destinations, testDestinationAddr)
@@ -157,8 +147,7 @@ func TestE2EInbound(t *testing.T) {
 		}
 		break
 	}
-	// The connection is reset, nothing is left of it that would be sent again
-	// once the test is over.
+	// The connection is reset, nothing is left of it that would be sent again once the test is over.
 	inject(ipv4Packet(syscall.IPPROTO_TCP, client, machine,
 		tcpSegment(inboundClientPort, tcpPort, seq, 0, tcpRST, nil)))
 
@@ -193,10 +182,7 @@ func TestE2EInbound(t *testing.T) {
 	// The proxy was never asked to forward what the servers answered.
 	expectNoDestination(t, fwd.destinations, 0)
 
-	// What the same socket sends on its own is the flow of a program of this
-	// machine, and it is redirected. That it gets to the proxy at all shows
-	// that the handle that takes the packets off the wire is behind the one of
-	// the proxy, and that the answers above passed the proxy to get there.
+	// What the same socket sends on its own is the flow of a program of this machine, and it is redirected. That it gets to the proxy at all shows that the handle that takes the packets off the wire is behind the one of the proxy, and that the answers above passed the proxy to get there.
 	destination, err := net.ResolveUDPAddr("udp4", testDestinationUDP)
 	if err != nil {
 		t.Fatalf("ResolveUDPAddr: %v", err)
@@ -226,8 +212,7 @@ func TestE2EInbound(t *testing.T) {
 	}
 }
 
-// tap is a WinDivert handle of the test, the packets that match its filter
-// stop there.
+// tap is a WinDivert handle of the test, the packets that match its filter stop there.
 type tap struct {
 	packets chan tapped
 }
@@ -329,8 +314,7 @@ func parseTCP(packet []byte) tcpHeader {
 	return parsed
 }
 
-// ipv4Packet wraps a segment or a datagram, the checksums are left to
-// WinDivert.
+// ipv4Packet wraps a segment or a datagram, the checksums are left to WinDivert.
 func ipv4Packet(proto byte, src, dst net.IP, payload []byte) []byte {
 	packet := make([]byte, 20+len(payload))
 	packet[0] = 0x45

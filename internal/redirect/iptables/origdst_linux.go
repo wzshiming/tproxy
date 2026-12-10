@@ -20,8 +20,7 @@ func (r *Redirector) OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
 	return originalDestination(conn)
 }
 
-// originalDestination reads the address the connection was meant to reach
-// back with the SO_ORIGINAL_DST socket option.
+// originalDestination reads the address the connection was meant to reach back with the SO_ORIGINAL_DST socket option.
 func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 	la, ok := conn.LocalAddr().(*net.TCPAddr)
 	if !ok {
@@ -43,9 +42,7 @@ func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 	if opErr != nil {
 		return nil, opErr
 	}
-	// The kernel answers for every connection it tracks, a connection that
-	// was made to the proxy itself gets the address of the proxy back.
-	// Forwarding it would connect the proxy to itself, over and over.
+	// The kernel answers for every connection it tracks, a connection that was made to the proxy itself gets the address of the proxy back. Forwarding it would connect the proxy to itself, over and over.
 	if addr.Port == la.Port && addr.IP.Equal(la.IP) {
 		return nil, fmt.Errorf("the connection to %s was not redirected", la)
 	}

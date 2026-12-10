@@ -18,29 +18,18 @@ import (
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
-// The test of this file needs a network that another machine sends from, a
-// utun interface is one: what the machine routes to it is read from the
-// socket the interface was opened with, and what is written to that socket
-// comes in on the interface, as if a machine behind it had sent it. The rules
-// are loaded for this interface instead of the one of the default route, the
-// traffic of the machine is left alone.
+// The test of this file needs a network that another machine sends from, a utun interface is one: what the machine routes to it is read from the socket the interface was opened with, and what is written to that socket comes in on the interface, as if a machine behind it had sent it. The rules are loaded for this interface instead of the one of the default route, the traffic of the machine is left alone.
 const (
-	// tunAddress is the address of the machine on the interface, and
-	// tunPeer the other end of it.
+	// tunAddress is the address of the machine on the interface, and tunPeer the other end of it.
 	tunAddress = "198.51.100.2"
 	tunPeer    = "198.51.100.1"
-	// tunClient is a client on the network behind the interface, an address
-	// that is redirected.
+	// tunClient is a client on the network behind the interface, an address that is redirected.
 	tunClient = "1.2.3.6"
 	// tunServer is where a UDP server of the machine listens.
 	tunServer = tunAddress + ":7003"
 )
 
-// TestInboundAnswer checks what a UDP server of the machine answers to a
-// client on the network: it leaves the machine the way the server sent it,
-// while what a program of the machine sends to the same client is redirected.
-// The test first takes the rule that makes the difference away and sees the
-// answer captured, it would not notice anything otherwise.
+// TestInboundAnswer checks what a UDP server of the machine answers to a client on the network: it leaves the machine the way the server sent it, while what a program of the machine sends to the same client is redirected. The test first takes the rule that makes the difference away and sees the answer captured, it would not notice anything otherwise.
 func TestInboundAnswer(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("skipping, changing the rules of pf needs root")
@@ -101,8 +90,7 @@ func TestInboundAnswer(t *testing.T) {
 		}
 	})
 
-	// What a program of the machine sends to the client is redirected, the
-	// rules work on this interface.
+	// What a program of the machine sends to the client is redirected, the rules work on this interface.
 	local, err := net.Dial("udp4", tunClient+":9054")
 	if err != nil {
 		t.Fatalf("failed to dial %s: %v", tunClient, err)
