@@ -1,4 +1,4 @@
-// Package cidr normalizes and merges the IPv4 networks that the redirection rules have to let through untouched.
+// Package cidr normalizes and merges the networks that the redirection rules have to let through untouched.
 package cidr
 
 import (
@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// whitelist are the reserved networks, those ranges are not routable on the Internet. https://en.wikipedia.org/wiki/Reserved_IP_addresses#Reserved_IPv4_addresses
+// whitelist are the reserved networks, those ranges are not routable on the Internet. https://en.wikipedia.org/wiki/Reserved_IP_addresses
 var whitelist = []string{
 	"0.0.0.0/8",
 	"10.0.0.0/8",
@@ -24,6 +24,15 @@ var whitelist = []string{
 	"224.0.0.0/4",
 	"240.0.0.0/4",
 	"255.255.255.255/32",
+
+	"::/128",
+	"::1/128",
+	"64:ff9b::/96",
+	"100::/64",
+	"2001:db8::/32",
+	"fc00::/7",
+	"fe80::/10",
+	"ff00::/8",
 }
 
 // Whitelist returns the reserved networks, which the default configuration never redirects. The result is a copy, the caller is free to append to it.
@@ -31,7 +40,7 @@ func Whitelist() []string {
 	return append([]string(nil), whitelist...)
 }
 
-// IPv4Only drops the IPv6 networks of a list of CIDRs. Only IPv4 traffic is redirected, on every platform, so an IPv6 network is never reached by a rule and an exception for it would do nothing.
+// IPv4Only drops the IPv6 networks of a list of CIDRs, the IPv4 rules of a backend cannot hold them.
 func IPv4Only(cidrs []string) []string {
 	out := make([]string, 0, len(cidrs))
 	for _, cidr := range cidrs {
@@ -39,6 +48,17 @@ func IPv4Only(cidrs []string) []string {
 			continue
 		}
 		out = append(out, cidr)
+	}
+	return out
+}
+
+// IPv6Only keeps the IPv6 networks of a list of CIDRs, the ones the IPv6 rules of a backend hold.
+func IPv6Only(cidrs []string) []string {
+	out := make([]string, 0, len(cidrs))
+	for _, cidr := range cidrs {
+		if strings.Contains(cidr, ":") {
+			out = append(out, cidr)
+		}
 	}
 	return out
 }

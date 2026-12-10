@@ -125,6 +125,87 @@ func TestE2EUDPInbound(t *testing.T) {
 	runSides(t, side(machineNS, "machine"), side(networkNS, "client"))
 }
 
+// TestE2EIPv6Direct is TestE2EDirect and TestE2EUDPDirect over IPv6, which is captured by default: a captured flow is forwarded straight to the destination, through a socket of package bypass that is not captured in turn.
+func TestE2EIPv6Direct(t *testing.T) {
+	switch os.Getenv(sideEnv) {
+	case "destination":
+		serveDestination6(t)
+		return
+	case "machine":
+		dialDirect6(t)
+		return
+	}
+
+	side := twoMachines6(t)
+	runSides(t, side(networkNS, "destination"), side(machineNS, "machine"))
+}
+
+// The IPv6 addresses of the network of twoMachines6.
+const (
+	machineAddress6 = "2001:db8:100::2"
+	gatewayAddress6 = "2001:db8:100::1"
+)
+
+// twoMachines6 is twoMachines with IPv6 addresses as well, the test destination has one of its own. It skips the test where the kernel has no IPv6.
+func twoMachines6(t *testing.T) (side func(ns, role string) *exec.Cmd) {
+	t.Helper()
+	side = twoMachines(t)
+	for _, args := range [][]string{
+		{"-n", machineNS, "addr", "add", machineAddress6 + "/64", "dev", "tproxy0", "nodad"},
+		{"-n", machineNS, "-6", "route", "add", "default", "via", gatewayAddress6},
+		{"-n", networkNS, "addr", "add", gatewayAddress6 + "/64", "dev", "tproxy1", "nodad"},
+		{"-n", networkNS, "addr", "add", testDestination6 + "/128", "dev", "lo", "nodad"},
+	} {
+		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+			t.Skipf("skipping, IPv6 is not available: ip %s: %s: %v", strings.Join(args, " "), bytes.TrimSpace(out), err)
+		}
+	}
+	return side
+}
+
+// serveDestination6 is the IPv6 test destination, answering for real over TCP and UDP.
+func serveDestination6(t *testing.T) {
+	ln, err := net.Listen("tcp6", testDestinationAddr6)
+	if err != nil {
+		t.Fatalf("failed to listen on %s: %v", testDestinationAddr6, err)
+	}
+	defer ln.Close()
+	go serveGreeting(ln)
+	pc, err := net.ListenPacket("udp6", testDestinationUDP6)
+	if err != nil {
+		t.Fatalf("failed to listen for UDP on %s: %v", testDestinationUDP6, err)
+	}
+	defer pc.Close()
+	go serveGreetingPacket(pc)
+
+	serveUntilDone()
+}
+
+// dialDirect6 is the machine whose IPv6 traffic is captured, see dialDirect and sendDirect.
+func dialDirect6(t *testing.T) {
+	requirePrivileges(t)
+	requireUDPSupport(t)
+	trackFlows(t)
+	runTProxy(t, testOptions{UDP: true, Verbose: true})
+
+	conn := dialDestination(t, testDestinationAddr6)
+	if seen := greetedEcho(t, conn); seen == conn.LocalAddr().String() {
+		t.Fatalf("the destination saw the client itself at %s, the connection was not captured", seen)
+	}
+
+	socket, err := net.ListenUDP("udp6", nil)
+	if err != nil {
+		t.Fatalf("failed to open the socket of the client: %v", err)
+	}
+	defer socket.Close()
+	own := net.JoinHostPort(machineAddress6, strconv.Itoa(socket.LocalAddr().(*net.UDPAddr).Port))
+	seen := greetedPacket(t, socket, testDestinationUDP6, []byte("hello-direct-6"))
+	if seen == own {
+		t.Fatalf("the destination saw the client itself at %s, the datagram was not captured", seen)
+	}
+	t.Logf("the client is %s, the destination was reached from %s", own, seen)
+}
+
 // twoMachines builds the network of the test and returns how a side of the test is started in it.
 func twoMachines(t *testing.T) (side func(ns, role string) *exec.Cmd) {
 	t.Helper()
@@ -404,6 +485,10 @@ func trackFlows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to add a rule that tracks the flows: %s: %v", bytes.TrimSpace(out), err)
 	}
+	// The IPv6 flows as well, where there is ip6tables.
+	if _, err := exec.LookPath("ip6tables"); err == nil {
+		_ = exec.Command("ip6tables", "-w", "-A", "OUTPUT", "-m", "conntrack", "--ctstate", "ESTABLISHED", "-j", "ACCEPT").Run()
+	}
 }
 
 // serveGreetingPacket answers every datagram with the address the datagram comes from, and the datagram itself behind it.
@@ -424,7 +509,7 @@ func serveGreetingPacket(pc net.PacketConn) {
 // greetedPacket sends a datagram to a serveGreetingPacket and returns the address the server saw it come from. The answer has to come from the address the datagram was sent to. A datagram may be lost, it is sent again like a client would.
 func greetedPacket(t *testing.T, socket *net.UDPConn, server string, payload []byte) (seen string) {
 	t.Helper()
-	to, err := net.ResolveUDPAddr("udp4", server)
+	to, err := net.ResolveUDPAddr("udp", server)
 	if err != nil {
 		t.Fatalf("%q is not a UDP address: %v", server, err)
 	}

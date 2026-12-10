@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"syscall"
 	"time"
@@ -23,8 +24,10 @@ type divertSession struct {
 	udpPort  uint16
 	dnsPort  uint16
 
-	// bypass are the networks that are never redirected when the loop has to tell them apart itself, nil when the filter of the handle does, see Redirector.open.
-	bypass []cidr.Range
+	// bypass are the networks that are never redirected when the loop has to tell them apart itself, empty when the filter of the handle does, see Redirector.open.
+	bypass bypassRanges
+	// ipv6 reflects the IPv6 traffic, the IPv4 traffic otherwise.
+	ipv6 bool
 
 	wg     sync.WaitGroup
 	mut    sync.Mutex
@@ -94,17 +97,26 @@ const (
 
 // rewrite decides what happens to a captured packet. A packet of a flow a client of this machine opened is reflected: its addresses are swapped and one of its ports is replaced, so it arrives at the proxy, or back at the client, with the addresses both ends expect. Everything else the filter let through is left the way it is, see flowTable.
 func (s *divertSession) rewrite(packet []byte, addr *windivert.Address, now time.Time) action {
-	if len(packet) < 20 || packet[0]>>4 != 4 {
-		return actionPass
-	}
-	headerLen := int(packet[0]&0x0f) * 4
-	if headerLen < 20 || len(packet) < headerLen+8 {
+	var proto uint8
+	var src, dst, header []byte
+	switch {
+	case !s.ipv6 && len(packet) >= 20 && packet[0]>>4 == 4:
+		headerLen := int(packet[0]&0x0f) * 4
+		if headerLen < 20 || len(packet) < headerLen+8 {
+			return actionPass
+		}
+		proto = packet[9]
+		src, dst = packet[12:16], packet[16:20]
+		header = packet[headerLen:]
+	case s.ipv6 && len(packet) >= ipv6HeaderLen+8 && packet[0]>>4 == 6:
+		// Only a TCP or UDP header right behind the IPv6 header is looked at, a packet with extension headers goes its way.
+		proto = packet[6]
+		src, dst = packet[8:24], packet[24:40]
+		header = packet[ipv6HeaderLen:]
+	default:
 		return actionPass
 	}
 
-	proto := packet[9]
-	src, dst := packet[12:16], packet[16:20]
-	header := packet[headerLen:]
 	srcPort := binary.BigEndian.Uint16(header[0:2])
 	dstPort := binary.BigEndian.Uint16(header[2:4])
 
@@ -171,9 +183,15 @@ func (s *divertSession) rewrite(packet []byte, addr *windivert.Address, now time
 	return actionReflect
 }
 
-// bypassed reports whether the address is in one of the networks the loop has to leave alone itself.
+// ipv6HeaderLen is the length of the fixed IPv6 header.
+const ipv6HeaderLen = 40
+
+// bypassed reports whether the address, of 4 or 16 bytes, is in one of the networks the loop has to leave alone itself.
 func (s *divertSession) bypassed(addr []byte) bool {
-	return s.bypass != nil && cidr.Contains(s.bypass, binary.BigEndian.Uint32(addr))
+	if len(addr) == net.IPv6len {
+		return s.bypass.v6 != nil && cidr.Contains6(s.bypass.v6, netip.AddrFrom16([16]byte(addr)))
+	}
+	return s.bypass.v4 != nil && cidr.Contains(s.bypass.v4, binary.BigEndian.Uint32(addr))
 }
 
 // isAnswer reports whether the packet was sent by one of the local relays.
@@ -203,9 +221,9 @@ func (s *divertSession) localPort(proto uint8, dstPort uint16) uint16 {
 
 // reflect swaps the addresses of a packet and turns it into an inbound one, so the machine receives what it was about to send.
 func reflect(src, dst []byte, addr *windivert.Address) {
-	var tmp [net.IPv4len]byte
-	copy(tmp[:], dst)
+	var tmp [net.IPv6len]byte
+	n := copy(tmp[:], dst)
 	copy(dst, src)
-	copy(src, tmp[:])
+	copy(src, tmp[:n])
 	addr.SetOutbound(false)
 }

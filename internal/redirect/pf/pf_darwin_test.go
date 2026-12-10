@@ -1,6 +1,7 @@
 package pf
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,7 @@ func checkRuleset(t *testing.T, ruleset string, args ...string) {
 
 func TestAnchorRuleset(t *testing.T) {
 	pf := &Redirector{
+		f:           ipv4,
 		bypassCidrs: append(cidr.Whitelist(), "fd00::/8"),
 		bypassPorts: []int{67, 68, 5353},
 		eni:         "en0",
@@ -158,7 +160,7 @@ func TestPacketFilterLifecycle(t *testing.T) {
 	t.Setenv("TPROXY_PFCTL_LOG", logPath)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	pf := &Redirector{bypassCidrs: cidr.Whitelist(), eni: "en0"}
+	pf := &Redirector{f: ipv4, bypassCidrs: cidr.Whitelist(), eni: "en0"}
 	if err := pf.Redirect(spec.Ports{TCP: 1080, DNS: 1053}); err != nil {
 		t.Fatalf("first Redirect: %v", err)
 	}
@@ -196,7 +198,10 @@ func TestMainRuleset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mainRuleset: %v", err)
 	}
-	for _, want := range []string{`nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy"`, `anchor "tproxy-inbound"`} {
+	for _, want := range []string{
+		`nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy"`, `anchor "tproxy-inbound"`,
+		`nat-anchor "tproxy6"`, `rdr-anchor "tproxy6"`, `anchor "tproxy6"`, `anchor "tproxy6-inbound"`,
+	} {
 		if got := countLine(strings.Split(ruleset, "\n"), want); got != 1 {
 			t.Fatalf("the main ruleset has %d lines %s, want 1:\n%s", got, want, ruleset)
 		}
@@ -221,10 +226,14 @@ func TestInsertAnchors(t *testing.T) {
 		`rdr-anchor "com.apple/*"`,
 		`nat-anchor "tproxy"`,
 		`rdr-anchor "tproxy"`,
+		`nat-anchor "tproxy6"`,
+		`rdr-anchor "tproxy6"`,
 		`dummynet-anchor "com.apple/*"`,
 		`anchor "tproxy-inbound"`,
+		`anchor "tproxy6-inbound"`,
 		`anchor "com.apple/*"`,
 		`anchor "tproxy"`,
+		`anchor "tproxy6"`,
 		`load anchor "com.apple" from "/etc/pf.anchors/com.apple"`,
 		``,
 	}, "\n")
@@ -247,18 +256,18 @@ func TestInsertAnchorsElsewhere(t *testing.T) {
 			// No /etc/pf.conf at all.
 			name: "empty",
 			base: []string{``},
-			want: []string{`nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy-inbound"`, `anchor "tproxy"`, ``},
+			want: []string{`nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `nat-anchor "tproxy6"`, `rdr-anchor "tproxy6"`, `anchor "tproxy-inbound"`, `anchor "tproxy6-inbound"`, `anchor "tproxy"`, `anchor "tproxy6"`, ``},
 		},
 		{
 			name: "filter rules only",
 			base: []string{`block in all`, `pass out all`, ``},
-			want: []string{`nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy-inbound"`, `block in all`, `pass out all`, `anchor "tproxy"`, ``},
+			want: []string{`nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `nat-anchor "tproxy6"`, `rdr-anchor "tproxy6"`, `anchor "tproxy-inbound"`, `anchor "tproxy6-inbound"`, `block in all`, `pass out all`, `anchor "tproxy"`, `anchor "tproxy6"`, ``},
 		},
 		{
 			// The last line has no newline, pfctl wants one.
 			name: "translation and filter rules",
 			base: []string{`set skip on lo1`, `nat on en0 from 10.0.0.0/8 to any -> (en0)`, `pass in quick on en0 proto tcp to port 22`, `block in on en0`},
-			want: []string{`set skip on lo1`, `nat on en0 from 10.0.0.0/8 to any -> (en0)`, `nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `anchor "tproxy-inbound"`, `pass in quick on en0 proto tcp to port 22`, `block in on en0`, `anchor "tproxy"`, ``},
+			want: []string{`set skip on lo1`, `nat on en0 from 10.0.0.0/8 to any -> (en0)`, `nat-anchor "tproxy"`, `rdr-anchor "tproxy"`, `nat-anchor "tproxy6"`, `rdr-anchor "tproxy6"`, `anchor "tproxy-inbound"`, `anchor "tproxy6-inbound"`, `pass in quick on en0 proto tcp to port 22`, `block in on en0`, `anchor "tproxy"`, `anchor "tproxy6"`, ``},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -277,7 +286,7 @@ func TestInsertAnchorsElsewhere(t *testing.T) {
 
 // TestInboundRuleset checks the rule that keeps track of the UDP flows other machines open: it is only there with the UDP traffic, and it creates a state without deciding anything.
 func TestInboundRuleset(t *testing.T) {
-	pf := &Redirector{bypassCidrs: cidr.Whitelist(), eni: "en0"}
+	pf := &Redirector{f: ipv4, bypassCidrs: cidr.Whitelist(), eni: "en0"}
 	const rule = "pass in on $dev inet proto udp from any to ($dev) keep state"
 
 	for _, ports := range []spec.Ports{{TCP: 1080}, {TCP: 1080, DNS: 1053}} {
@@ -318,4 +327,59 @@ func countLine(lines []string, want string) int {
 		}
 	}
 	return count
+}
+
+// TestAnchorRulesetIPv6 checks the rules of the IPv6 traffic: the same as those of the IPv4 traffic, to ::1, with the IPv6 networks alone, and with the traffic of the proxy told apart by its port.
+func TestAnchorRulesetIPv6(t *testing.T) {
+	pf := &Redirector{
+		bypassCidrs: append(cidr.Whitelist(), "fd00::/8"),
+		bypassPorts: []int{67, 68, 5353},
+		eni:         "en0",
+		f:           ipv6Family,
+	}
+	for _, ports := range []spec.Ports{{TCP: 1080}, {TCP: 1080, DNS: 1053}, {TCP: 1080, UDP: 1081}, {UDP: 1081}} {
+		ruleset := pf.anchorRuleset(ports)
+		t.Run(fmt.Sprintf("%+v", ports), func(t *testing.T) {
+			checkRuleset(t, ruleset, "-a", anchorName6)
+		})
+	}
+
+	ruleset := pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053})
+	for _, want := range []string{
+		"table <BYPASS_SNET6> { ",
+		"no nat on $lo inet6 proto udp from any to <BYPASS_SNET6>",
+		"nat on $lo inet6 proto udp from any to any port 1:65535 -> ::1\n",
+		"no rdr on $lo inet6 proto { tcp, udp } from any to <BYPASS_SNET6>",
+		"rdr on $lo inet6 proto tcp from any to any port 1:65535 -> ::1 port 1080",
+		"rdr on $lo inet6 proto udp from any to any port 53 -> ::1 port 1053",
+		"rdr on $lo inet6 proto udp from any to any port 1:65535 -> ::1 port 1081",
+		"pass out quick on $dev inet6 proto { tcp, udp } from any port 40000:44999 to any",
+		"pass out quick on $dev inet6 proto { tcp, udp } from any to <BYPASS_SNET6>",
+		"pass out on $dev route-to $lo inet6 proto tcp from any to any port 1:65535 flags S/SA keep state",
+		"pass out on $dev route-to $lo inet6 proto udp from any to any port 1:65535 no state",
+		"pass out quick on $lo inet6 proto udp from any to ! <BYPASS_SNET6> port 1:65535 keep state (if-bound)",
+	} {
+		if !strings.Contains(ruleset, want) {
+			t.Errorf("the ruleset is missing %q:\n%s", want, ruleset)
+		}
+	}
+	if strings.Contains(ruleset, " inet ") || strings.Contains(ruleset, "<BYPASS_SNET>") || strings.Contains(ruleset, "10.0.0.0/8") || !strings.Contains(ruleset, "fd00::/8") {
+		t.Errorf("the IPv6 ruleset has IPv4 rules or networks:\n%s", ruleset)
+	}
+	// Translation rules come before every filter rule.
+	if lastRdr, firstPass := strings.LastIndex(ruleset, "rdr on"), strings.Index(ruleset, "pass "); !(lastRdr < firstPass) {
+		t.Errorf("a translation rule comes after a filter rule:\n%s", ruleset)
+	}
+
+	inbound := pf.inboundRuleset(spec.Ports{UDP: 1081})
+	if !strings.Contains(inbound, "pass in on $dev inet6 proto udp from any to ($dev) keep state") {
+		t.Errorf("the inbound ruleset keeps no track of the IPv6 flows:\n%s", inbound)
+	}
+	checkRuleset(t, inbound, "-a", inboundAnchorName6)
+
+	// The IPv4 ruleset has no rule of the IPv6 traffic.
+	pf.f = ipv4
+	if ruleset := pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081}); strings.Contains(ruleset, "inet6") || strings.Contains(ruleset, "BYPASS_SNET6") {
+		t.Errorf("the IPv4 ruleset has IPv6 rules:\n%s", ruleset)
+	}
 }

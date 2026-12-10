@@ -57,7 +57,7 @@ func TestFilter(t *testing.T) {
 		t.Fatalf("Merge: %v", err)
 	}
 
-	tcpOnly := w.filter(spec.Ports{TCP: 1080}, bypass)
+	tcpOnly := w.filter(spec.Ports{TCP: 1080}, bypassRanges{v4: bypass})
 	if strings.Contains(tcpOnly, "udp") {
 		t.Fatalf("the filter should not mention udp without a dns relay:\n%s", tcpOnly)
 	}
@@ -65,7 +65,7 @@ func TestFilter(t *testing.T) {
 		t.Fatalf("the filter should not capture anything that comes in without a UDP relay:\n%s", tcpOnly)
 	}
 
-	withDNS := w.filter(spec.Ports{TCP: 1080, DNS: 1053}, bypass)
+	withDNS := w.filter(spec.Ports{TCP: 1080, DNS: 1053}, bypassRanges{v4: bypass})
 	for _, want := range []string{"tcp.SrcPort == 1080", "udp.SrcPort == 1053", "udp.DstPort == 53"} {
 		if !strings.Contains(withDNS, want) {
 			t.Fatalf("the filter is missing %s:\n%s", want, withDNS)
@@ -82,7 +82,7 @@ func TestFilter(t *testing.T) {
 		t.Fatalf("the filter should not capture anything that comes in without a UDP relay:\n%s", withDNS)
 	}
 
-	withUDP := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, bypass)
+	withUDP := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, bypassRanges{v4: bypass})
 	for _, want := range []string{
 		"udp.SrcPort == 1053",
 		"udp.SrcPort == 1081",
@@ -100,7 +100,7 @@ func TestFilter(t *testing.T) {
 	}
 
 	// Without a proxy for it the TCP traffic of the machine is left alone.
-	udpOnly := w.filter(spec.Ports{UDP: 1081}, bypass)
+	udpOnly := w.filter(spec.Ports{UDP: 1081}, bypassRanges{v4: bypass})
 	if strings.Contains(udpOnly, "tcp") {
 		t.Fatalf("the filter captures TCP without a proxy for it:\n%s", udpOnly)
 	}
@@ -111,7 +111,7 @@ func TestFilter(t *testing.T) {
 	}
 
 	// Without the networks the filter names no address at all, the loop leaves their traffic alone itself.
-	plain := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, nil)
+	plain := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, bypassRanges{})
 	if strings.Contains(plain, "Addr") {
 		t.Fatalf("the filter without networks still names an address:\n%s", plain)
 	}
@@ -137,4 +137,27 @@ func bypassAllExcept(t *testing.T, address string) []string {
 		routes = append(routes, fmt.Sprintf("%s/%d", network, bits))
 	}
 	return routes
+}
+
+// TestFilterIPv6 checks the filter of the IPv6 traffic: the IPv6 packets alone, tested with the IPv6 networks.
+func TestFilterIPv6(t *testing.T) {
+	w := &Redirector{bypassPorts: []int{67, 68, 5353}, ipv6: true}
+	bypass6, err := cidr.Merge6(cidr.Whitelist())
+	if err != nil {
+		t.Fatalf("Merge6: %v", err)
+	}
+	filter := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, bypassRanges{v6: bypass6})
+	for _, want := range []string{
+		"ipv6 and !loopback and ",
+		"(ipv6.DstAddr < :: or ipv6.DstAddr > ::1) and ",
+		"(ipv6.DstAddr < fc00:: or ipv6.DstAddr > fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff)",
+		"(ipv6.SrcAddr < :: or ipv6.SrcAddr > ::1) and ",
+	} {
+		if !strings.Contains(filter, want) {
+			t.Errorf("the filter is missing %s:\n%s", want, filter)
+		}
+	}
+	if strings.Contains(filter, "ip.") || strings.Contains(filter, "ip and") {
+		t.Errorf("the IPv6 filter tests the IPv4 packets:\n%s", filter)
+	}
 }

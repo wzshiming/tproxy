@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,6 +19,7 @@ import (
 func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 	iptablesLog, ipsetLog, restoreLog := installFakeNetfilter(t)
 	rules := &Redirector{
+		f:           ipv4,
 		bypassCidrs: []string{"10.0.0.0/8", "8.8.8.8/32", "2001:db8::/32"},
 		ipset:       true,
 	}
@@ -81,6 +83,7 @@ func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 func TestIPTablesRulesWithoutIPSet(t *testing.T) {
 	iptablesLog, _, _ := installFakeNetfilter(t)
 	rules := &Redirector{
+		f:           ipv4,
 		bypassCidrs: []string{"10.0.0.0/8", "2001:db8::/32"},
 	}
 	if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
@@ -109,6 +112,7 @@ func TestIPTablesFallsBackWithoutIPSetSupport(t *testing.T) {
 			iptablesLog, ipsetLog, _ := installFakeNetfilter(t)
 			t.Setenv(env[0], env[1])
 			rules := &Redirector{
+				f:           ipv4,
 				bypassCidrs: []string{"10.0.0.0/8", "2001:db8::/32"},
 				ipset:       true,
 			}
@@ -137,7 +141,7 @@ func TestIPTablesFallsBackWithoutIPSetSupport(t *testing.T) {
 func TestIPTablesWithoutAddrType(t *testing.T) {
 	iptablesLog, _, _ := installFakeNetfilter(t)
 	t.Setenv("TPROXY_IPTABLES_REFUSE", "addrtype")
-	rules := &Redirector{bypassCidrs: []string{"10.0.0.0/8"}}
+	rules := &Redirector{f: ipv4, bypassCidrs: []string{"10.0.0.0/8"}}
 	if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
@@ -156,7 +160,7 @@ func TestIPTablesReportsLeftovers(t *testing.T) {
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	rules := &Redirector{}
+	rules := &Redirector{f: ipv4}
 	if err := rules.Close(); err == nil {
 		t.Fatal("Close should report the rules it could not remove")
 	}
@@ -169,7 +173,7 @@ func TestIPTablesUDP(t *testing.T) {
 
 	t.Run("next to the other relays", func(t *testing.T) {
 		iptablesLog, _, _ := installFakeNetfilter(t)
-		rules := &Redirector{bypassCidrs: []string{"10.0.0.0/8"}, bypassPorts: []int{67, 5353}}
+		rules := &Redirector{f: ipv4, bypassCidrs: []string{"10.0.0.0/8"}, bypassPorts: []int{67, 5353}}
 		if err := rules.Redirect(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}); err != nil {
 			t.Fatalf("Redirect: %v", err)
 		}
@@ -219,7 +223,7 @@ func TestIPTablesUDP(t *testing.T) {
 
 	t.Run("on their own", func(t *testing.T) {
 		iptablesLog, _, _ := installFakeNetfilter(t)
-		rules := &Redirector{bypassCidrs: []string{"10.0.0.0/8"}, bypassPorts: []int{67}}
+		rules := &Redirector{f: ipv4, bypassCidrs: []string{"10.0.0.0/8"}, bypassPorts: []int{67}}
 		if err := rules.Redirect(spec.Ports{UDP: 1081}); err != nil {
 			t.Fatalf("Redirect: %v", err)
 		}
@@ -243,7 +247,7 @@ func TestIPTablesUDP(t *testing.T) {
 
 	t.Run("the bypassed ports without the relay", func(t *testing.T) {
 		iptablesLog, _, _ := installFakeNetfilter(t)
-		rules := &Redirector{bypassPorts: []int{67}}
+		rules := &Redirector{f: ipv4, bypassPorts: []int{67}}
 		if err := rules.Redirect(spec.Ports{TCP: 1080, DNS: 1053}); err != nil {
 			t.Fatalf("Redirect: %v", err)
 		}
@@ -269,7 +273,7 @@ func TestIPTablesUDPUnsupported(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			iptablesLog, _, _ := installFakeNetfilter(t)
 			useOpenFlows(t, kernel)
-			rules := &Redirector{}
+			rules := &Redirector{f: ipv4}
 
 			err := rules.Redirect(spec.Ports{TCP: 1080, UDP: 1081})
 			if !errors.Is(err, errors.ErrUnsupported) {
@@ -304,7 +308,7 @@ func TestIPTablesPacketFlow(t *testing.T) {
 	}
 	useFakeKernel(t, known)
 
-	rules := &Redirector{}
+	rules := &Redirector{f: ipv4}
 	local := net.UDPAddrFromAddrPort(relay)
 	if _, _, err := rules.PacketFlow(local, udpAddr("192.168.1.5:40000")); err == nil {
 		t.Fatal("a datagram was placed before the UDP traffic was redirected")
@@ -381,7 +385,7 @@ func TestIPTablesForgetsFlows(t *testing.T) {
 	}
 
 	// The relay of the datagrams is the same again, its flows go on.
-	rules := &Redirector{}
+	rules := &Redirector{f: ipv4}
 	if err := rules.Redirect(spec.Ports{TCP: 1080, UDP: 1081}); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
@@ -451,7 +455,10 @@ func useFakeKernel(t *testing.T, known map[flowTuple]flowTuple) (forgotten func(
 			case request.message == nfnlSubsysConntrack<<8|conntrackGet && request.flags&syscall.NLM_F_DUMP == syscall.NLM_F_DUMP:
 				var answer [][]byte
 				for reply, orig := range known {
-					answer = append(answer, kernelFlow(request.seq, orig, reply))
+					// The kernel dumps the flows of the family it is asked for.
+					if addrFamily(reply) == request.family {
+						answer = append(answer, kernelFlow(request.seq, orig, reply))
+					}
 				}
 				return append(answer, kernelMessage(syscall.NLMSG_DONE, request.seq, []byte{0, 0, 0, 0}))
 			case request.message == nfnlSubsysConntrack<<8|conntrackGet:
@@ -494,15 +501,7 @@ func installFakeNetfilter(t *testing.T) (iptablesLog, ipsetLog, restoreLog strin
 	ipsetLog = filepath.Join(dir, "ipset.log")
 	restoreLog = filepath.Join(dir, "restore.log")
 
-	// Nothing is ever installed for real, so removing a rule, checking for one and listing the chain fail like they do on a clean system. A test that needs a chain to be there writes what is listed to a file, the chain is gone once it is deleted.
-	iptablesScript := "#!/bin/sh\n" +
-		"printf '%s\\n' \"$*\" >> \"$TPROXY_IPTABLES_LOG\"\n" +
-		"if [ \"$1\" != \"-w\" ]; then exit 2; fi\n" +
-		"if [ -n \"$TPROXY_IPTABLES_CHAIN\" ] && [ -f \"$TPROXY_IPTABLES_CHAIN\" ]; then\n" +
-		"  case \"$4\" in -S) cat \"$TPROXY_IPTABLES_CHAIN\"; exit 0;; -X) rm -f \"$TPROXY_IPTABLES_CHAIN\";; esac\n" +
-		"fi\n" +
-		"case \"$4\" in -D|-C|-S) exit 1;; esac\n" +
-		"if [ -n \"$TPROXY_IPTABLES_REFUSE\" ]; then case \"$*\" in *\"$TPROXY_IPTABLES_REFUSE\"*) exit 1;; esac; fi\n"
+	iptablesScript := fakeIPTablesScript("TPROXY_IPTABLES_LOG")
 	ipsetScript := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$*\" >> \"$TPROXY_IPSET_LOG\"\n" +
 		"if [ \"$1\" = \"restore\" ]; then cat >> \"$TPROXY_IPSET_RESTORE_LOG\"; fi\n" +
@@ -523,11 +522,184 @@ func installFakeNetfilter(t *testing.T) (iptablesLog, ipsetLog, restoreLog strin
 	return iptablesLog, ipsetLog, restoreLog
 }
 
+// readTestLog returns what a fake command logged, nothing when it never ran.
 func readTestLog(t *testing.T, path string) string {
 	t.Helper()
 	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
 	if err != nil {
 		t.Fatalf("ReadFile %s: %v", path, err)
 	}
 	return string(data)
+}
+
+// fakeIPTablesScript is a fake iptables that logs its arguments to the file the environment variable logVar names. Nothing is ever installed for real, so removing a rule, checking for one and listing the chain fail like they do on a clean system. A test that needs a chain to be there writes what is listed to a file, the chain is gone once it is deleted.
+func fakeIPTablesScript(logVar string) string {
+	return "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" >> \"$" + logVar + "\"\n" +
+		"if [ \"$1\" != \"-w\" ]; then exit 2; fi\n" +
+		"if [ -n \"$TPROXY_IPTABLES_CHAIN\" ] && [ -f \"$TPROXY_IPTABLES_CHAIN\" ]; then\n" +
+		"  case \"$4\" in -S) cat \"$TPROXY_IPTABLES_CHAIN\"; exit 0;; -X) rm -f \"$TPROXY_IPTABLES_CHAIN\";; esac\n" +
+		"fi\n" +
+		"case \"$4\" in -D|-C|-S) exit 1;; esac\n" +
+		"if [ -n \"$TPROXY_IPTABLES_REFUSE\" ]; then case \"$*\" in *\"$TPROXY_IPTABLES_REFUSE\"*) exit 1;; esac; fi\n"
+}
+
+// installFakeIP6Tables puts a fake ip6tables on the PATH and returns the file it logs to.
+func installFakeIP6Tables(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	log := filepath.Join(dir, "ip6tables.log")
+	if err := os.WriteFile(filepath.Join(dir, "ip6tables"), []byte(fakeIPTablesScript("TPROXY_IP6TABLES_LOG")), 0o700); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("TPROXY_IP6TABLES_LOG", log)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return log
+}
+
+// TestIPTablesIPv6 checks that the IPv6 traffic is redirected by the same rules installed with ip6tables, with the IPv6 networks alone, that they are removed, and that iptables is left alone.
+func TestIPTablesIPv6(t *testing.T) {
+	iptablesLog, _, restoreLog := installFakeNetfilter(t)
+	ip6tablesLog := installFakeIP6Tables(t)
+	rules := &Redirector{
+		bypassCidrs: []string{"10.0.0.0/8", "2001:db8::/32"},
+		bypassPorts: []int{5353},
+		ipset:       true,
+		f:           ipv6Family,
+	}
+	useFakeKernel(t, map[flowTuple]flowTuple{})
+	if err := rules.Redirect(spec.Ports{TCP: 1080, UDP: 1081}); err != nil {
+		t.Fatalf("Redirect: %v", err)
+	}
+	if err := rules.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	ip6tables := readTestLog(t, ip6tablesLog)
+	for _, want := range []string{
+		"-w -t nat -N SNET",
+		"-t nat -A SNET -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
+		"-t nat -A SNET -m set --match-set BYPASS_SNET6 dst -j RETURN -m comment --comment tproxy",
+		"-t nat -A SNET -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
+		"-t nat -A SNET -p udp --dport 5353 -j RETURN -m comment --comment tproxy",
+		"-t nat -A SNET -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
+		"-t nat -A SNET -p udp -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
+		"-t nat -A OUTPUT -p tcp -j SNET -m comment --comment tproxy",
+		"-t nat -A OUTPUT -p udp -j SNET -m comment --comment tproxy",
+		"-t nat -X SNET",
+	} {
+		if !strings.Contains(ip6tables, want) {
+			t.Errorf("ip6tables log is missing %q:\n%s", want, ip6tables)
+		}
+	}
+	if iptables := readTestLog(t, iptablesLog); iptables != "" {
+		t.Errorf("the IPv6 rules ran iptables:\n%s", iptables)
+	}
+	restore := readTestLog(t, restoreLog)
+	for _, want := range []string{
+		"create BYPASS_SNET6 hash:net family inet6 hashsize 1024 maxelem 65536 -exist",
+		"add BYPASS_SNET6 2001:db8::/32 -exist",
+	} {
+		if !strings.Contains(restore, want) {
+			t.Errorf("ipset restore is missing %q:\n%s", want, restore)
+		}
+	}
+	if strings.Contains(restore, "10.0.0.0/8") || strings.Contains(restore, "BYPASS_SNET ") {
+		t.Errorf("the IPv4 set or network was restored:\n%s", restore)
+	}
+}
+
+// TestIPTablesIPv6WithoutIPSet checks the rules of the IPv6 networks when there is no ipset.
+func TestIPTablesIPv6WithoutIPSet(t *testing.T) {
+	iptablesLog, _, _ := installFakeNetfilter(t)
+	ip6tablesLog := installFakeIP6Tables(t)
+	rules := &Redirector{bypassCidrs: []string{"10.0.0.0/8", "2001:db8::/32"}, f: ipv6Family}
+	if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+		t.Fatalf("Redirect: %v", err)
+	}
+	ip6tables := readTestLog(t, ip6tablesLog)
+	if !strings.Contains(ip6tables, "-t nat -A SNET -d 2001:db8::/32 -j RETURN") || strings.Contains(ip6tables, "10.0.0.0/8") {
+		t.Errorf("unexpected IPv6 exceptions:\n%s", ip6tables)
+	}
+	if iptables := readTestLog(t, iptablesLog); iptables != "" {
+		t.Errorf("the IPv6 rules ran iptables:\n%s", iptables)
+	}
+}
+
+// TestIPTablesFamiliesApart checks that the redirector of one family leaves the rules of the other alone, and that the IPv6 rules that cannot be removed are reported.
+func TestIPTablesFamiliesApart(t *testing.T) {
+	installFakeNetfilter(t)
+	ip6tablesLog := installFakeIP6Tables(t)
+	rules := &Redirector{f: ipv4}
+	if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+		t.Fatalf("Redirect: %v", err)
+	}
+	if err := rules.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if ip6tables := readTestLog(t, ip6tablesLog); ip6tables != "" {
+		t.Errorf("the IPv4 rules ran ip6tables:\n%s", ip6tables)
+	}
+
+	// Every command of ip6tables succeeds, the checks after the cleanup included, as if its rules could not be removed.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ip6tables"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := (&Redirector{f: ipv6Family}).Close(); err == nil || !strings.Contains(err.Error(), "ip6tables") {
+		t.Fatalf("Close = %v, want the ip6tables rules it could not remove", err)
+	}
+}
+
+// TestNewIPv6WithoutIP6Tables checks that the IPv6 traffic cannot be redirected without ip6tables, and that the error says it is not supported.
+func TestNewIPv6WithoutIP6Tables(t *testing.T) {
+	installFakeNetfilter(t)
+	dir := t.TempDir()
+	for _, command := range []string{"iptables", "ipset"} {
+		path, err := exec.LookPath(command)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(path, filepath.Join(dir, command)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	if _, err := New(spec.IPv4, nil, nil); err != nil {
+		t.Fatalf("New(IPv4) = %v", err)
+	}
+	if _, err := New(spec.IPv6, nil, nil); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("New(IPv6) = %v, want an error that wraps errors.ErrUnsupported", err)
+	}
+}
+
+// TestIPTablesIPv6PacketFlow checks that the flow of a datagram redirected to the IPv6 relay is read back.
+func TestIPTablesIPv6PacketFlow(t *testing.T) {
+	installFakeNetfilter(t)
+	installFakeIP6Tables(t)
+	relay := netip.MustParseAddrPort("[::1]:1081")
+	useFakeKernel(t, map[flowTuple]flowTuple{
+		udpTuple("[::1]:1081", "[2001:db8::5]:40000"): udpTuple("[2001:db8::5]:40000", "[2001:4860:4860::8888]:443"),
+		udpTuple("[::1]:1081", "[::1]:50000"):         udpTuple("[::1]:50000", "[::1]:1081"),
+	})
+	rules := &Redirector{f: ipv6Family}
+	if err := rules.Redirect(spec.Ports{UDP: int(relay.Port())}); err != nil {
+		t.Fatalf("Redirect: %v", err)
+	}
+	defer rules.Close()
+	local := net.UDPAddrFromAddrPort(relay)
+	client, dst, err := rules.PacketFlow(local, udpAddr("[2001:db8::5]:40000"))
+	if err != nil || client.String() != "[2001:db8::5]:40000" || dst.String() != "[2001:4860:4860::8888]:443" {
+		t.Errorf("PacketFlow = %v, %v, %v", client, dst, err)
+	}
+	if _, _, err := rules.PacketFlow(local, udpAddr("[::1]:50000")); err == nil {
+		t.Error("a datagram sent to the relay itself was placed")
+	}
+	if _, _, err := rules.PacketFlow(local, udpAddr("192.168.1.5:40000")); err == nil {
+		t.Error("an IPv4 datagram to the IPv6 relay was placed")
+	}
 }

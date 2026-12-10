@@ -14,3 +14,18 @@ type Ports struct {
 	// The queries the relay sends on are kept out of the redirection like the rest of the traffic of the proxy, by the sockets of the bypass package, so the queries a client sends to the server of the relay itself are relayed like the queries to any other server.
 	DNS int
 }
+
+// Family is the address family a Redirector redirects the traffic of, each family has a Redirector of its own.
+type Family int
+
+const (
+	IPv4 Family = iota
+	IPv6
+)
+
+func (f Family) String() string {
+	if f == IPv6 {
+		return "IPv6"
+	}
+	return "IPv4"
+}

@@ -25,6 +25,8 @@ const (
 
 	ctaIPv4Src = 1
 	ctaIPv4Dst = 2
+	ctaIPv6Src = 3
+	ctaIPv6Dst = 4
 
 	ctaProtoNum     = 1
 	ctaProtoSrcPort = 2
@@ -98,7 +100,7 @@ func (c *conntrack) Close() error {
 func (c *conntrack) original(reply flowTuple) (flowTuple, error) {
 	var orig flowTuple
 	found := false
-	err := c.request(conntrackGet, syscall.NLM_F_REQUEST, tupleAttr(ctaTupleReply, reply), func(payload []byte) {
+	err := c.request(conntrackGet, syscall.NLM_F_REQUEST, addrFamily(reply), tupleAttr(ctaTupleReply, reply), func(payload []byte) {
 		if tuple, ok := parseTuple(parseAttrs(payload)[ctaTupleOrig]); ok {
 			orig, found = tuple, true
 		}
@@ -115,12 +117,12 @@ func (c *conntrack) original(reply flowTuple) (flowTuple, error) {
 // forget makes the kernel forget a flow, reply is the flow as its destination answers it. The next packet of the flow starts a new one, which is translated by the rules that are installed then.
 func (c *conntrack) forget(reply flowTuple) error {
 	// The request always carries a flow, without one it would empty the table of the kernel.
-	return c.request(conntrackDelete, syscall.NLM_F_REQUEST|syscall.NLM_F_ACK, tupleAttr(ctaTupleReply, reply), nil)
+	return c.request(conntrackDelete, syscall.NLM_F_REQUEST|syscall.NLM_F_ACK, addrFamily(reply), tupleAttr(ctaTupleReply, reply), nil)
 }
 
-// flows calls yield for every IPv4 flow the kernel tracks, with both of its directions.
-func (c *conntrack) flows(yield func(orig, reply flowTuple)) error {
-	return c.request(conntrackGet, syscall.NLM_F_REQUEST|syscall.NLM_F_DUMP, nil, func(payload []byte) {
+// flows calls yield for every flow of the address family af, syscall.AF_INET or syscall.AF_INET6, the kernel tracks, with both of its directions.
+func (c *conntrack) flows(af uint8, yield func(orig, reply flowTuple)) error {
+	return c.request(conntrackGet, syscall.NLM_F_REQUEST|syscall.NLM_F_DUMP, af, nil, func(payload []byte) {
 		attrs := parseAttrs(payload)
 		orig, ok := parseTuple(attrs[ctaTupleOrig])
 		if !ok {
@@ -135,7 +137,7 @@ func (c *conntrack) flows(yield func(orig, reply flowTuple)) error {
 }
 
 // request sends one message to the connection tracking and reads the answer, yield is called with the attributes of every flow it carries.
-func (c *conntrack) request(message, flags uint16, attrs []byte, yield func(payload []byte)) error {
+func (c *conntrack) request(message, flags uint16, af uint8, attrs []byte, yield func(payload []byte)) error {
 	c.mut.Lock()
 	defer c.mut.Unlock()
 
@@ -149,7 +151,7 @@ func (c *conntrack) request(message, flags uint16, attrs []byte, yield func(payl
 	host.PutUint16(msg[4:6], nfnlSubsysConntrack<<8|message)
 	host.PutUint16(msg[6:8], flags)
 	host.PutUint32(msg[8:12], seq)
-	msg[nlmsgHeaderLen] = syscall.AF_INET
+	msg[nlmsgHeaderLen] = af
 	msg = append(msg, attrs...)
 	host.PutUint32(msg[0:4], uint32(len(msg)))
 
@@ -215,14 +217,26 @@ func (c *conntrack) request(message, flags uint16, attrs []byte, yield func(payl
 	}
 }
 
-// tupleAttr encodes one direction of a flow as the attribute typ.
+// addrFamily returns the address family of a flow, the one its source has.
+func addrFamily(tuple flowTuple) uint8 {
+	if tuple.src.Addr().Is4() {
+		return syscall.AF_INET
+	}
+	return syscall.AF_INET6
+}
+
+// tupleAttr encodes one direction of a flow as the attribute typ, an IPv4 flow with IPv4 addresses and any other with IPv6 addresses.
 func tupleAttr(typ uint16, tuple flowTuple) []byte {
-	src, dst := tuple.src.Addr().As4(), tuple.dst.Addr().As4()
+	var ip []byte
+	if addrFamily(tuple) == syscall.AF_INET {
+		src, dst := tuple.src.Addr().As4(), tuple.dst.Addr().As4()
+		ip = nestedAttr(ctaTupleIP, attr(ctaIPv4Src, src[:]), attr(ctaIPv4Dst, dst[:]))
+	} else {
+		src, dst := tuple.src.Addr().As16(), tuple.dst.Addr().As16()
+		ip = nestedAttr(ctaTupleIP, attr(ctaIPv6Src, src[:]), attr(ctaIPv6Dst, dst[:]))
+	}
 	return nestedAttr(typ,
-		nestedAttr(ctaTupleIP,
-			attr(ctaIPv4Src, src[:]),
-			attr(ctaIPv4Dst, dst[:]),
-		),
+		ip,
 		nestedAttr(ctaTupleProto,
 			attr(ctaProtoNum, []byte{tuple.proto}),
 			attr(ctaProtoSrcPort, binary.BigEndian.AppendUint16(nil, tuple.src.Port())),
@@ -264,20 +278,26 @@ func parseAttrs(data []byte) map[uint16][]byte {
 	return attrs
 }
 
-// parseTuple decodes one direction of an IPv4 flow with ports, anything else is not ok.
+// parseTuple decodes one direction of an IPv4 or IPv6 flow with ports, anything else is not ok.
 func parseTuple(data []byte) (flowTuple, bool) {
 	attrs := parseAttrs(data)
 	ip := parseAttrs(attrs[ctaTupleIP])
 	proto := parseAttrs(attrs[ctaTupleProto])
 
 	src, dst := ip[ctaIPv4Src], ip[ctaIPv4Dst]
+	size := 4
+	if src == nil && dst == nil {
+		src, dst, size = ip[ctaIPv6Src], ip[ctaIPv6Dst], 16
+	}
 	num, srcPort, dstPort := proto[ctaProtoNum], proto[ctaProtoSrcPort], proto[ctaProtoDstPort]
-	if len(src) != 4 || len(dst) != 4 || len(num) != 1 || len(srcPort) != 2 || len(dstPort) != 2 {
+	if len(src) != size || len(dst) != size || len(num) != 1 || len(srcPort) != 2 || len(dstPort) != 2 {
 		return flowTuple{}, false
 	}
+	srcAddr, _ := netip.AddrFromSlice(src)
+	dstAddr, _ := netip.AddrFromSlice(dst)
 	return flowTuple{
 		proto: num[0],
-		src:   netip.AddrPortFrom(netip.AddrFrom4([4]byte(src)), binary.BigEndian.Uint16(srcPort)),
-		dst:   netip.AddrPortFrom(netip.AddrFrom4([4]byte(dst)), binary.BigEndian.Uint16(dstPort)),
+		src:   netip.AddrPortFrom(srcAddr, binary.BigEndian.Uint16(srcPort)),
+		dst:   netip.AddrPortFrom(dstAddr, binary.BigEndian.Uint16(dstPort)),
 	}, true
 }

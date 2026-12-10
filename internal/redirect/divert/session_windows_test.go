@@ -274,7 +274,7 @@ func TestRewriteBypass(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Merge: %v", err)
 	}
-	session := &divertSession{snetPort: 1080, udpPort: 1081, bypass: bypass}
+	session := &divertSession{snetPort: 1080, udpPort: 1081, bypass: bypassRanges{v4: bypass}}
 	other := [4]byte{1, 2, 3, 4}
 
 	expectPassed(t, session, tcpPacket(testLocal, testRemote, 50000, 443, tcpSYN), true)
@@ -339,5 +339,113 @@ func udpPacket(src, dst [4]byte, srcPort, dstPort uint16) []byte {
 	copy(packet[16:20], dst[:])
 	binary.BigEndian.PutUint16(packet[20:22], srcPort)
 	binary.BigEndian.PutUint16(packet[22:24], dstPort)
+	return packet
+}
+
+var (
+	testLocal6  = [16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 2}
+	testRemote6 = [16]byte{0x26, 0x06, 0x28, 0x00, 15: 0x34}
+)
+
+// TestRewriteIPv6 checks that the IPv6 connections and datagrams of a client are reflected like the IPv4 ones, that an IPv6 flow and an IPv4 flow from the same port are told apart, each by the loop of its family, and that the loop of a family leaves the other alone.
+func TestRewriteIPv6(t *testing.T) {
+	defer redirected.reset()
+	session := &divertSession{snetPort: 1080, udpPort: 1081, ipv6: true}
+
+	expectReflected(t, session,
+		tcp6Packet(testLocal6, testRemote6, 50000, 443, tcpSYN),
+		tcp6Packet(testRemote6, testLocal6, 50000, 1080, tcpSYN))
+	expectReflected(t, session,
+		tcp6Packet(testLocal6, testRemote6, 1080, 50000, tcpSYN|tcpACK),
+		tcp6Packet(testRemote6, testLocal6, 443, 50000, tcpSYN|tcpACK))
+	if port, _, ok := redirected.lookup(syscall.IPPROTO_TCP, testRemote6[:], 50000); !ok || port != 443 {
+		t.Fatalf("the IPv6 connection was looked up at %d, %v, want 443", port, ok)
+	}
+
+	// The same port to an IPv4 destination is another flow, of the loop of the IPv4 traffic.
+	expectPassed(t, session, tcpPacket(testLocal, testRemote, 50000, 80, tcpSYN), true)
+	expectReflected(t, &divertSession{snetPort: 1080, udpPort: 1081},
+		tcpPacket(testLocal, testRemote, 50000, 80, tcpSYN),
+		tcpPacket(testRemote, testLocal, 50000, 1080, tcpSYN))
+	if port, _, ok := redirected.lookup(syscall.IPPROTO_TCP, testRemote6[:], 50000); !ok || port != 443 {
+		t.Fatalf("the IPv4 connection took the place of the IPv6 one: %d, %v", port, ok)
+	}
+
+	expectReflected(t, session,
+		udp6Packet(testLocal6, testRemote6, 50002, 443),
+		udp6Packet(testRemote6, testLocal6, 50002, 1081))
+	expectReflected(t, session,
+		udp6Packet(testLocal6, testRemote6, 1081, 50002),
+		udp6Packet(testRemote6, testLocal6, 443, 50002))
+
+	// A datagram another machine sends first is answered directly.
+	expectPassed(t, session, udp6Packet(testRemote6, testLocal6, 61000, 51820), false)
+	expectPassed(t, session, udp6Packet(testLocal6, testRemote6, 51820, 61000), true)
+
+	// The loop of the IPv4 traffic does not look at the IPv6 traffic, and an IPv6 packet with an extension header is never looked at.
+	expectPassed(t, &divertSession{snetPort: 1080}, tcp6Packet(testLocal6, testRemote6, 50003, 443, tcpSYN), true)
+	extension := tcp6Packet(testLocal6, testRemote6, 50004, 443, tcpSYN)
+	extension[6] = 0 // a hop-by-hop options header
+	expectPassed(t, session, extension, true)
+	expectPassed(t, session, tcp6Packet(testLocal6, testRemote6, 50005, 443, tcpSYN)[:44], true)
+}
+
+// TestForgetFamily checks that the flows of one family are forgotten while those of the other stay.
+func TestForgetFamily(t *testing.T) {
+	defer redirected.reset()
+	now := time.Now()
+	redirected.open(syscall.IPPROTO_TCP, testRemote[:], 50000, 443, now)
+	redirected.open(syscall.IPPROTO_TCP, testRemote6[:], 50000, 443, now)
+
+	redirected.forget(true)
+	if _, _, ok := redirected.lookup(syscall.IPPROTO_TCP, testRemote6[:], 50000); ok {
+		t.Error("the IPv6 flow was not forgotten")
+	}
+	if _, _, ok := redirected.lookup(syscall.IPPROTO_TCP, testRemote[:], 50000); !ok {
+		t.Error("the IPv4 flow was forgotten with the IPv6 ones")
+	}
+	redirected.forget(false)
+	if _, _, ok := redirected.lookup(syscall.IPPROTO_TCP, testRemote[:], 50000); ok {
+		t.Error("the IPv4 flow was not forgotten")
+	}
+}
+
+// TestRewriteBypassIPv6 checks the IPv6 networks the loop has to leave alone itself.
+func TestRewriteBypassIPv6(t *testing.T) {
+	defer redirected.reset()
+	bypass6, err := cidr.Merge6([]string{"2606:2800::/32"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := &divertSession{snetPort: 1080, ipv6: true, bypass: bypassRanges{v6: bypass6}}
+	expectPassed(t, session, tcp6Packet(testLocal6, testRemote6, 50000, 443, tcpSYN), true)
+	other := testRemote6
+	other[3] = 1
+	expectReflected(t, session,
+		tcp6Packet(testLocal6, other, 50000, 443, tcpSYN),
+		tcp6Packet(other, testLocal6, 50000, 1080, tcpSYN))
+}
+
+// tcp6Packet builds the headers of an IPv6 TCP packet, the fields the rewriting does not look at are left at zero.
+func tcp6Packet(src, dst [16]byte, srcPort, dstPort uint16, flags uint8) []byte {
+	packet := make([]byte, 60)
+	packet[0] = 6 << 4
+	packet[6] = syscall.IPPROTO_TCP
+	copy(packet[8:24], src[:])
+	copy(packet[24:40], dst[:])
+	binary.BigEndian.PutUint16(packet[40:42], srcPort)
+	binary.BigEndian.PutUint16(packet[42:44], dstPort)
+	packet[53] = flags
+	return packet
+}
+
+func udp6Packet(src, dst [16]byte, srcPort, dstPort uint16) []byte {
+	packet := make([]byte, 48)
+	packet[0] = 6 << 4
+	packet[6] = syscall.IPPROTO_UDP
+	copy(packet[8:24], src[:])
+	copy(packet[24:40], dst[:])
+	binary.BigEndian.PutUint16(packet[40:42], srcPort)
+	binary.BigEndian.PutUint16(packet[42:44], dstPort)
 	return packet
 }

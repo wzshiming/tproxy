@@ -20,11 +20,13 @@ type Redirector struct {
 	bypassCidrs []string
 	bypassPorts []int
 	session     *divertSession
+	// ipv6 reflects the IPv6 traffic, the IPv4 traffic otherwise.
+	ipv6 bool
 }
 
-// New returns the redirector, the WinDivert handle is only opened by Redirect.
-func New(bypassRoutes []string, bypassPorts []int) (*Redirector, error) {
-	return &Redirector{bypassCidrs: bypassRoutes, bypassPorts: bypassPorts}, nil
+// New returns the redirector of the traffic of a family, the WinDivert handle is only opened by Redirect.
+func New(family spec.Family, bypassRoutes []string, bypassPorts []int) (*Redirector, error) {
+	return &Redirector{bypassCidrs: bypassRoutes, bypassPorts: bypassPorts, ipv6: family == spec.IPv6}, nil
 }
 
 // Redirect starts the reflection loop that sends the traffic of the machine to the proxy. A loop that is running is replaced, the flows it redirected stay in the table and go on with the new one.
@@ -50,7 +52,7 @@ func (w *Redirector) Redirect(ports spec.Ports) error {
 	if err != nil {
 		if w.session == nil {
 			// Nothing is reflected, the flows that were are over.
-			redirected.reset()
+			redirected.forget(w.ipv6)
 		}
 		return err
 	}
@@ -62,6 +64,7 @@ func (w *Redirector) Redirect(ports spec.Ports) error {
 		udpPort:  uint16(ports.UDP),
 		dnsPort:  uint16(ports.DNS),
 		bypass:   bypass,
+		ipv6:     w.ipv6,
 	}
 	session.wg.Add(1)
 	go session.serve()
@@ -75,22 +78,38 @@ func (w *Redirector) Redirect(ports spec.Ports) error {
 }
 
 // open opens the handle that captures the traffic the reflection loop has to see. The networks that are never redirected are left out by the filter of the handle, their traffic never leaves the kernel then. The driver only takes a filter of a limited size though, and a long list of networks does not fit into it. The handle is opened without them then and the networks are returned, the loop has to let their traffic through itself.
-func (w *Redirector) open(ports spec.Ports, priority int16) (*windivert.Handle, []cidr.Range, error) {
-	bypass, err := cidr.Merge(w.bypassCidrs)
+func (w *Redirector) open(ports spec.Ports, priority int16) (*windivert.Handle, bypassRanges, error) {
+	var bypass bypassRanges
+	var err error
+	if w.ipv6 {
+		bypass.v6, err = cidr.Merge6(w.bypassCidrs)
+	} else {
+		bypass.v4, err = cidr.Merge(w.bypassCidrs)
+	}
 	if err != nil {
-		return nil, nil, err
+		return nil, bypassRanges{}, err
 	}
 	handle, err := openHandle(w.filter(ports, bypass), priority)
-	if err == nil || len(bypass) == 0 {
-		return handle, nil, err
+	if err == nil || bypass.empty() {
+		return handle, bypassRanges{}, err
 	}
 
 	// Whatever the reason was, the filter without the networks fails for it as well when the networks were not the problem.
-	handle, retryErr := openHandle(w.filter(ports, nil), priority)
+	handle, retryErr := openHandle(w.filter(ports, bypassRanges{}), priority)
 	if retryErr != nil {
-		return nil, nil, err
+		return nil, bypassRanges{}, err
 	}
 	return handle, bypass, nil
+}
+
+// bypassRanges are the networks of the family of a Redirector that are never redirected, merged into ranges.
+type bypassRanges struct {
+	v4 []cidr.Range
+	v6 []cidr.Range6
+}
+
+func (b bypassRanges) empty() bool {
+	return len(b.v4) == 0 && len(b.v6) == 0
 }
 
 // Close stops the reflection, the traffic flows on its normal path again.
@@ -99,7 +118,7 @@ func (w *Redirector) Close() error {
 	defer w.mut.Unlock()
 
 	w.stop()
-	redirected.reset()
+	redirected.forget(w.ipv6)
 	return nil
 }
 

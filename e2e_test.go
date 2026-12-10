@@ -8,7 +8,6 @@ package tproxy_test
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -32,10 +31,14 @@ import (
 
 const (
 	// testDestination is the only address the tests redirect. Nothing listens on it, so a connection to it only succeeds when it is redirected.
-	testDestination     = "1.2.3.4"
-	testDestinationAddr = "1.2.3.4:8080"
-	testDestinationDNS  = "1.2.3.4:53"
-	testDestinationUDP  = "1.2.3.4:9053"
+	testDestination = "1.2.3.4"
+	// testDestination6 is the only IPv6 address the tests redirect.
+	testDestination6     = "2001:db8:200::4"
+	testDestinationAddr6 = "[" + testDestination6 + "]:8080"
+	testDestinationUDP6  = "[" + testDestination6 + "]:9053"
+	testDestinationAddr  = "1.2.3.4:8080"
+	testDestinationDNS   = "1.2.3.4:53"
+	testDestinationUDP   = "1.2.3.4:9053"
 
 	// testDestinationHalfClose is the destination that only answers once the client is done sending, see forwarder.
 	testDestinationHalfClose = "1.2.3.4:7001"
@@ -849,15 +852,21 @@ func TestE2EClean(t *testing.T) {
 	for _, p := range bypassAllExcept(t, testDestination) {
 		routes = append(routes, p.String())
 	}
-	r, err := redirect.New("", routes, nil)
-	if err != nil {
-		t.Fatalf("redirect.New: %v", err)
+	// The rules of both families are left behind, those of the IPv6 traffic where the backend can install them.
+	for _, family := range []redirect.Family{redirect.IPv4, redirect.IPv6} {
+		r, err := redirect.New("", family, routes, nil)
+		if family == redirect.IPv6 && errors.Is(err, errors.ErrUnsupported) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("redirect.New(%s): %v", family, err)
+		}
+		if err := r.Redirect(redirect.Ports{TCP: portOf(t, ln.Addr())}); err != nil {
+			t.Fatalf("Redirect(%s): %v", family, err)
+		}
+		// Clean cannot give back the reference on pf another process took, the leftover redirector returns its own at the end of the test.
+		t.Cleanup(func() { _ = r.Close() })
 	}
-	if err := r.Redirect(redirect.Ports{TCP: portOf(t, ln.Addr())}); err != nil {
-		t.Fatalf("Redirect: %v", err)
-	}
-	// Clean cannot give back the reference on pf another process took, the leftover redirector returns its own at the end of the test.
-	t.Cleanup(func() { _ = r.Close() })
 
 	requireRedirectionInstalled(t)
 
@@ -1029,21 +1038,26 @@ func testLogger(t *testing.T) *log.Logger {
 	return log.New(&logWatcher{t: t}, "[e2e] ", log.LstdFlags)
 }
 
-// bypassAllExcept returns the routes that cover every IPv4 address but the given one, they are the sibling network of the address at every prefix length.
+// bypassAllExcept returns the routes that cover every address of the family of the given one but itself, they are the sibling network of the address at every prefix length.
 func bypassAllExcept(t *testing.T, address string) []netip.Prefix {
 	t.Helper()
-	ip := net.ParseIP(address).To4()
-	if ip == nil {
-		t.Fatalf("%q is not an IPv4 address", address)
+	addr, err := netip.ParseAddr(address)
+	if err != nil {
+		t.Fatalf("%q is not an IP address: %v", address, err)
 	}
+	return siblings(addr.Unmap())
+}
 
-	value := binary.BigEndian.Uint32(ip)
-	routes := make([]netip.Prefix, 0, 32)
-	for bits := 1; bits <= 32; bits++ {
-		flipped := uint32(1) << (32 - bits)
-		var network [4]byte
-		binary.BigEndian.PutUint32(network[:], (value^flipped)&^(flipped-1))
-		routes = append(routes, netip.PrefixFrom(netip.AddrFrom4(network), bits))
+// siblings returns the sibling network of addr at every prefix length, together they cover every address of its family but addr.
+func siblings(addr netip.Addr) []netip.Prefix {
+	raw := addr.AsSlice()
+	routes := make([]netip.Prefix, 0, addr.BitLen())
+	for bits := 1; bits <= addr.BitLen(); bits++ {
+		sibling := slices.Clone(raw)
+		// The bit at the prefix length flipped, the host bits are masked off.
+		sibling[(bits-1)/8] ^= 0x80 >> ((bits - 1) % 8)
+		network, _ := netip.AddrFromSlice(sibling)
+		routes = append(routes, netip.PrefixFrom(network, bits).Masked())
 	}
 	return routes
 }
@@ -1298,22 +1312,27 @@ func installedRules(t *testing.T) []string {
 	var rules []string
 	switch runtime.GOOS {
 	case "darwin":
-		// The anchors hold the nat, rdr and route-to rules of tproxy and the rule that keeps track of the inbound flows, and the main ruleset holds the hooks of the anchors.
-		for _, args := range [][]string{
-			{"-a", "tproxy", "-s", "rules"},
-			{"-a", "tproxy", "-s", "nat"},
-			{"-a", "tproxy-inbound", "-s", "rules"},
-		} {
-			rules = append(rules, matchingLines(t, exec.Command("pfctl", args...), "route-to", "rdr", "nat on", "if-bound", "pass in")...)
+		// The anchors of each family hold the nat, rdr and route-to rules of tproxy and the rule that keeps track of the inbound flows, and the main ruleset holds the hooks of the anchors.
+		for _, anchor := range []string{"tproxy", "tproxy6"} {
+			for _, args := range [][]string{
+				{"-a", anchor, "-s", "rules"},
+				{"-a", anchor, "-s", "nat"},
+				{"-a", anchor + "-inbound", "-s", "rules"},
+			} {
+				rules = append(rules, matchingLines(t, exec.Command("pfctl", args...), "route-to", "rdr", "nat on", "if-bound", "pass in")...)
+			}
 		}
 		for _, args := range [][]string{
 			{"-s", "rules"},
 			{"-s", "nat"},
 		} {
-			rules = append(rules, matchingLines(t, exec.Command("pfctl", args...), `"tproxy"`, `"tproxy-inbound"`)...)
+			rules = append(rules, matchingLines(t, exec.Command("pfctl", args...), `"tproxy"`, `"tproxy-inbound"`, `"tproxy6"`, `"tproxy6-inbound"`)...)
 		}
 	case "linux":
 		rules = matchingLines(t, exec.Command("iptables", "-t", "nat", "-S"), "SNET")
+		if _, err := exec.LookPath("ip6tables"); err == nil {
+			rules = append(rules, matchingLines(t, exec.Command("ip6tables", "-t", "nat", "-S"), "SNET")...)
+		}
 	}
 	return rules
 }

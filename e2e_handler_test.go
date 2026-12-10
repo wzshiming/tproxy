@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -72,7 +73,7 @@ func (o testOptions) assemble() (h flow.Handler, cfg tproxy.Config, opts tproxy.
 		Listen:         o.Listen,
 		UDP:            o.UDP,
 		DNS:            o.DNS != "",
-		Bypass:         o.Bypass,
+		Bypass:         withIPv6Bypass(o.Bypass),
 		UDPBypassPorts: o.UDPBypassPorts,
 	}
 	return h, cfg, tproxy.Options{Logger: o.Logger}, stop
@@ -254,4 +255,14 @@ func expectDNSAnswer(t *testing.T, name string) {
 	if addr != testDNSAnswer {
 		t.Fatalf("the DNS answer for %s is %s, want %s", name, addr, testDNSAnswer)
 	}
+}
+
+// withIPv6Bypass adds the networks that cover every IPv6 address but testDestination6 to a list without IPv6 networks: the IPv6 traffic is captured as well, and the traffic of the machine has to keep flowing while a test runs.
+func withIPv6Bypass(bypass []netip.Prefix) []netip.Prefix {
+	for _, p := range bypass {
+		if p.Addr().Is6() {
+			return bypass
+		}
+	}
+	return append(slices.Clone(bypass), siblings(netip.MustParseAddr(testDestination6))...)
 }

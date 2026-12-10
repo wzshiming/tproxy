@@ -1,8 +1,8 @@
 // Package bypass opens the sockets of the program that serves the redirected traffic, and keeps them out of the redirection. A socket that is opened any other way while the traffic of the machine is redirected is captured like the socket of any other program, and what the proxy sends on behalf of a client would come back to the proxy, over and over.
 //
-// How a socket is told apart depends on the platform: Linux marks it, macOS sets a byte of the IP header of what it sends, and Windows, which has neither, binds it to a port of a reserved range, 40000 to 44999.
+// How a socket is told apart depends on the platform: Linux marks it, macOS sets a byte of the IP header of what it sends and binds it to a port of a reserved range, 40000 to 44999, which is what tells its IPv6 traffic apart, and Windows, which has no mark, binds it to such a port alone.
 //
-// Only IPv4 is redirected, a socket of this package reaches an IPv6 destination like any other socket does.
+// A socket of this package stays out of the redirection of both address families.
 package bypass
 
 import (

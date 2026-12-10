@@ -3,18 +3,52 @@ package iptables
 import (
 	"bytes"
 	"fmt"
+	"net/netip"
 	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
+	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
 const (
-	chainName     = "SNET"
-	bypassSetName = "BYPASS_SNET"
-	ruleComment   = "tproxy"
+	chainName   = "SNET"
+	ruleComment = "tproxy"
+)
+
+// family is one address family of the rules: its command, the set of its bypassed networks and the address a REDIRECT rule sends its traffic to.
+type family struct {
+	command string
+	// addrFamily is the address family of the connection tracking, syscall.AF_INET or syscall.AF_INET6.
+	addrFamily uint8
+	// setName and setFamily name the ipset of the bypassed networks of the family.
+	setName, setFamily string
+	// relayHost is where a REDIRECT rule sends what the machine itself sends, the loopback address of the family.
+	relayHost netip.Addr
+	// networks keeps the networks of the family.
+	networks func([]string) []string
+}
+
+var (
+	ipv4 = &family{
+		command:    "iptables",
+		addrFamily: syscall.AF_INET,
+		setName:    "BYPASS_SNET",
+		setFamily:  "inet",
+		relayHost:  netip.AddrFrom4([4]byte{127, 0, 0, 1}),
+		networks:   cidr.IPv4Only,
+	}
+	ipv6Family = &family{
+		command:    "ip6tables",
+		addrFamily: syscall.AF_INET6,
+		setName:    "BYPASS_SNET6",
+		setFamily:  "inet6",
+		relayHost:  netip.IPv6Loopback(),
+		networks:   cidr.IPv6Only,
+	}
 )
 
 // The rules that send the traffic of the nat OUTPUT chain into the chain of this package.
@@ -68,17 +102,17 @@ func rule(prefix []string, spec []string) []string {
 	return append(args, "-m", "comment", "--comment", ruleComment)
 }
 
-// iptables runs the command, waiting for the lock of the tables when another program is changing them instead of failing on it.
-func iptables(args ...string) error {
-	_, err := iptablesOutput(args...)
+// run runs the command of the family, waiting for the lock of the tables when another program is changing them instead of failing on it.
+func (f *family) run(args ...string) error {
+	_, err := f.output(args...)
 	return err
 }
 
-// iptablesOutput runs the command like iptables does and returns what it printed.
-func iptablesOutput(args ...string) (string, error) {
-	out, err := exec.Command("iptables", append([]string{"-w"}, args...)...).CombinedOutput()
+// output runs the command of the family like run does and returns what it printed.
+func (f *family) output(args ...string) (string, error) {
+	out, err := exec.Command(f.command, append([]string{"-w"}, args...)...).CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("iptables %s: %s: %w", strings.Join(args, " "), bytes.TrimSpace(out), err)
+		return "", fmt.Errorf("%s %s: %s: %w", f.command, strings.Join(args, " "), bytes.TrimSpace(out), err)
 	}
 	return string(out), nil
 }

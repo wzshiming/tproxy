@@ -11,24 +11,24 @@ import (
 // machine is the redirection of this machine, which every Capture goes through.
 var machine = &redirection{newRedirector: redirect.New}
 
-// redirection holds the rules that redirect the traffic of the machine: a machine has one set, so one Capture at a time holds it.
+// redirection holds the rules that redirect the traffic of the machine: a machine has one set for each address family, so one Capture at a time holds them.
 type redirection struct {
 	// newRedirector is redirect.New, a test puts a fake in its place.
-	newRedirector func(backend string, bypassRoutes []string, bypassPorts []int) (redirect.Redirector, error)
+	newRedirector func(backend string, family redirect.Family, bypassRoutes []string, bypassPorts []int) (redirect.Redirector, error)
 
 	mut sync.Mutex
-	// rules are the rules installed, nil while nothing is redirected.
-	rules redirect.Redirector
+	// rules are the rules installed for each family, nil while nothing of the family is redirected.
+	rules map[redirect.Family]redirect.Redirector
 }
 
-// install creates the rules of cfg and redirects the traffic of the machine to ports with them, unless rules are installed already.
-func (m *redirection) install(cfg Config, ports redirect.Ports) (redirect.Redirector, error) {
+// install creates the rules of cfg for the traffic of family and redirects that traffic to ports with them, unless rules are installed for it already. The error wraps errors.ErrUnsupported when the backend cannot redirect the family.
+func (m *redirection) install(cfg Config, family redirect.Family, ports redirect.Ports) (redirect.Redirector, error) {
 	m.mut.Lock()
 	defer m.mut.Unlock()
-	if m.rules != nil {
+	if m.rules[family] != nil {
 		return nil, errors.New("tproxy: the traffic of the machine is already redirected by another Capture")
 	}
-	rules, err := m.newRedirector(cfg.Backend, cfg.bypassRoutes(), cfg.UDPBypassPorts)
+	rules, err := m.newRedirector(cfg.Backend, family, cfg.bypassRoutes(), cfg.UDPBypassPorts)
 	if err != nil {
 		return nil, fmt.Errorf("tproxy: %w", err)
 	}
@@ -37,7 +37,10 @@ func (m *redirection) install(cfg Config, ports redirect.Ports) (redirect.Redire
 		_ = rules.Close()
 		return nil, fmt.Errorf("tproxy: %w", err)
 	}
-	m.rules = rules
+	if m.rules == nil {
+		m.rules = map[redirect.Family]redirect.Redirector{}
+	}
+	m.rules[family] = rules
 	return rules, nil
 }
 
@@ -45,8 +48,10 @@ func (m *redirection) install(cfg Config, ports redirect.Ports) (redirect.Redire
 func (m *redirection) remove(rules redirect.Redirector) error {
 	m.mut.Lock()
 	defer m.mut.Unlock()
-	if m.rules == rules {
-		m.rules = nil
+	for family, installed := range m.rules {
+		if installed == rules {
+			delete(m.rules, family)
+		}
 	}
 	if err := rules.Close(); err != nil {
 		return fmt.Errorf("tproxy: %w", err)

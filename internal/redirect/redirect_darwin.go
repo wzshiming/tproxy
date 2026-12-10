@@ -8,7 +8,7 @@ import (
 const DefaultBackend = "pf"
 
 func init() {
-	Register(DefaultBackend, func(bypassRoutes []string, bypassPorts []int) (Redirector, error) {
-		return pf.New(bypassRoutes, bypassPorts)
+	Register(DefaultBackend, func(family Family, bypassRoutes []string, bypassPorts []int) (Redirector, error) {
+		return pf.New(family, bypassRoutes, bypassPorts)
 	})
 }

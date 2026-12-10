@@ -95,7 +95,7 @@ func kernelMessage(typ uint16, seq uint32, payload []byte) []byte {
 
 // kernelFlow is the message the kernel describes a flow with.
 func kernelFlow(seq uint32, orig, reply flowTuple) []byte {
-	payload := []byte{syscall.AF_INET, 0, 0, 0}
+	payload := []byte{addrFamily(orig), 0, 0, 0}
 	payload = append(payload, tupleAttr(ctaTupleOrig, orig)...)
 	payload = append(payload, tupleAttr(ctaTupleReply, reply)...)
 	// The status of the flow, and whatever else the kernel adds.
@@ -226,7 +226,7 @@ func TestConntrackFlows(t *testing.T) {
 	})
 
 	var got [][2]flowTuple
-	err := flows.flows(func(orig, reply flowTuple) {
+	err := flows.flows(syscall.AF_INET, func(orig, reply flowTuple) {
 		got = append(got, [2]flowTuple{orig, reply})
 	})
 	if err != nil {
@@ -267,5 +267,43 @@ func TestConntrackForget(t *testing.T) {
 	defer mut.Unlock()
 	if !slices.Equal(forgotten, []flowTuple{reply}) {
 		t.Fatalf("the kernel forgot %v, want %v", forgotten, reply)
+	}
+}
+
+// TestConntrackIPv6 checks that an IPv6 flow is asked for in the IPv6 family and with IPv6 addresses, and read back.
+func TestConntrackIPv6(t *testing.T) {
+	orig := udpTuple("[2001:db8::5]:40000", "[2001:4860:4860::8888]:443")
+	reply := udpTuple("[::1]:1081", "[2001:db8::5]:40000")
+	flows := fakeKernel(t, func(request kernelRequest) [][]byte {
+		if request.family != syscall.AF_INET6 {
+			t.Errorf("the request is of the family %d, want %d", request.family, syscall.AF_INET6)
+		}
+		ip := parseAttrs(parseAttrs(request.attrs[ctaTupleReply])[ctaTupleIP])
+		if len(ip[ctaIPv6Src]) != 16 || len(ip[ctaIPv6Dst]) != 16 || ip[ctaIPv4Src] != nil {
+			t.Errorf("the request does not carry IPv6 addresses: %v", ip)
+		}
+		if got := request.reply(t); got != reply {
+			t.Errorf("the request asks for %v, want %v", got, reply)
+		}
+		return [][]byte{kernelFlow(request.seq, orig, reply)}
+	})
+	got, err := flows.original(reply)
+	if err != nil {
+		t.Fatalf("original: %v", err)
+	}
+	if got != orig {
+		t.Fatalf("original = %v, want %v", got, orig)
+	}
+}
+
+func TestParseTupleRoundTrip(t *testing.T) {
+	for _, tuple := range []flowTuple{
+		udpTuple("192.168.1.5:40000", "8.8.8.8:443"),
+		udpTuple("[2001:db8::5]:40000", "[2001:db8::1]:53"),
+	} {
+		got, ok := parseTuple(parseAttrs(tupleAttr(ctaTupleOrig, tuple))[ctaTupleOrig])
+		if !ok || got != tuple {
+			t.Errorf("parseTuple(tupleAttr(%v)) = %v, %v", tuple, got, ok)
+		}
 	}
 }
