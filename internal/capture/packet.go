@@ -21,9 +21,6 @@ const (
 	// defaultMaxSessions is how many sessions may be live at once.
 	defaultMaxSessions = 4096
 
-	// defaultQueueLen is how many datagrams a session holds for its handler.
-	defaultQueueLen = 128
-
 	// maxTargets bounds the destinations a session remembers, the ones its client sent to and may be answered from. The one that was quiet for the longest time makes room for a new one.
 	maxTargets = 1024
 
