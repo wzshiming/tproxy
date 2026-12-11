@@ -54,6 +54,13 @@ type Packet struct {
 
 	// flowCheck replaces defaultFlowCheck in a test.
 	flowCheck time.Duration
+	// placeFor replaces flowCheck as how long what Flow told stands, in a test whose Flow tells another flow for the same address, which no packet filter does.
+	placeFor time.Duration
+
+	// placed are the flows Flow told for the addresses datagrams came from, and when; Serve alone uses them.
+	placed map[netip.AddrPort]placement
+	// swept is when placed was last rid of the flows that are too old.
+	swept time.Time
 
 	mu       sync.Mutex
 	stopped  bool
@@ -81,6 +88,7 @@ func (p *Packet) Serve(ctx context.Context, pc net.PacketConn) error {
 	p.mu.Lock()
 	p.stopped, p.sessions = false, map[netip.AddrPort]*session{}
 	p.mu.Unlock()
+	p.placed, p.swept = map[netip.AddrPort]placement{}, time.Time{}
 
 	buf := make([]byte, maxPacketSize)
 	var delay time.Duration
@@ -145,21 +153,65 @@ func (p *Packet) receive(ctx context.Context, g *flows, pc net.PacketConn, local
 	s.deliver(datagram{payload: append([]byte(nil), payload...), target: dst}, remote, known)
 }
 
+// placement is what Flow told about the datagrams from one address, and when.
+type placement struct {
+	client, dst netip.AddrPort
+	asked       time.Time
+}
+
 // flow asks where a datagram the relay received from remote comes from and where it was meant to go, an IPv4 address is unmapped the way the sessions and their destinations are named. known is false when the flow is the one of FallbackPort.
+//
+// Asking takes a call into the kernel, too many for every datagram of a busy flow. The packet filter knows a flow by the address the relay receives it from, and keeps it for longer than flowCheck after its last datagram: what Flow told for an address stands for the datagrams that follow within flowCheck after it was asked, it is asked again after that. A flow the packet filter forgot in between, flushed by hand, goes by what was told for its address until then.
 func (p *Packet) flow(local, remote *net.UDPAddr) (client, dst netip.AddrPort, known bool, err error) {
-	client, dst, err = p.Flow(local, remote)
-	if err != nil {
-		if p.FallbackPort == 0 {
-			return client, dst, false, err
-		}
-		from := unmap(remote.AddrPort())
-		unspecified := netip.IPv4Unspecified()
-		if from.Addr().Is6() {
-			unspecified = netip.IPv6Unspecified()
-		}
-		return from, netip.AddrPortFrom(unspecified, p.FallbackPort), false, nil
+	now := time.Now()
+	from := unmap(remote.AddrPort())
+	if placed, ok := p.placed[from]; ok && now.Sub(placed.asked) < p.placedFor() {
+		return placed.client, placed.dst, true, nil
 	}
-	return unmap(client), unmap(dst), true, nil
+	client, dst, err = p.Flow(local, remote)
+	if err == nil {
+		client, dst = unmap(client), unmap(dst)
+		p.place(from, placement{client: client, dst: dst, asked: now})
+		return client, dst, true, nil
+	}
+	delete(p.placed, from)
+	if p.FallbackPort == 0 {
+		return client, dst, false, err
+	}
+	unspecified := netip.IPv4Unspecified()
+	if from.Addr().Is6() {
+		unspecified = netip.IPv6Unspecified()
+	}
+	return from, netip.AddrPortFrom(unspecified, p.FallbackPort), false, nil
+}
+
+// place remembers what Flow told for the datagrams from an address, and forgets the flows that are too old to stand from time to time.
+func (p *Packet) place(from netip.AddrPort, placed placement) {
+	if check := p.placedFor(); placed.asked.Sub(p.swept) >= check {
+		p.swept = placed.asked
+		for addr, old := range p.placed {
+			if placed.asked.Sub(old.asked) >= check {
+				delete(p.placed, addr)
+			}
+		}
+	}
+	p.placed[from] = placed
+}
+
+// placedFor is how long what Flow told stands, see flow.
+func (p *Packet) placedFor() time.Duration {
+	if p.placeFor > 0 {
+		return p.placeFor
+	}
+	return p.check()
+}
+
+// check is how long a destination may be quiet before the packet filter is asked again about its flow, see answerable.
+func (p *Packet) check() time.Duration {
+	if p.flowCheck > 0 {
+		return p.flowCheck
+	}
+	return defaultFlowCheck
 }
 
 // evict returns the session that makes room for one more, the one whose last datagram is the oldest, removed from the live ones; nil while there is room. The caller holds mu and closes it once it released mu.
@@ -224,11 +276,7 @@ func (p *Packet) stop() {
 //
 // The packet filter gives the answer the address of the destination for as long as it knows the flow, and it forgets a flow that is quiet before the session is over, after half a minute on Linux. The address the datagrams of the client came from means nothing after that, or it is the address of another flow by then: the answer would reach a socket that never asked, or carry the address of a destination that never sent it. A flow that was quiet is looked up again, and the answer is dropped when the flow is gone. The next datagram of the client opens it again.
 func (p *Packet) answerable(local *net.UDPAddr, s *session, dst netip.AddrPort, remote *net.UDPAddr, quiet time.Duration) bool {
-	check := p.flowCheck
-	if check <= 0 {
-		check = defaultFlowCheck
-	}
-	if quiet < check {
+	if quiet < p.check() {
 		return true
 	}
 	client, to, err := p.Flow(local, remote)

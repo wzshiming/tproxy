@@ -23,12 +23,15 @@ type PacketServer struct {
 	Flow         func(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error)
 	IdleTimeout  time.Duration
 	flowCheck    time.Duration
+	// placeFor is how long what Flow told stands: a Flow that tells the same client another destination every time needs it short.
+	placeFor time.Duration
 }
 
 func (s *PacketServer) Serve(ctx context.Context, pc net.PacketConn) error {
 	s.Packet.Handler = &udp.Handler{Dialer: s.Dialer, ListenConfig: s.ListenConfig, Idle: s.IdleTimeout}
 	s.Packet.Flow = s.Flow
 	s.Packet.flowCheck = s.flowCheck
+	s.Packet.placeFor = s.placeFor
 	return s.Packet.Serve(ctx, pc)
 }
 
@@ -126,6 +129,7 @@ func TestPacketServer(t *testing.T) {
 	var mut sync.Mutex
 	next := 0
 	server := &PacketServer{
+		placeFor: time.Nanosecond,
 		Flow: func(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error) {
 			mut.Lock()
 			defer mut.Unlock()
@@ -615,7 +619,7 @@ func TestPacketServerListen(t *testing.T) {
 	echo := startEcho(t, "echo:")
 
 	var to destinations
-	server := &PacketServer{Flow: to.flow}
+	server := &PacketServer{Flow: to.flow, placeFor: time.Nanosecond}
 	relay, listen := startListenServer(t, server)
 	client := newClient(t)
 
@@ -675,7 +679,7 @@ func TestPacketServerListenUnsolicited(t *testing.T) {
 	stranger := newClient(t)
 
 	var to destinations
-	server := &PacketServer{Flow: to.flow}
+	server := &PacketServer{Flow: to.flow, placeFor: time.Nanosecond}
 	relay, listen := startListenServer(t, server)
 	client := newClient(t)
 
@@ -755,7 +759,7 @@ func TestPacketServerListenLostFlow(t *testing.T) {
 	lateAddr := late.LocalAddr().(*net.UDPAddr)
 
 	var to destinations
-	server := &PacketServer{Flow: to.flow, flowCheck: 20 * time.Millisecond}
+	server := &PacketServer{Flow: to.flow, flowCheck: 20 * time.Millisecond, placeFor: time.Nanosecond}
 	relay, listen := startListenServer(t, server)
 	client := newClient(t)
 
@@ -977,5 +981,62 @@ func TestPacketServerStream(t *testing.T) {
 				time.Sleep(20 * time.Millisecond)
 			}
 		})
+	}
+}
+
+// TestPacketFlowPlaced checks that the packet filter is asked about the flow of an address once for the datagrams that follow within flowCheck, and again after that.
+func TestPacketFlowPlaced(t *testing.T) {
+	echo := startEcho(t, "echo:")
+	var asked atomic.Int32
+	server := &PacketServer{
+		flowCheck: 300 * time.Millisecond,
+		Flow: func(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error) {
+			asked.Add(1)
+			return remote.AddrPort(), echo.AddrPort(), nil
+		},
+	}
+	relay, _ := startPacketServer(t, server)
+	client := newClient(t)
+
+	for i := range 10 {
+		payload := strconv.Itoa(i)
+		if got := roundTripPacket(t, client, relay, payload); got != "echo:"+payload {
+			t.Fatalf("the answer is %q, want %q", got, "echo:"+payload)
+		}
+	}
+	if got := asked.Load(); got != 1 {
+		t.Fatalf("the flow was asked about %d times for 10 datagrams in a row, want 1", got)
+	}
+
+	// Another address is another flow.
+	other := newClient(t)
+	roundTripPacket(t, other, relay, "other")
+	if got := asked.Load(); got != 2 {
+		t.Fatalf("the flow was asked about %d times after another client, want 2", got)
+	}
+
+	time.Sleep(400 * time.Millisecond)
+	roundTripPacket(t, client, relay, "later")
+	if got := asked.Load(); got != 3 {
+		t.Fatalf("the flow was asked about %d times after flowCheck passed, want 3", got)
+	}
+}
+
+// TestPacketFlowNotPlaced checks that a datagram whose flow the packet filter could not tell leaves nothing behind, the next one asks again.
+func TestPacketFlowNotPlaced(t *testing.T) {
+	var asked atomic.Int32
+	p := &Packet{Flow: func(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error) {
+		asked.Add(1)
+		return client, dst, errors.New("unknown flow")
+	}}
+	p.placed = map[netip.AddrPort]placement{}
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5000}
+	for range 3 {
+		if _, _, _, err := p.flow(remote, remote); err == nil {
+			t.Fatal("flow placed a datagram Flow could not tell")
+		}
+	}
+	if got := asked.Load(); got != 3 {
+		t.Fatalf("Flow was asked %d times, want 3", got)
 	}
 }
