@@ -75,19 +75,76 @@ func (r *Redirector) Redirect(ports spec.Ports) error {
 	return nil
 }
 
-// install installs the rules, the REDIRECT target sends the traffic to the loopback address of the family.
+// install installs the rules, the REDIRECT target sends the traffic to the loopback address of the family. They go in with a single run of iptables-restore where it can, which installs all of them or none, the traffic of the machine never meets half of them. They go in one after the other otherwise.
 func (r *Redirector) install(ports spec.Ports) error {
+	if r.installAtOnce(ports) {
+		return nil
+	}
+	return r.installEach(ports)
+}
+
+// installAtOnce installs the rules with a single run of iptables-restore and reports whether it did. Matches that are not built into every kernel make the whole batch fail: the batch goes in again without the rule of the addresses of the machine, and with a rule for every bypassed network in place of the set of them, until it is taken. Nothing is installed when it never is.
+func (r *Redirector) installAtOnce(ports spec.Ports) bool {
+	f := r.f
+	if _, err := exec.LookPath(f.restoreCommand); err != nil {
+		return false
+	}
+	sets := []bool{false}
+	if r.ipset && r.restoreIPSet() == nil {
+		sets = []bool{true, false}
+	}
+	for _, local := range []bool{true, false} {
+		for _, set := range sets {
+			bypass := r.networkRules()
+			if set {
+				bypass = [][]string{r.setRule()}
+			}
+			if f.restore(batch(r.rules(ports, local, bypass), jumpRules(ports))) == nil {
+				if r.ipset && !set {
+					_ = exec.Command("ipset", "destroy", f.setName).Run()
+				}
+				return true
+			}
+		}
+	}
+	if r.ipset {
+		_ = exec.Command("ipset", "destroy", f.setName).Run()
+	}
+	return false
+}
+
+// installEach installs the rules one after the other, those of the matches the kernel may not have are left out when they are refused.
+func (r *Redirector) installEach(ports spec.Ports) error {
 	f := r.f
 	if err := f.run("-t", "nat", "-N", chainName); err != nil {
 		return err
 	}
+	// The match of the addresses of the machine is not built into every kernel, the rule is left out when it is refused.
+	_ = f.run(rule([]string{"-t", "nat", "-A", chainName}, localRule)...)
 
-	// Traffic that must reach its destination untouched, the rules are evaluated in order so they all come before the redirections below.
-	//
-	// The addresses of the machine itself come first, a public address of its own is in none of the bypassed networks and what the machine says to itself has no business on the other side of a proxy. The match is not built into every kernel, the rule is left out when it is refused.
-	_ = f.run(rule([]string{"-t", "nat", "-A", chainName}, []string{"-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"})...)
+	for _, args := range r.rules(ports, false, r.bypassRules()) {
+		if err := f.run(rule([]string{"-t", "nat", "-A", chainName}, args)...); err != nil {
+			return err
+		}
+	}
+	for _, args := range jumpRules(ports) {
+		if err := f.run(rule([]string{"-t", "nat", "-A", "OUTPUT"}, args)...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	rules := r.bypassRules()
+// localRule lets what the machine sends to an address of its own through. A public address of its own is in none of the bypassed networks, and what the machine says to itself has no business on the other side of a proxy.
+var localRule = []string{"-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"}
+
+// rules returns the rules of the chain of this package, in the order they are evaluated in. The traffic that must reach its destination untouched comes first: the addresses of the machine itself when local is set, then the bypassed networks, whose rules are bypass, and then the rest.
+func (r *Redirector) rules(ports spec.Ports, local bool, bypass [][]string) [][]string {
+	var rules [][]string
+	if local {
+		rules = append(rules, localRule)
+	}
+	rules = append(rules, bypass...)
 	// The proxy marks its own traffic, without this rule its outgoing connections would be redirected to the proxy again.
 	rules = append(rules, []string{"-m", "mark", "--mark", fmt.Sprintf("0x%x", mark.SocketMark), "-j", "RETURN"})
 	if ports.UDP != 0 {
@@ -106,38 +163,35 @@ func (r *Redirector) install(ports spec.Ports) error {
 	if ports.UDP != 0 {
 		rules = append(rules, []string{"-p", "udp", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.UDP)})
 	}
-
-	for _, args := range rules {
-		if err := f.run(rule([]string{"-t", "nat", "-A", chainName}, args)...); err != nil {
-			return err
-		}
-	}
-
-	for _, args := range jumpRules(ports) {
-		if err := f.run(rule([]string{"-t", "nat", "-A", "OUTPUT"}, args)...); err != nil {
-			return err
-		}
-	}
-	return nil
+	return rules
 }
 
-// bypassRules returns the rules that let the bypassed networks of the family through. They are a single rule when the networks fit into an ipset, the first of them is already installed then, and a rule for every network otherwise.
+// bypassRules returns the rules that let the bypassed networks of the family through, installed one after the other. They are a single rule when the networks fit into an ipset, it is already installed then and none is returned, and a rule for every network otherwise.
 func (r *Redirector) bypassRules() [][]string {
 	f := r.f
 	if r.ipset {
 		// The command being installed does not mean the kernel has the set module, or the match that goes with it, a container often has neither. Plain rules do the same work, only slower.
 		err := r.restoreIPSet()
 		if err == nil {
-			err = f.run(rule([]string{"-t", "nat", "-A", chainName}, []string{"-m", "set", "--match-set", f.setName, "dst", "-j", "RETURN"})...)
+			err = f.run(rule([]string{"-t", "nat", "-A", chainName}, r.setRule())...)
 		}
 		if err == nil {
 			return nil
 		}
 		_ = exec.Command("ipset", "destroy", f.setName).Run()
 	}
+	return r.networkRules()
+}
 
+// setRule lets the networks of the set of the family through.
+func (r *Redirector) setRule() []string {
+	return []string{"-m", "set", "--match-set", r.f.setName, "dst", "-j", "RETURN"}
+}
+
+// networkRules let the bypassed networks of the family through, a rule for every network.
+func (r *Redirector) networkRules() [][]string {
 	rules := [][]string{}
-	for _, network := range f.networks(r.bypassCidrs) {
+	for _, network := range r.f.networks(r.bypassCidrs) {
 		rules = append(rules, []string{"-d", network, "-j", "RETURN"})
 	}
 	return rules

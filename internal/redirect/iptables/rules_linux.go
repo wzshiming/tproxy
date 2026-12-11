@@ -22,6 +22,8 @@ const (
 // family is one address family of the rules: its command, the set of its bypassed networks and the address a REDIRECT rule sends its traffic to.
 type family struct {
 	command string
+	// restoreCommand installs a batch of rules of the family at once.
+	restoreCommand string
 	// addrFamily is the address family of the connection tracking, syscall.AF_INET or syscall.AF_INET6.
 	addrFamily uint8
 	// setName and setFamily name the ipset of the bypassed networks of the family.
@@ -34,20 +36,22 @@ type family struct {
 
 var (
 	ipv4 = &family{
-		command:    "iptables",
-		addrFamily: syscall.AF_INET,
-		setName:    "BYPASS_SNET",
-		setFamily:  "inet",
-		relayHost:  netip.AddrFrom4([4]byte{127, 0, 0, 1}),
-		networks:   cidr.IPv4Only,
+		command:        "iptables",
+		restoreCommand: "iptables-restore",
+		addrFamily:     syscall.AF_INET,
+		setName:        "BYPASS_SNET",
+		setFamily:      "inet",
+		relayHost:      netip.AddrFrom4([4]byte{127, 0, 0, 1}),
+		networks:       cidr.IPv4Only,
 	}
 	ipv6Family = &family{
-		command:    "ip6tables",
-		addrFamily: syscall.AF_INET6,
-		setName:    "BYPASS_SNET6",
-		setFamily:  "inet6",
-		relayHost:  netip.IPv6Loopback(),
-		networks:   cidr.IPv6Only,
+		command:        "ip6tables",
+		restoreCommand: "ip6tables-restore",
+		addrFamily:     syscall.AF_INET6,
+		setName:        "BYPASS_SNET6",
+		setFamily:      "inet6",
+		relayHost:      netip.IPv6Loopback(),
+		networks:       cidr.IPv6Only,
 	}
 )
 
@@ -100,6 +104,30 @@ func rule(prefix []string, spec []string) []string {
 	args = append(args, prefix...)
 	args = append(args, spec...)
 	return append(args, "-m", "comment", "--comment", ruleComment)
+}
+
+// batch is the input of iptables-restore that creates the chain of this package with rules in it, and hooks it into the nat OUTPUT chain with jumps. Every rule carries the comment of this package, see rule.
+func batch(rules, jumps [][]string) string {
+	var b strings.Builder
+	b.WriteString("*nat\n:" + chainName + " - [0:0]\n")
+	for _, args := range rules {
+		b.WriteString(strings.Join(rule([]string{"-A", chainName}, args), " ") + "\n")
+	}
+	for _, args := range jumps {
+		b.WriteString(strings.Join(rule([]string{"-A", "OUTPUT"}, args), " ") + "\n")
+	}
+	b.WriteString("COMMIT\n")
+	return b.String()
+}
+
+// restore installs the rules of the input of iptables-restore next to those that are there already. The table of a batch changes at once, with all of its rules or with none.
+func (f *family) restore(input string) error {
+	cmd := exec.Command(f.restoreCommand, "-w", "--noflush")
+	cmd.Stdin = strings.NewReader(input)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%s: %s: %w", f.restoreCommand, bytes.TrimSpace(out), err)
+	}
+	return nil
 }
 
 // run runs the command of the family, waiting for the lock of the tables when another program is changing them instead of failing on it.
