@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"syscall"
 	"unsafe"
 )
@@ -49,41 +50,31 @@ func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 	return addr, nil
 }
 
+// originalDst reads the address a connection of the socket fd, whose local address is la, was meant to reach. The kernel writes it as a struct sockaddr_in or sockaddr_in6 into a buffer of the size the caller gives, at least the size of the address. The syscall package reads no option of those types, it reads one into a struct as large or larger: getsockopt is no system call of its own on every architecture, linux/386 makes it with socketcall, which a call by its number cannot.
 func originalDst(fd uintptr, la *net.TCPAddr) (*net.TCPAddr, error) {
-	var level, name int
 	var b []byte
-	if la.IP.To4() != nil {
-		level = syscall.IPPROTO_IP
-		name = ip4tSoOriginalDst
-		b = make([]byte, sizeofSockaddrInet)
-	} else if la.IP.To16() != nil {
-		level = syscall.IPPROTO_IPV6
-		name = ip6tSoOriginalDst
-		b = make([]byte, sizeofSockaddrInet6)
-	} else {
+	od := new(net.TCPAddr)
+	switch {
+	case la.IP.To4() != nil:
+		// A struct ipv6_mreq starts with the 16 bytes of a struct sockaddr_in.
+		mreq, err := syscall.GetsockoptIPv6Mreq(int(fd), syscall.IPPROTO_IP, ip4tSoOriginalDst)
+		if err != nil {
+			return nil, err
+		}
+		b = mreq.Multiaddr[:sizeofSockaddrInet]
+		od.IP = net.IP(slices.Clone(b[4:8]))
+	case la.IP.To16() != nil:
+		// A struct ip6_mtuinfo starts with a struct sockaddr_in6.
+		info, err := syscall.GetsockoptIPv6MTUInfo(int(fd), syscall.IPPROTO_IPV6, ip6tSoOriginalDst)
+		if err != nil {
+			return nil, err
+		}
+		b = unsafe.Slice((*byte)(unsafe.Pointer(&info.Addr)), sizeofSockaddrInet6)
+		od.IP = net.IP(slices.Clone(b[8:24]))
+	default:
 		return nil, fmt.Errorf("the connection to %s has no known address family", la)
 	}
-
-	l := uint32(len(b))
-	_, _, errno := syscall.Syscall6(syscall.SYS_GETSOCKOPT, fd, uintptr(level), uintptr(name),
-		uintptr(unsafe.Pointer(&b[0])), uintptr(unsafe.Pointer(&l)), 0)
-	if errno != 0 {
-		return nil, errno
-	}
-
-	od := new(net.TCPAddr)
-	switch len(b) {
-	case sizeofSockaddrInet:
-		od.IP = make(net.IP, net.IPv4len)
-		copy(od.IP, b[4:8])
-		od.Port = int(b[2])<<8 + int(b[3])
-	case sizeofSockaddrInet6:
-		od.IP = make(net.IP, net.IPv6len)
-		copy(od.IP, b[8:24])
-		od.Port = int(b[2])<<8 + int(b[3])
-	default:
-		return nil, errors.New("invalid address length")
-	}
-
+	// The port is in network byte order behind the family.
+	od.Port = int(b[2])<<8 + int(b[3])
 	return od, nil
 }
