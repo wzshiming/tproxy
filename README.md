@@ -11,7 +11,7 @@ It has two pluggable sides:
 
 | | Backend | Notes |
 | --- | --- | --- |
-| macOS | `pf` | rules live in the `tproxy` anchor |
+| macOS | `pf` | rules live in the `tproxy` anchor, and follow the interface of the default route when the machine moves to another network |
 | Linux | `iptables` | UDP needs the `nf_conntrack_netlink` module; uses `ipset` when installed; IPv6 needs `ip6tables` |
 | Windows | `windivert` | [WinDivert](https://reqrypt.org/windivert.html) is embedded in the binary; the firewall has to let `tproxy.exe` accept incoming connections |
 

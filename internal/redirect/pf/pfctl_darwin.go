@@ -35,8 +35,19 @@ func pfctl(stdin string, args ...string) error {
 	return nil
 }
 
-func findActiveInterface() (string, error) {
-	out, err := exec.Command("route", "-n", "get", "default").CombinedOutput()
+// defaultInterface returns the interface of the default route of the family, which the rules redirect what leaves through. A machine without an IPv6 default route sends its IPv6 traffic, if any, the way of the IPv4 one. A test puts a fake in its place.
+var defaultInterface = func(f *family) (string, error) {
+	if f == ipv6Family {
+		if eni, err := findActiveInterface("-inet6"); err == nil {
+			return eni, nil
+		}
+	}
+	return findActiveInterface("-inet")
+}
+
+// findActiveInterface returns the interface of the default route of the address family of route(8), -inet or -inet6.
+func findActiveInterface(family string) (string, error) {
+	out, err := exec.Command("route", "-n", "get", family, "default").CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("failed to get the default route: %s: %w", bytes.TrimSpace(out), err)
 	}
