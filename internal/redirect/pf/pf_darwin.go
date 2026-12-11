@@ -34,16 +34,23 @@ const (
 // pf can only translate traffic that comes in on an interface, so outgoing traffic is first sent to the loopback interface with route-to and is then redirected to the proxy by a rdr rule on lo0.
 //
 // All rules live in anchors of their own, a pair for each family, the main ruleset only gets the hooks of them so the rules the system installed at startup keep working.
+//
+// The rules redirect what leaves through the interface of the default route of the family. The machine may move to another one while they are loaded, from Wi-Fi to Ethernet or to a VPN: the routes of the machine are watched, and the rules are loaded again for the interface of the default route once it is another one.
 type Redirector struct {
 	mut         sync.Mutex
 	bypassCidrs []string
 	bypassPorts []int
-	eni         string
-	token       string
+	// eni is the interface the rules are loaded for.
+	eni   string
+	token string
 	// f is the family whose traffic is redirected.
 	f *family
 	// hooked is set while the main ruleset holds the hooks for this Redirector, see hooks.
 	hooked bool
+	// ports are the ports of the last Redirect, the rules are loaded again with them for another interface.
+	ports spec.Ports
+	// stopWatch ends the watch of the routes, it is nil while no rule is loaded.
+	stopWatch func()
 }
 
 // hooks counts the Redirectors that rely on the hooks of the main ruleset. The hooks are those of both families, the Redirector of one family loads them, and they are only taken away again, by restoring the configuration of the system, once no Redirector relies on them: reloading the main ruleset would take the rules of the anchors that are hooked with it.
@@ -57,13 +64,13 @@ func New(family spec.Family, bypassRoutes []string, bypassPorts []int) (*Redirec
 	if _, err := exec.LookPath("pfctl"); err != nil {
 		return nil, fmt.Errorf("pfctl is required: %w", err)
 	}
-	eni, err := findActiveInterface()
-	if err != nil {
-		return nil, err
-	}
 	f := ipv4
 	if family == spec.IPv6 {
 		f = ipv6Family
+	}
+	eni, err := defaultInterface(f)
+	if err != nil {
+		return nil, err
 	}
 	return &Redirector{bypassCidrs: bypassRoutes, bypassPorts: bypassPorts, eni: eni, f: f}, nil
 }
@@ -76,11 +83,8 @@ func (pf *Redirector) Redirect(ports spec.Ports) error {
 	if err := pf.hook(); err != nil {
 		return err
 	}
-	if err := pfctl(pf.anchorRuleset(ports), "-a", pf.f.anchor, "-f", "-"); err != nil {
-		return fmt.Errorf("failed to load the %q anchor: %w", pf.f.anchor, err)
-	}
-	if err := pfctl(pf.inboundRuleset(ports), "-a", pf.f.inboundAnchor, "-f", "-"); err != nil {
-		return fmt.Errorf("failed to load the %q anchor: %w", pf.f.inboundAnchor, err)
+	if err := pf.load(ports); err != nil {
+		return err
 	}
 	if pf.token == "" {
 		token, err := enablePacketFilter()
@@ -89,7 +93,44 @@ func (pf *Redirector) Redirect(ports spec.Ports) error {
 		}
 		pf.token = token
 	}
+	pf.ports = ports
+	if pf.stopWatch == nil {
+		// Without the watch the rules stay with the interface they were loaded for, they work until the machine moves to another one.
+		if stop, err := watchRoutes(pf.followRoute); err == nil {
+			pf.stopWatch = stop
+		}
+	}
 	return nil
+}
+
+// load loads the anchors of the family with the rules that redirect to ports what leaves through pf.eni. The caller holds the lock of pf.
+func (pf *Redirector) load(ports spec.Ports) error {
+	if err := pfctl(pf.anchorRuleset(ports), "-a", pf.f.anchor, "-f", "-"); err != nil {
+		return fmt.Errorf("failed to load the %q anchor: %w", pf.f.anchor, err)
+	}
+	if err := pfctl(pf.inboundRuleset(ports), "-a", pf.f.inboundAnchor, "-f", "-"); err != nil {
+		return fmt.Errorf("failed to load the %q anchor: %w", pf.f.inboundAnchor, err)
+	}
+	return nil
+}
+
+// followRoute loads the rules again when the default route of the family left the interface they were loaded for. A machine without a default route for now keeps them as they are, the next one may well be on the same interface.
+func (pf *Redirector) followRoute() {
+	eni, err := defaultInterface(pf.f)
+	if err != nil {
+		return
+	}
+	pf.mut.Lock()
+	defer pf.mut.Unlock()
+	if pf.stopWatch == nil || eni == pf.eni {
+		return
+	}
+	loaded := pf.eni
+	pf.eni = eni
+	// A ruleset that pfctl refused leaves the anchor as it was, the next change of the routes tries again.
+	if err := pf.load(pf.ports); err != nil {
+		pf.eni = loaded
+	}
 }
 
 // hook loads the main ruleset with the hooks of the anchors, unless another Redirector did. The caller holds the lock of pf.
@@ -137,6 +178,10 @@ func (pf *Redirector) Close() error {
 	pf.mut.Lock()
 	defer pf.mut.Unlock()
 
+	if pf.stopWatch != nil {
+		pf.stopWatch()
+		pf.stopWatch = nil
+	}
 	var errs []error
 	for _, anchor := range []string{pf.f.anchor, pf.f.inboundAnchor} {
 		if err := pfctl("", "-a", anchor, "-F", "all"); err != nil {
