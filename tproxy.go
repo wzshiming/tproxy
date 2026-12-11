@@ -94,6 +94,11 @@ func (c *Capture) Close() error {
 }
 
 // Clean removes the rules left over by a run of cfg.Backend that did not shut down cleanly.
+//
+// The rules are state of the packet filter, which the system keeps for the whole machine whatever becomes of the process that installed them:
+// a process killed before Close leaves every destination of cfg redirected to a listener that is gone, which breaks those connections until the rules are removed.
+// Clean, or the next Open, is the only way they go; a supervisor that restarts the process after a crash should call it first, as one would run cmd/tproxy -clean by hand.
+// It needs administrator privileges and does not prompt for them.
 func Clean(cfg Config) error {
 	return engine.Clean(engine.Config(cfg))
 }
