@@ -1,4 +1,5 @@
 // Command tproxy captures the system's traffic with its packet filter, forwards every flow directly and logs it, and puts the system back the way it was when it stops. Flags configure both sides: what is captured, with which redirect backend, and the handlers the flows are dispatched to by network and destination.
+// It serves a page saying ready over HTTP at port 80, or that of -ready-port, of the addresses of readyAddrs that are captured, by default http://192.0.0.8/ and http://[2001:2::8]/, which answers once the traffic is captured and the flows are served.
 package main
 
 import (
@@ -6,11 +7,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
+	nethttp "net/http"
 	"net/netip"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -99,6 +103,8 @@ type settings struct {
 	// The idles of the handlers, their size and their lifetime, each with the handler's default when 0.
 	tcpHalfCloseIdle, udpIdle, dnsIdle, dnsStale, dnsFailedFor time.Duration
 	dnsCacheSize                                               int
+	// readyPort is the port of the ready page, which 0 leaves unserved.
+	readyPort uint
 }
 
 func main() {
@@ -133,7 +139,12 @@ func main() {
 	flag.DurationVar(&s.dnsFailedFor, "dns-failed-for", 0, "how long a -dns server that failed to answer is asked after the others (0 means 30s, negative not at all)")
 	flag.DurationVar(&s.tcpHalfCloseIdle, "tcp-half-close-idle", 0, "how long a half-closed TCP connection may idle (0 means 60s)")
 	flag.DurationVar(&s.udpIdle, "udp-idle", 0, "how long a UDP session may idle (0 means 60s)")
+	flag.UintVar(&s.readyPort, "ready-port", 80, "port of the ready page, 0 to serve none")
 	flag.Parse()
+	if s.readyPort > 65535 {
+		fmt.Fprintf(os.Stderr, "tproxy: -ready-port %d is not a number from 0 to 65535\n", s.readyPort)
+		os.Exit(2)
+	}
 	if flag.NArg() != 0 {
 		fmt.Fprintf(os.Stderr, "tproxy: unexpected argument %q\n", flag.Arg(0))
 		flag.Usage()
@@ -166,6 +177,11 @@ func run(ctx context.Context, s settings) error {
 		return err
 	}
 	log.Printf("the traffic is captured, press Ctrl-C to stop and restore the system")
+	if s.readyPort != 0 {
+		for _, addr := range readyAddrs(s.tproxy.Bypass) {
+			log.Printf("ready page at http://%s/", readyHost(addr, uint16(s.readyPort)))
+		}
+	}
 
 	listen := bypass.NewListenConfig()
 	dialer := &flowlog.Dialer{Dialer: bypass.NewDialer(), ListenConfig: listen}
@@ -176,16 +192,60 @@ func run(ctx context.Context, s settings) error {
 	return err
 }
 
-// newHandler relays every flow through dialer, UDP full cone through its ListenPacket, and answers the DNS queries to port 53, of UDP and of TCP, as a mirror of the server they are addressed to, or of s.dnsTargets if any, which it asks over TCP. It logs every flow, whichever handler serves it, and through dialer each dial and listen that fails.
+// newHandler relays every flow through dialer, UDP full cone through its ListenPacket, and answers the DNS queries to port 53, of UDP and of TCP, as a mirror of the server they are addressed to, or of s.dnsTargets if any, which it asks over TCP.
+// It logs every flow, whichever handler serves it, and through dialer each dial and listen that fails.
 func newHandler(dialer *flowlog.Dialer, s settings) flow.Handler {
 	m := flow.NewMux()
 	m.Handle("tcp", "", &tcp.Handler{Dialer: dialer, HalfCloseIdle: s.tcpHalfCloseIdle})
 	m.Handle("udp", "", &udp.Handler{Dialer: dialer, ListenConfig: dialer, Idle: s.udpIdle})
-	// The server below serves its listener for as long as the process runs.
+	// The servers below serve their listeners for as long as the process runs.
 	mirror := &dns.Handler{Dialer: dialer, Upstreams: s.dnsTargets, FailedFor: s.dnsFailedFor, Idle: s.dnsIdle, CacheSize: s.dnsCacheSize, Stale: s.dnsStale}
 	queries := flow.NewListener()
 	m.Handle("udp", ":53", queries)
 	m.Handle("tcp", ":53", queries)
 	go mirror.Serve(queries)
+	if addrs := readyAddrs(s.tproxy.Bypass); len(addrs) > 0 && s.readyPort != 0 {
+		ready := flow.NewListener()
+		for _, addr := range addrs {
+			m.Handle("tcp", netip.AddrPortFrom(addr, uint16(s.readyPort)).String(), ready)
+		}
+		go (&nethttp.Server{Handler: nethttp.HandlerFunc(serveReady), ReadHeaderTimeout: 10 * time.Second}).Serve(ready)
+	}
 	return flowlog.Handler(m, nil)
+}
+
+// defaultReadyAddrs are the addresses of the ready page: the IPv4 dummy address of RFC 7600 and an address of the IPv6 benchmarking range of RFC 5180.
+// No host answers them, and neither is in the default -bypass list, so a connection to one leaves through the default route and is captured.
+var defaultReadyAddrs = []netip.Addr{netip.MustParseAddr("192.0.0.8"), netip.MustParseAddr("2001:2::8")}
+
+// readyAddrs returns the addresses of defaultReadyAddrs that bypass leaves captured: a connection to another never reaches the handler.
+func readyAddrs(bypass []netip.Prefix) []netip.Addr {
+	var addrs []netip.Addr
+	for _, addr := range defaultReadyAddrs {
+		if !slices.ContainsFunc(bypass, func(p netip.Prefix) bool { return p.Contains(addr) }) {
+			addrs = append(addrs, addr)
+		}
+	}
+	return addrs
+}
+
+// readyHost returns the host of the URL of the ready page at addr and port, without the port when it is 80.
+func readyHost(addr netip.Addr, port uint16) string {
+	if port != 80 {
+		return netip.AddrPortFrom(addr, port).String()
+	}
+	if addr.Is6() {
+		return "[" + addr.String() + "]"
+	}
+	return addr.String()
+}
+
+// serveReady answers a request for / with the page that says the traffic is captured and its flows served, which a client reaches only through the capture.
+func serveReady(w nethttp.ResponseWriter, r *nethttp.Request) {
+	if r.URL.Path != "/" {
+		nethttp.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	io.WriteString(w, "ready\n")
 }
