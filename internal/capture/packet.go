@@ -124,7 +124,8 @@ func (p *Packet) receive(ctx context.Context, g *sync.WaitGroup, pc net.PacketCo
 
 	s, ts, _, ok := p.sessions.Session(client, func(s *capture.Session) *targets {
 		ts := &targets{client: client, known: map[netip.AddrPort]*target{}}
-		conn := &udpConn{Session: s, targets: ts, p: p, pc: pc, local: local, target: dst, client: client}
+		reply := udpReply{session: s, targets: ts, p: p, pc: pc, local: local}
+		conn := &capture.PacketConn{Session: s, Client: client, Target: dst, WriteFrom: reply.writeFrom}
 		f := capture.NewFlow("udp", dst, client, func() (net.Conn, error) { return conn, nil }, func() { s.Close() })
 		g.Go(func() { capture.Serve(ctx, p.Handler, f, 0, p.Logger) })
 		return ts
@@ -148,13 +149,13 @@ type placement struct {
 // Asking takes a call into the kernel, too many for every datagram of a busy flow. The packet filter knows a flow by the address the relay receives it from, and keeps it for longer than flowCheck after its last datagram: what Flow told for an address stands for the datagrams that follow within flowCheck after it was asked, it is asked again after that. A flow the packet filter forgot in between, flushed by hand, goes by what was told for its address until then.
 func (p *Packet) flow(local, remote *net.UDPAddr) (client, dst netip.AddrPort, known bool, err error) {
 	now := time.Now()
-	from := unmap(remote.AddrPort())
+	from := capture.Unmap(remote.AddrPort())
 	if placed, ok := p.placed[from]; ok && now.Sub(placed.asked) < p.placedFor() {
 		return placed.client, placed.dst, true, nil
 	}
 	client, dst, err = p.Flow(local, remote)
 	if err == nil {
-		client, dst = unmap(client), unmap(dst)
+		client, dst = capture.Unmap(client), capture.Unmap(dst)
 		p.place(from, placement{client: client, dst: dst, asked: now})
 		return client, dst, true, nil
 	}
@@ -206,7 +207,7 @@ func (p *Packet) answerable(local *net.UDPAddr, ts *targets, dst netip.AddrPort,
 		return true
 	}
 	client, to, err := p.Flow(local, remote)
-	return err == nil && unmap(client) == ts.client && unmap(to) == dst
+	return err == nil && capture.Unmap(client) == ts.client && capture.Unmap(to) == dst
 }
 
 // target is what a session knows about one of its destinations.
@@ -286,49 +287,17 @@ func (s *targets) forget(dst netip.AddrPort) {
 	delete(s.known, dst)
 }
 
-// udpConn is the conn of a UDP session: it reads the datagrams its client sends to any destination and writes datagrams to its client from those.
-type udpConn struct {
-	*capture.Session
+// udpReply carries the datagrams of a UDP session back to its client over the socket of the relay, from the destinations the client sent to.
+type udpReply struct {
+	session *capture.Session
 	*targets
-	p              *Packet
-	pc             net.PacketConn
-	local          *net.UDPAddr
-	target, client netip.AddrPort
+	p     *Packet
+	pc    net.PacketConn
+	local *net.UDPAddr
 }
 
-var _ net.PacketConn = (*udpConn)(nil)
-
-// ReadFrom returns the next datagram and the destination the client sent it to.
-func (c *udpConn) ReadFrom(b []byte) (int, net.Addr, error) {
-	d, err := c.Next()
-	if err != nil {
-		return 0, nil, err
-	}
-	return copy(b, d.Payload), net.UDPAddrFromAddrPort(d.Target), nil
-}
-
-func (c *udpConn) Read(b []byte) (int, error) {
-	n, _, err := c.ReadFrom(b)
-	return n, err
-}
-
-// WriteTo sends b to the client as a datagram from addr, a destination the client sent to.
-func (c *udpConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	src, ok := addr.(*net.UDPAddr)
-	if !ok {
-		return 0, fmt.Errorf("capture: write udp from %v: not a *net.UDPAddr", addr)
-	}
-	return c.writeFrom(b, unmap(src.AddrPort()))
-}
-
-func (c *udpConn) Write(b []byte) (int, error) {
-	return c.writeFrom(b, c.target)
-}
-
-func (c *udpConn) writeFrom(b []byte, src netip.AddrPort) (int, error) {
-	if c.Closed() {
-		return 0, net.ErrClosed
-	}
+// writeFrom sends b to the client as a datagram from src, a destination the client sent to.
+func (c udpReply) writeFrom(b []byte, src netip.AddrPort) (int, error) {
 	t, quiet, ok := c.lookup(src)
 	if !ok {
 		// The client never sent there, it is not waiting for anything from this address and nothing could carry it back.
@@ -342,10 +311,7 @@ func (c *udpConn) writeFrom(b []byte, src netip.AddrPort) (int, error) {
 	if err != nil {
 		return n, err
 	}
-	c.Touch()
+	c.session.Touch()
 	c.answered(src)
 	return n, nil
 }
-
-func (c *udpConn) LocalAddr() net.Addr  { return net.UDPAddrFromAddrPort(c.target) }
-func (c *udpConn) RemoteAddr() net.Addr { return net.UDPAddrFromAddrPort(c.client) }

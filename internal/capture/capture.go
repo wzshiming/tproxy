@@ -4,8 +4,6 @@ package capture
 import (
 	"context"
 	"log"
-	"net"
-	"net/netip"
 	"time"
 )
 
@@ -33,26 +31,4 @@ func logf(logger *log.Logger, format string, args ...any) {
 	if logger != nil {
 		logger.Printf(format, args...)
 	}
-}
-
-// unmap returns an IPv4 address that is written as an IPv6 address as the IPv4 address it is, the same address has to name the same flow.
-func unmap(addr netip.AddrPort) netip.AddrPort {
-	return netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
-}
-
-// addrPortOf returns addr as an AddrPort, the zero AddrPort for an address that is no IP address and port.
-func addrPortOf(addr net.Addr) netip.AddrPort {
-	switch addr := addr.(type) {
-	case *net.TCPAddr:
-		return unmap(addr.AddrPort())
-	case *net.UDPAddr:
-		return unmap(addr.AddrPort())
-	case nil:
-		return netip.AddrPort{}
-	}
-	from, err := netip.ParseAddrPort(addr.String())
-	if err != nil {
-		return netip.AddrPort{}
-	}
-	return unmap(from)
 }
