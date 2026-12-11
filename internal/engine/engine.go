@@ -251,7 +251,7 @@ func Serve(ctx context.Context, c *Capture, handler flow.Handler, opts Options) 
 	defer func() {
 		if err := c.Close(); err != nil {
 			opts.logf("failed to remove the rules: %v", err)
-			opts.logf("run with -clean to remove them again")
+			opts.logf("they stay until tproxy.Clean removes them, which tproxy -clean runs")
 		} else {
 			opts.logf("the rules have been removed")
 		}

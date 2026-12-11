@@ -25,7 +25,7 @@ go install github.com/wzshiming/tproxy/cmd/tproxy@latest
 
 ## Usage
 
-Needs root, or Administrator on Windows. Every flow is forwarded directly and logged.
+Needs root, or Administrator on Windows. Every flow is forwarded directly and logged, unless `-quiet`.
 
 ```shell
 sudo tproxy                                 # capture TCP
@@ -39,6 +39,7 @@ sudo tproxy -clean                          # remove rules left by a killed run
 | --- | --- |
 | Capture | `-backend`, `-listen`, `-udp`, `-bypass`, `-udp-bypass-port`, `-answer-timeout`, `-max-udp-sessions`, `-clean` |
 | Handlers | `-dns`, `-dns-idle`, `-dns-cache-size`, `-dns-stale`, `-dns-failed-for`, `-tcp-half-close-idle`, `-udp-idle` |
+| Output | `-quiet`, `-version` |
 
 `tproxy -h` describes each flag and its default.
 

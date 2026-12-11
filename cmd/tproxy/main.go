@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -94,6 +95,8 @@ type settings struct {
 	serve  tproxy.Options
 	// clean removes the rules of an earlier run and exits.
 	clean bool
+	// quiet logs no flow, nor a dial or listen that failed for one.
+	quiet bool
 	// dnsTargets are the DNS servers mirrored, the server each query is addressed to when empty.
 	dnsTargets []string
 	// The idles of the handlers, their size and their lifetime, each with the handler's default when 0.
@@ -112,6 +115,8 @@ func main() {
 	flag.DurationVar(&s.serve.AnswerTimeout, "answer-timeout", 0, "how long a TCP connection may wait for its target to be dialled (0 means 30s)")
 	flag.IntVar(&s.serve.MaxUDPSessions, "max-udp-sessions", 0, "most UDP sessions live at once, the idlest ending for one more (0 means 4096, negative no limit)")
 	flag.BoolVar(&s.clean, "clean", false, "remove the rules left over by an earlier run and exit")
+	flag.BoolVar(&s.quiet, "quiet", false, "log the start, the stop and the failures of the capture alone, not every flow")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	dnsTargets := &s.dnsTargets
 	flag.Func("dns", "host:port of a DNS server mirrored, over TCP, for every DNS query to port 53, repeatable: a later one is asked when the earlier ones fail; given, the DNS queries are captured even without -udp (default the server the query is addressed to)", func(v string) error {
 		host, port, err := net.SplitHostPort(v)
@@ -138,6 +143,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "tproxy: unexpected argument %q\n", flag.Arg(0))
 		flag.Usage()
 		os.Exit(2)
+	}
+	if *showVersion {
+		fmt.Println(version())
+		return
 	}
 	cfg.DNS = len(s.dnsTargets) != 0
 	s.serve.Logger = log.Default()
@@ -176,8 +185,15 @@ func run(ctx context.Context, s settings) error {
 	return err
 }
 
-// newHandler relays every flow through dialer, UDP full cone through its ListenPacket, and answers the DNS queries to port 53, of UDP and of TCP, as a mirror of the server they are addressed to, or of s.dnsTargets if any, which it asks over TCP. It logs every flow, whichever handler serves it, and through dialer each dial and listen that fails.
-func newHandler(dialer *flowlog.Dialer, s settings) flow.Handler {
+// newHandler relays every flow through dialer, UDP full cone through its ListenPacket, and answers the DNS queries to port 53, of UDP and of TCP, as a mirror of the server they are addressed to, or of s.dnsTargets if any, which it asks over TCP. It logs every flow, whichever handler serves it, and through dialer each dial and listen that fails, unless s.quiet.
+func newHandler(logged *flowlog.Dialer, s settings) flow.Handler {
+	var dialer relay = logged
+	if s.quiet {
+		dialer = struct {
+			flow.Dialer
+			flow.ListenConfig
+		}{logged.Dialer, logged.ListenConfig}
+	}
 	m := flow.NewMux()
 	m.Handle("tcp", "", &tcp.Handler{Dialer: dialer, HalfCloseIdle: s.tcpHalfCloseIdle})
 	m.Handle("udp", "", &udp.Handler{Dialer: dialer, ListenConfig: dialer, Idle: s.udpIdle})
@@ -187,5 +203,23 @@ func newHandler(dialer *flowlog.Dialer, s settings) flow.Handler {
 	m.Handle("udp", ":53", queries)
 	m.Handle("tcp", ":53", queries)
 	go mirror.Serve(queries)
+	if s.quiet {
+		return m
+	}
 	return flowlog.Handler(m, nil)
+}
+
+// relay dials and listens for the handlers.
+type relay interface {
+	flow.Dialer
+	flow.ListenConfig
+}
+
+// version is the version of the module the command was built from, a pseudo-version for a build of a commit without a tag, and the version of Go that built it.
+func version() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "tproxy (unknown version)"
+	}
+	return fmt.Sprintf("tproxy %s %s", info.Main.Version, info.GoVersion)
 }

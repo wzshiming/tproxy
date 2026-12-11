@@ -6,6 +6,7 @@
 package tproxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wzshiming/tproxy/flow"
+	"github.com/wzshiming/tproxy/flow/flowlog"
 	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/engine"
 	"github.com/wzshiming/tproxy/internal/redirect"
@@ -109,14 +111,41 @@ type Options struct {
 	MaxUDPSessions int
 	// SessionQueueLen is how many datagrams a UDP session holds for its handler; a datagram arriving at a full queue is dropped. 0 means 128.
 	SessionQueueLen int
-	// Logger reports what happens; nil reports nothing.
-	Logger *log.Logger
+	// Logger reports what happens, a line at a time; nil reports nothing. A *log.Logger is one, as is any Logger of package flow/flowlog.
+	Logger Logger
 }
+
+// Logger is what Serve logs each line with, see Options.
+type Logger = flowlog.Logger
 
 // Serve hands each TCP connection and UDP session c captures to handler until ctx ends or a capture of c stops, as when c is closed under it, and always closes c, removing its rules.
 // A nil handler refuses every flow: TCP with a reset, UDP by dropping its datagrams.
 // Before returning it waits for every ServeFlow to return. It returns ctx.Err() once ctx ends, and an error that wraps net.ErrClosed when c is closed under it.
 // A Capture is served once: a second Serve of it fails at once and leaves it alone.
 func Serve(ctx context.Context, c *Capture, handler flow.Handler, opts Options) error {
-	return engine.Serve(ctx, c.c, handler, engine.Options(opts))
+	return engine.Serve(ctx, c.c, handler, engine.Options{
+		AnswerTimeout:   opts.AnswerTimeout,
+		MaxUDPSessions:  opts.MaxUDPSessions,
+		SessionQueueLen: opts.SessionQueueLen,
+		Logger:          stdLogger(opts.Logger),
+	})
+}
+
+// stdLogger returns l as the *log.Logger the captures log with: a *log.Logger as it is, any other Logger behind one that hands it every line whole.
+func stdLogger(l Logger) *log.Logger {
+	switch l := l.(type) {
+	case nil:
+		return nil
+	case *log.Logger:
+		return l
+	}
+	return log.New(lineWriter{l}, "", 0)
+}
+
+// lineWriter is where a *log.Logger writes the lines of a Logger, which adds the newline back itself.
+type lineWriter struct{ l Logger }
+
+func (w lineWriter) Write(p []byte) (int, error) {
+	w.l.Printf("%s", bytes.TrimSuffix(p, []byte("\n")))
+	return len(p), nil
 }
