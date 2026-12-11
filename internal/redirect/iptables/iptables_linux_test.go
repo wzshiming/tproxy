@@ -36,13 +36,13 @@ func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 
 	iptables := readTestLog(t, iptablesLog)
 	for _, want := range []string{
-		"-t nat -A SNET -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
-		"-t nat -A SNET -m set --match-set BYPASS_SNET dst -j RETURN -m comment --comment tproxy",
-		"-t nat -A SNET -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
-		"-t nat -A SNET -p udp --dport 53 -j REDIRECT --to-ports 1053 -m comment --comment tproxy",
-		"-t nat -A SNET -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
-		"-t nat -A OUTPUT -p tcp -j SNET -m comment --comment tproxy",
-		"-t nat -A OUTPUT -p udp --dport 53 -j SNET -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -m set --match-set TPROXY_BYPASS dst -j RETURN -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 1053 -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
+		"-t nat -A OUTPUT -p tcp -j TPROXY_OUTPUT -m comment --comment tproxy",
+		"-t nat -A OUTPUT -p udp --dport 53 -j TPROXY_OUTPUT -m comment --comment tproxy",
 	} {
 		if !strings.Contains(iptables, want) {
 			t.Errorf("iptables log is missing %q:\n%s", want, iptables)
@@ -61,15 +61,15 @@ func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 	}
 
 	ipset := readTestLog(t, ipsetLog)
-	if !strings.Contains(ipset, "restore") || !strings.Contains(ipset, "destroy BYPASS_SNET") {
+	if !strings.Contains(ipset, "restore") || !strings.Contains(ipset, "destroy TPROXY_BYPASS") {
 		t.Fatalf("unexpected ipset lifecycle:\n%s", ipset)
 	}
 	restore := readTestLog(t, restoreLog)
 	for _, want := range []string{
-		"create BYPASS_SNET hash:net family inet hashsize 1024 maxelem 65536 -exist",
-		"flush BYPASS_SNET",
-		"add BYPASS_SNET 10.0.0.0/8 -exist",
-		"add BYPASS_SNET 8.8.8.8/32 -exist",
+		"create TPROXY_BYPASS hash:net family inet hashsize 1024 maxelem 65536 -exist",
+		"flush TPROXY_BYPASS",
+		"add TPROXY_BYPASS 10.0.0.0/8 -exist",
+		"add TPROXY_BYPASS 8.8.8.8/32 -exist",
 	} {
 		if !strings.Contains(restore, want) {
 			t.Errorf("ipset restore is missing %q:\n%s", want, restore)
@@ -91,7 +91,7 @@ func TestIPTablesRulesWithoutIPSet(t *testing.T) {
 	}
 
 	iptables := readTestLog(t, iptablesLog)
-	if !strings.Contains(iptables, "-t nat -A SNET -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy") {
+	if !strings.Contains(iptables, "-t nat -A TPROXY_OUTPUT -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy") {
 		t.Fatalf("the IPv4 bypass rule is missing:\n%s", iptables)
 	}
 	if strings.Contains(iptables, "2001:db8") {
@@ -122,8 +122,8 @@ func TestIPTablesFallsBackWithoutIPSetSupport(t *testing.T) {
 
 			iptables := readTestLog(t, iptablesLog)
 			for _, want := range []string{
-				"-t nat -A SNET -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy",
-				"-t nat -A SNET -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
+				"-t nat -A TPROXY_OUTPUT -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy",
+				"-t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
 			} {
 				if !strings.Contains(iptables, want) {
 					t.Errorf("iptables log is missing %q:\n%s", want, iptables)
@@ -133,7 +133,7 @@ func TestIPTablesFallsBackWithoutIPSetSupport(t *testing.T) {
 				t.Errorf("the rules went in with %d batches, want 1:\n%s", got, iptables)
 			}
 			// The set that could not be used is not left behind.
-			if ipset := readTestLog(t, ipsetLog); !strings.HasSuffix(strings.TrimSpace(ipset), "destroy BYPASS_SNET") {
+			if ipset := readTestLog(t, ipsetLog); !strings.HasSuffix(strings.TrimSpace(ipset), "destroy TPROXY_BYPASS") {
 				t.Errorf("the unused set was not destroyed:\n%s", ipset)
 			}
 		})
@@ -149,7 +149,7 @@ func TestIPTablesWithoutAddrType(t *testing.T) {
 		t.Fatalf("Redirect: %v", err)
 	}
 	iptables := readTestLog(t, iptablesLog)
-	if !strings.Contains(iptables, "-t nat -A OUTPUT -p tcp -j SNET") {
+	if !strings.Contains(iptables, "-t nat -A OUTPUT -p tcp -j TPROXY_OUTPUT") {
 		t.Fatalf("the chain was not hooked into OUTPUT:\n%s", iptables)
 	}
 	// The batch is refused for the rule of the addresses of the machine, and taken without it.
@@ -173,22 +173,22 @@ func TestIPTablesInstallsAtOnce(t *testing.T) {
 		t.Fatalf("the rules did not go in with a single batch:\n%s", iptables)
 	}
 	want := []string{
-		"-w -t nat -N SNET",
-		"-w -t nat -A SNET -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
-		"-w -t nat -A SNET -m set --match-set BYPASS_SNET dst -j RETURN -m comment --comment tproxy",
-		"-w -t nat -A SNET -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
-		"-w -t nat -A SNET -p udp --dport 5353 -j RETURN -m comment --comment tproxy",
-		"-w -t nat -A SNET -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
-		"-w -t nat -A SNET -p udp -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
-		"-w -t nat -A OUTPUT -p tcp -j SNET -m comment --comment tproxy",
-		"-w -t nat -A OUTPUT -p udp -j SNET -m comment --comment tproxy",
+		"-w -t nat -N TPROXY_OUTPUT",
+		"-w -t nat -A TPROXY_OUTPUT -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
+		"-w -t nat -A TPROXY_OUTPUT -m set --match-set TPROXY_BYPASS dst -j RETURN -m comment --comment tproxy",
+		"-w -t nat -A TPROXY_OUTPUT -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
+		"-w -t nat -A TPROXY_OUTPUT -p udp --dport 5353 -j RETURN -m comment --comment tproxy",
+		"-w -t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
+		"-w -t nat -A TPROXY_OUTPUT -p udp -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
+		"-w -t nat -A OUTPUT -p tcp -j TPROXY_OUTPUT -m comment --comment tproxy",
+		"-w -t nat -A OUTPUT -p udp -j TPROXY_OUTPUT -m comment --comment tproxy",
 	}
 	got := strings.Split(strings.TrimSpace(iptables[start+len("restore -w --noflush\n"):end]), "\n")
 	if !slices.Equal(got, want) {
 		t.Fatalf("the batch is\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 	// Nothing went in one rule at a time.
-	if strings.Count(iptables, "-A SNET") != 6 || strings.Count(iptables, "-N SNET") != 1 {
+	if strings.Count(iptables, "-A TPROXY_OUTPUT") != 6 || strings.Count(iptables, "-N TPROXY_OUTPUT") != 1 {
 		t.Fatalf("rules went in outside the batch:\n%s", iptables)
 	}
 }
@@ -216,18 +216,18 @@ func TestIPTablesWithoutRestore(t *testing.T) {
 				t.Fatalf("a batch was taken:\n%s", iptables)
 			}
 			for _, want := range []string{
-				"-w -t nat -N SNET",
-				"-w -t nat -A SNET -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
-				"-w -t nat -A SNET -m set --match-set BYPASS_SNET dst -j RETURN -m comment --comment tproxy",
-				"-w -t nat -A SNET -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
-				"-w -t nat -A OUTPUT -p tcp -j SNET -m comment --comment tproxy",
+				"-w -t nat -N TPROXY_OUTPUT",
+				"-w -t nat -A TPROXY_OUTPUT -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
+				"-w -t nat -A TPROXY_OUTPUT -m set --match-set TPROXY_BYPASS dst -j RETURN -m comment --comment tproxy",
+				"-w -t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
+				"-w -t nat -A OUTPUT -p tcp -j TPROXY_OUTPUT -m comment --comment tproxy",
 			} {
 				if !strings.Contains(iptables, want) {
 					t.Errorf("iptables log is missing %q:\n%s", want, iptables)
 				}
 			}
 			// The set of the batches is filled again for the rules that go in one after the other.
-			if ipset := readTestLog(t, ipsetLog); strings.HasSuffix(strings.TrimSpace(ipset), "destroy BYPASS_SNET") {
+			if ipset := readTestLog(t, ipsetLog); strings.HasSuffix(strings.TrimSpace(ipset), "destroy TPROXY_BYPASS") {
 				t.Errorf("the set the rules use was destroyed:\n%s", ipset)
 			}
 		})
@@ -238,9 +238,9 @@ func TestIPTablesWithoutRestore(t *testing.T) {
 func TestBatch(t *testing.T) {
 	got := batch([][]string{{"-d", "10.0.0.0/8", "-j", "RETURN"}}, [][]string{jumpTCP})
 	want := "*nat\n" +
-		":SNET - [0:0]\n" +
-		"-A SNET -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy\n" +
-		"-A OUTPUT -p tcp -j SNET -m comment --comment tproxy\n" +
+		":TPROXY_OUTPUT - [0:0]\n" +
+		"-A TPROXY_OUTPUT -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy\n" +
+		"-A OUTPUT -p tcp -j TPROXY_OUTPUT -m comment --comment tproxy\n" +
 		"COMMIT\n"
 	if got != want {
 		t.Fatalf("batch =\n%s\nwant\n%s", got, want)
@@ -277,16 +277,16 @@ func TestIPTablesUDP(t *testing.T) {
 
 		iptables := readTestLog(t, iptablesLog)
 		order := []string{
-			"-t nat -A SNET -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
-			"-t nat -A SNET -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy",
-			"-t nat -A SNET -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
-			"-t nat -A SNET -p udp --dport 67 -j RETURN -m comment --comment tproxy",
-			"-t nat -A SNET -p udp --dport 5353 -j RETURN -m comment --comment tproxy",
-			"-t nat -A SNET -p udp --dport 53 -j REDIRECT --to-ports 1053 -m comment --comment tproxy",
-			"-t nat -A SNET -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
-			"-t nat -A SNET -p udp -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
-			"-t nat -A OUTPUT -p tcp -j SNET -m comment --comment tproxy",
-			"-t nat -A OUTPUT -p udp -j SNET -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p udp --dport 67 -j RETURN -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p udp --dport 5353 -j RETURN -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 1053 -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p udp -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
+			"-t nat -A OUTPUT -p tcp -j TPROXY_OUTPUT -m comment --comment tproxy",
+			"-t nat -A OUTPUT -p udp -j TPROXY_OUTPUT -m comment --comment tproxy",
 		}
 		// The rules are evaluated in order: the exceptions come first, and the queries go to their relay before the datagrams go to theirs.
 		at := 0
@@ -308,9 +308,9 @@ func TestIPTablesUDP(t *testing.T) {
 		// Whichever jump was installed is removed.
 		iptables = readTestLog(t, iptablesLog)
 		for _, want := range []string{
-			"-t nat -D OUTPUT -p tcp -j SNET -m comment --comment tproxy",
-			"-t nat -D OUTPUT -p udp -j SNET -m comment --comment tproxy",
-			"-t nat -D OUTPUT -p udp --dport 53 -j SNET -m comment --comment tproxy",
+			"-t nat -D OUTPUT -p tcp -j TPROXY_OUTPUT -m comment --comment tproxy",
+			"-t nat -D OUTPUT -p udp -j TPROXY_OUTPUT -m comment --comment tproxy",
+			"-t nat -D OUTPUT -p udp --dport 53 -j TPROXY_OUTPUT -m comment --comment tproxy",
 		} {
 			if !strings.Contains(iptables, want) {
 				t.Errorf("iptables log is missing %q:\n%s", want, iptables)
@@ -328,16 +328,16 @@ func TestIPTablesUDP(t *testing.T) {
 
 		iptables := readTestLog(t, iptablesLog)
 		for _, want := range []string{
-			"-t nat -A SNET -p udp --dport 67 -j RETURN -m comment --comment tproxy",
-			"-t nat -A SNET -p udp -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
-			"-t nat -A OUTPUT -p udp -j SNET -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p udp --dport 67 -j RETURN -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p udp -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
+			"-t nat -A OUTPUT -p udp -j TPROXY_OUTPUT -m comment --comment tproxy",
 		} {
 			if !strings.Contains(iptables, want) {
 				t.Errorf("iptables log is missing %q:\n%s", want, iptables)
 			}
 		}
 		// What is removed first does not count, every rule that may be left over is.
-		if strings.Contains(iptables, "-A SNET -p tcp") || strings.Contains(iptables, "-A OUTPUT -p tcp") || strings.Contains(iptables, "--dport 53 -j REDIRECT") {
+		if strings.Contains(iptables, "-A TPROXY_OUTPUT -p tcp") || strings.Contains(iptables, "-A OUTPUT -p tcp") || strings.Contains(iptables, "--dport 53 -j REDIRECT") {
 			t.Errorf("the rules of the UDP relay redirect something else:\n%s", iptables)
 		}
 	})
@@ -472,11 +472,11 @@ func TestIPTablesForgetsFlows(t *testing.T) {
 	forgotten := useFakeKernel(t, known)
 
 	// What an earlier run left behind: the queries went to one relay and the other datagrams to another.
-	leftover := "-N SNET\n" +
-		"-A SNET -m mark --mark 0x2e -m comment --comment tproxy -j RETURN\n" +
-		"-A SNET -p udp -m udp --dport 53 -m comment --comment tproxy -j REDIRECT --to-ports 1053\n" +
-		"-A SNET -p tcp -m comment --comment tproxy -j REDIRECT --to-ports 1080\n" +
-		"-A SNET -p udp -m comment --comment tproxy -j REDIRECT --to-ports 1081\n"
+	leftover := "-N TPROXY_OUTPUT\n" +
+		"-A TPROXY_OUTPUT -m mark --mark 0x2e -m comment --comment tproxy -j RETURN\n" +
+		"-A TPROXY_OUTPUT -p udp -m udp --dport 53 -m comment --comment tproxy -j REDIRECT --to-ports 1053\n" +
+		"-A TPROXY_OUTPUT -p tcp -m comment --comment tproxy -j REDIRECT --to-ports 1080\n" +
+		"-A TPROXY_OUTPUT -p udp -m comment --comment tproxy -j REDIRECT --to-ports 1081\n"
 	if err := os.WriteFile(chain, []byte(leftover), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
@@ -491,9 +491,9 @@ func TestIPTablesForgetsFlows(t *testing.T) {
 	}
 
 	// The rules as they are now, removed for good.
-	current := "-N SNET\n" +
-		"-A SNET -p tcp -m comment --comment tproxy -j REDIRECT --to-ports 1080\n" +
-		"-A SNET -p udp -m comment --comment tproxy -j REDIRECT --to-ports 1081\n"
+	current := "-N TPROXY_OUTPUT\n" +
+		"-A TPROXY_OUTPUT -p tcp -m comment --comment tproxy -j REDIRECT --to-ports 1080\n" +
+		"-A TPROXY_OUTPUT -p udp -m comment --comment tproxy -j REDIRECT --to-ports 1081\n"
 	if err := os.WriteFile(chain, []byte(current), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
@@ -514,14 +514,14 @@ func TestIPTablesForgetsFlows(t *testing.T) {
 }
 
 func TestPacketPorts(t *testing.T) {
-	chain := "-N SNET\n" +
-		"-A SNET -m addrtype --dst-type LOCAL -m comment --comment tproxy -j RETURN\n" +
-		"-A SNET -p udp -m udp --dport 67 -m comment --comment tproxy -j RETURN\n" +
-		"-A SNET -p udp -m udp --dport 53 -m comment --comment tproxy -j REDIRECT --to-ports 1053\n" +
-		"-A SNET -p tcp -m comment --comment tproxy -j REDIRECT --to-ports 1080\n" +
-		"-A SNET -p udp -m comment --comment tproxy -j REDIRECT --to-ports 1081\n" +
-		"-A SNET -p udp -j REDIRECT --to-ports 0\n" +
-		"-A SNET -p udp -j REDIRECT --to-ports\n"
+	chain := "-N TPROXY_OUTPUT\n" +
+		"-A TPROXY_OUTPUT -m addrtype --dst-type LOCAL -m comment --comment tproxy -j RETURN\n" +
+		"-A TPROXY_OUTPUT -p udp -m udp --dport 67 -m comment --comment tproxy -j RETURN\n" +
+		"-A TPROXY_OUTPUT -p udp -m udp --dport 53 -m comment --comment tproxy -j REDIRECT --to-ports 1053\n" +
+		"-A TPROXY_OUTPUT -p tcp -m comment --comment tproxy -j REDIRECT --to-ports 1080\n" +
+		"-A TPROXY_OUTPUT -p udp -m comment --comment tproxy -j REDIRECT --to-ports 1081\n" +
+		"-A TPROXY_OUTPUT -p udp -j REDIRECT --to-ports 0\n" +
+		"-A TPROXY_OUTPUT -p udp -j REDIRECT --to-ports\n"
 	if got := packetPorts(chain); !slices.Equal(got, []int{1053, 1081}) {
 		t.Fatalf("packetPorts = %v, want [1053 1081]", got)
 	}
@@ -633,12 +633,12 @@ func readTestLog(t *testing.T, path string) string {
 	return string(data)
 }
 
-// fakeIPTablesScript is a fake iptables that logs its arguments to the file the environment variable logVar names. Nothing is ever installed for real, so removing a rule, checking for one and listing the chain fail like they do on a clean system. A test that needs a chain to be there writes what is listed to a file, the chain is gone once it is deleted.
+// fakeIPTablesScript is a fake iptables that logs its arguments to the file the environment variable logVar names. Nothing is ever installed for real, so removing a rule, checking for one and listing the chain fail like they do on a clean system. A test that needs a chain to be there writes what is listed to a file, TPROXY_IPTABLES_CHAIN, for the chain TPROXY_IPTABLES_CHAIN_NAME names, TPROXY_OUTPUT when it is not set; the chain is gone once it is deleted.
 func fakeIPTablesScript(logVar string) string {
 	return "#!/bin/sh\n" +
 		"printf '%s\\n' \"$*\" >> \"$" + logVar + "\"\n" +
 		"if [ \"$1\" != \"-w\" ]; then exit 2; fi\n" +
-		"if [ -n \"$TPROXY_IPTABLES_CHAIN\" ] && [ -f \"$TPROXY_IPTABLES_CHAIN\" ]; then\n" +
+		"if [ -n \"$TPROXY_IPTABLES_CHAIN\" ] && [ -f \"$TPROXY_IPTABLES_CHAIN\" ] && [ \"$5\" = \"${TPROXY_IPTABLES_CHAIN_NAME:-TPROXY_OUTPUT}\" ]; then\n" +
 		"  case \"$4\" in -S) cat \"$TPROXY_IPTABLES_CHAIN\"; exit 0;; -X) rm -f \"$TPROXY_IPTABLES_CHAIN\";; esac\n" +
 		"fi\n" +
 		"case \"$4\" in -D|-C|-S) exit 1;; esac\n" +
@@ -697,16 +697,16 @@ func TestIPTablesIPv6(t *testing.T) {
 
 	ip6tables := readTestLog(t, ip6tablesLog)
 	for _, want := range []string{
-		"-w -t nat -N SNET",
-		"-t nat -A SNET -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
-		"-t nat -A SNET -m set --match-set BYPASS_SNET6 dst -j RETURN -m comment --comment tproxy",
-		"-t nat -A SNET -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
-		"-t nat -A SNET -p udp --dport 5353 -j RETURN -m comment --comment tproxy",
-		"-t nat -A SNET -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
-		"-t nat -A SNET -p udp -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
-		"-t nat -A OUTPUT -p tcp -j SNET -m comment --comment tproxy",
-		"-t nat -A OUTPUT -p udp -j SNET -m comment --comment tproxy",
-		"-t nat -X SNET",
+		"-w -t nat -N TPROXY_OUTPUT",
+		"-t nat -A TPROXY_OUTPUT -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -m set --match-set TPROXY_BYPASS6 dst -j RETURN -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -p udp --dport 5353 -j RETURN -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -p udp -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
+		"-t nat -A OUTPUT -p tcp -j TPROXY_OUTPUT -m comment --comment tproxy",
+		"-t nat -A OUTPUT -p udp -j TPROXY_OUTPUT -m comment --comment tproxy",
+		"-t nat -X TPROXY_OUTPUT",
 	} {
 		if !strings.Contains(ip6tables, want) {
 			t.Errorf("ip6tables log is missing %q:\n%s", want, ip6tables)
@@ -717,14 +717,14 @@ func TestIPTablesIPv6(t *testing.T) {
 	}
 	restore := readTestLog(t, restoreLog)
 	for _, want := range []string{
-		"create BYPASS_SNET6 hash:net family inet6 hashsize 1024 maxelem 65536 -exist",
-		"add BYPASS_SNET6 2001:db8::/32 -exist",
+		"create TPROXY_BYPASS6 hash:net family inet6 hashsize 1024 maxelem 65536 -exist",
+		"add TPROXY_BYPASS6 2001:db8::/32 -exist",
 	} {
 		if !strings.Contains(restore, want) {
 			t.Errorf("ipset restore is missing %q:\n%s", want, restore)
 		}
 	}
-	if strings.Contains(restore, "10.0.0.0/8") || strings.Contains(restore, "BYPASS_SNET ") {
+	if strings.Contains(restore, "10.0.0.0/8") || strings.Contains(restore, "TPROXY_BYPASS ") {
 		t.Errorf("the IPv4 set or network was restored:\n%s", restore)
 	}
 }
@@ -738,7 +738,7 @@ func TestIPTablesIPv6WithoutIPSet(t *testing.T) {
 		t.Fatalf("Redirect: %v", err)
 	}
 	ip6tables := readTestLog(t, ip6tablesLog)
-	if !strings.Contains(ip6tables, "-t nat -A SNET -d 2001:db8::/32 -j RETURN") || strings.Contains(ip6tables, "10.0.0.0/8") {
+	if !strings.Contains(ip6tables, "-t nat -A TPROXY_OUTPUT -d 2001:db8::/32 -j RETURN") || strings.Contains(ip6tables, "10.0.0.0/8") {
 		t.Errorf("unexpected IPv6 exceptions:\n%s", ip6tables)
 	}
 	if iptables := readTestLog(t, iptablesLog); iptables != "" {
@@ -818,5 +818,67 @@ func TestIPTablesIPv6PacketFlow(t *testing.T) {
 	}
 	if _, _, err := rules.PacketFlow(local, udpAddr("192.168.1.5:40000")); err == nil {
 		t.Error("an IPv4 datagram to the IPv6 relay was placed")
+	}
+}
+
+// TestIPTablesRemovesLegacyChain checks that the chain and the set an earlier version left behind under their old names are removed with the rules of this one.
+func TestIPTablesRemovesLegacyChain(t *testing.T) {
+	iptablesLog, ipsetLog, _ := installFakeNetfilter(t)
+	chain := filepath.Join(t.TempDir(), "chain")
+	t.Setenv("TPROXY_IPTABLES_CHAIN", chain)
+	t.Setenv("TPROXY_IPTABLES_CHAIN_NAME", "SNET")
+	leftover := "-N SNET\n" +
+		"-A SNET -m set --match-set BYPASS_SNET dst -m comment --comment tproxy -j RETURN\n" +
+		"-A SNET -p tcp -m comment --comment tproxy -j REDIRECT --to-ports 1080\n"
+	if err := os.WriteFile(chain, []byte(leftover), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rules := &Redirector{f: ipv4, ipset: true}
+	if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+		t.Fatalf("Redirect: %v", err)
+	}
+	iptables := readTestLog(t, iptablesLog)
+	for _, want := range []string{
+		"-w -t nat -D OUTPUT -p tcp -j SNET -m comment --comment tproxy",
+		"-w -t nat -D OUTPUT -p udp --dport 53 -j SNET -m comment --comment tproxy",
+		"-w -t nat -F SNET",
+		"-w -t nat -X SNET",
+		"-w -t nat -A OUTPUT -p tcp -j TPROXY_OUTPUT -m comment --comment tproxy",
+	} {
+		if !strings.Contains(iptables, want) {
+			t.Errorf("iptables log is missing %q:\n%s", want, iptables)
+		}
+	}
+	if _, err := os.Stat(chain); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the legacy chain is still there: %v", err)
+	}
+	if ipset := readTestLog(t, ipsetLog); !strings.Contains(ipset, "destroy BYPASS_SNET\n") {
+		t.Errorf("the legacy set was not destroyed:\n%s", ipset)
+	}
+}
+
+// TestIPTablesLeavesForeignLegacyChain checks that a chain by the old name whose rules are not of this package stays: only the jumps of this package to it are removed, and there are none.
+func TestIPTablesLeavesForeignLegacyChain(t *testing.T) {
+	iptablesLog, _, _ := installFakeNetfilter(t)
+	chain := filepath.Join(t.TempDir(), "chain")
+	t.Setenv("TPROXY_IPTABLES_CHAIN", chain)
+	t.Setenv("TPROXY_IPTABLES_CHAIN_NAME", "SNET")
+	if err := os.WriteFile(chain, []byte("-N SNET\n-A SNET -d 10.0.0.0/8 -j ACCEPT\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rules := &Redirector{f: ipv4}
+	if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+		t.Fatalf("Redirect: %v", err)
+	}
+	if err := rules.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	iptables := readTestLog(t, iptablesLog)
+	if strings.Contains(iptables, "-F SNET") || strings.Contains(iptables, "-X SNET") {
+		t.Fatalf("the chain of the system was removed:\n%s", iptables)
+	}
+	if _, err := os.Stat(chain); err != nil {
+		t.Fatalf("the chain of the system is gone: %v", err)
 	}
 }

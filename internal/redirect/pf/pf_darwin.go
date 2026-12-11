@@ -11,9 +11,9 @@ import (
 )
 
 const (
-	bypassTableName = "BYPASS_SNET"
+	bypassTableName = "TPROXY_BYPASS"
 	// bypassTableName6 holds the bypassed IPv6 networks.
-	bypassTableName6 = "BYPASS_SNET6"
+	bypassTableName6 = "TPROXY_BYPASS6"
 	// anchorName and anchorName6 hold the rules of the IPv4 and of the IPv6 traffic.
 	anchorName  = "tproxy"
 	anchorName6 = "tproxy6"

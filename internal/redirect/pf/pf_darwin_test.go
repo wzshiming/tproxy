@@ -50,7 +50,7 @@ func TestAnchorRuleset(t *testing.T) {
 
 	tcpOnly := pf.anchorRuleset(spec.Ports{TCP: 1080})
 	for _, want := range []string{
-		"table <BYPASS_SNET>",
+		"table <TPROXY_BYPASS>",
 		"rdr on $lo inet proto tcp from any to any port 1:65535 -> 127.0.0.1 port 1080",
 		"pass out quick on $dev inet proto { tcp, udp } from any to any tos 0x2e",
 		// Only the packet that opens a connection is redirected, an answer to a connection another machine opened is not.
@@ -72,11 +72,11 @@ func TestAnchorRuleset(t *testing.T) {
 	withDNS := pf.anchorRuleset(spec.Ports{TCP: 1080, DNS: 1053})
 	for _, want := range []string{
 		// Every flow gets a source of its own on lo0, see anchorRuleset.
-		"no nat on $lo inet proto udp from any to <BYPASS_SNET>",
+		"no nat on $lo inet proto udp from any to <TPROXY_BYPASS>",
 		"nat on $lo inet proto udp from any to any port 53 -> 127.64.0.0/10 random",
 		"rdr on $lo inet proto udp from any to any port 53 -> 127.0.0.1 port 1053",
 		"pass out on $dev route-to $lo inet proto udp from any to any port 53 no state",
-		"pass out quick on $lo inet proto udp from any to ! <BYPASS_SNET> port 53 keep state (if-bound)",
+		"pass out quick on $lo inet proto udp from any to ! <TPROXY_BYPASS> port 53 keep state (if-bound)",
 	} {
 		if !strings.Contains(withDNS, want) {
 			t.Errorf("the DNS ruleset is missing %q:\n%s", want, withDNS)
@@ -101,7 +101,7 @@ func TestAnchorRuleset(t *testing.T) {
 		"rdr on $lo inet proto udp from any to any port 1:65535 -> 127.0.0.1 port 1081",
 		"pass out quick on $dev inet proto udp from any to any port { 67, 68, 5353 }",
 		"pass out on $dev route-to $lo inet proto udp from any to any port 1:65535 no state",
-		"pass out quick on $lo inet proto udp from any to ! <BYPASS_SNET> port 1:65535 keep state (if-bound)",
+		"pass out quick on $lo inet proto udp from any to ! <TPROXY_BYPASS> port 1:65535 keep state (if-bound)",
 	} {
 		if !strings.Contains(withUDP, want) {
 			t.Errorf("the UDP ruleset is missing %q:\n%s", want, withUDP)
@@ -346,24 +346,24 @@ func TestAnchorRulesetIPv6(t *testing.T) {
 
 	ruleset := pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053})
 	for _, want := range []string{
-		"table <BYPASS_SNET6> { ",
-		"no nat on $lo inet6 proto udp from any to <BYPASS_SNET6>",
+		"table <TPROXY_BYPASS6> { ",
+		"no nat on $lo inet6 proto udp from any to <TPROXY_BYPASS6>",
 		"nat on $lo inet6 proto udp from any to any port 1:65535 -> ::1\n",
-		"no rdr on $lo inet6 proto { tcp, udp } from any to <BYPASS_SNET6>",
+		"no rdr on $lo inet6 proto { tcp, udp } from any to <TPROXY_BYPASS6>",
 		"rdr on $lo inet6 proto tcp from any to any port 1:65535 -> ::1 port 1080",
 		"rdr on $lo inet6 proto udp from any to any port 53 -> ::1 port 1053",
 		"rdr on $lo inet6 proto udp from any to any port 1:65535 -> ::1 port 1081",
 		"pass out quick on $dev inet6 proto { tcp, udp } from any port 40000:44999 to any",
-		"pass out quick on $dev inet6 proto { tcp, udp } from any to <BYPASS_SNET6>",
+		"pass out quick on $dev inet6 proto { tcp, udp } from any to <TPROXY_BYPASS6>",
 		"pass out on $dev route-to $lo inet6 proto tcp from any to any port 1:65535 flags S/SA keep state",
 		"pass out on $dev route-to $lo inet6 proto udp from any to any port 1:65535 no state",
-		"pass out quick on $lo inet6 proto udp from any to ! <BYPASS_SNET6> port 1:65535 keep state (if-bound)",
+		"pass out quick on $lo inet6 proto udp from any to ! <TPROXY_BYPASS6> port 1:65535 keep state (if-bound)",
 	} {
 		if !strings.Contains(ruleset, want) {
 			t.Errorf("the ruleset is missing %q:\n%s", want, ruleset)
 		}
 	}
-	if strings.Contains(ruleset, " inet ") || strings.Contains(ruleset, "<BYPASS_SNET>") || strings.Contains(ruleset, "10.0.0.0/8") || !strings.Contains(ruleset, "fd00::/8") {
+	if strings.Contains(ruleset, " inet ") || strings.Contains(ruleset, "<TPROXY_BYPASS>") || strings.Contains(ruleset, "10.0.0.0/8") || !strings.Contains(ruleset, "fd00::/8") {
 		t.Errorf("the IPv6 ruleset has IPv4 rules or networks:\n%s", ruleset)
 	}
 	// Translation rules come before every filter rule.
@@ -379,7 +379,7 @@ func TestAnchorRulesetIPv6(t *testing.T) {
 
 	// The IPv4 ruleset has no rule of the IPv6 traffic.
 	pf.f = ipv4
-	if ruleset := pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081}); strings.Contains(ruleset, "inet6") || strings.Contains(ruleset, "BYPASS_SNET6") {
+	if ruleset := pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081}); strings.Contains(ruleset, "inet6") || strings.Contains(ruleset, "TPROXY_BYPASS6") {
 		t.Errorf("the IPv4 ruleset has IPv6 rules:\n%s", ruleset)
 	}
 }

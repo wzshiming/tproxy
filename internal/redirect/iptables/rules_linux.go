@@ -15,8 +15,10 @@ import (
 )
 
 const (
-	chainName   = "SNET"
+	chainName   = "TPROXY_OUTPUT"
 	ruleComment = "tproxy"
+	// legacyChainName is the chain of the versions before chainName, see Redirector.cleanup.
+	legacyChainName = "SNET"
 )
 
 // family is one address family of the rules: its command, the set of its bypassed networks and the address a REDIRECT rule sends its traffic to.
@@ -26,8 +28,8 @@ type family struct {
 	restoreCommand string
 	// addrFamily is the address family of the connection tracking, syscall.AF_INET or syscall.AF_INET6.
 	addrFamily uint8
-	// setName and setFamily name the ipset of the bypassed networks of the family.
-	setName, setFamily string
+	// setName and setFamily name the ipset of the bypassed networks of the family, legacySetName is its name in the versions before.
+	setName, setFamily, legacySetName string
 	// relayHost is where a REDIRECT rule sends what the machine itself sends, the loopback address of the family.
 	relayHost netip.Addr
 	// networks keeps the networks of the family.
@@ -39,7 +41,8 @@ var (
 		command:        "iptables",
 		restoreCommand: "iptables-restore",
 		addrFamily:     syscall.AF_INET,
-		setName:        "BYPASS_SNET",
+		setName:        "TPROXY_BYPASS",
+		legacySetName:  "BYPASS_SNET",
 		setFamily:      "inet",
 		relayHost:      netip.AddrFrom4([4]byte{127, 0, 0, 1}),
 		networks:       cidr.IPv4Only,
@@ -48,7 +51,8 @@ var (
 		command:        "ip6tables",
 		restoreCommand: "ip6tables-restore",
 		addrFamily:     syscall.AF_INET6,
-		setName:        "BYPASS_SNET6",
+		setName:        "TPROXY_BYPASS6",
+		legacySetName:  "BYPASS_SNET6",
 		setFamily:      "inet6",
 		relayHost:      netip.IPv6Loopback(),
 		networks:       cidr.IPv6Only,
@@ -57,13 +61,13 @@ var (
 
 // The rules that send the traffic of the nat OUTPUT chain into the chain of this package.
 var (
-	jumpTCP = []string{"-p", "tcp", "-j", chainName}
-	jumpUDP = []string{"-p", "udp", "-j", chainName}
-	jumpDNS = []string{"-p", "udp", "--dport", "53", "-j", chainName}
-
-	// allJumpRules is every rule jumpRules may return.
-	allJumpRules = [][]string{jumpTCP, jumpUDP, jumpDNS}
+	jumpTCP, jumpUDP, jumpDNS = jumpsTo(chainName)
 )
+
+// jumpsTo returns the rules of the TCP, the UDP and the DNS traffic that jump to chain, every rule jumpRules may return for it.
+func jumpsTo(chain string) (tcp, udp, dns []string) {
+	return []string{"-p", "tcp", "-j", chain}, []string{"-p", "udp", "-j", chain}, []string{"-p", "udp", "--dport", "53", "-j", chain}
+}
 
 // jumpRules are the rules that send the traffic that is redirected to ports into the chain of this package, the rest of the traffic never enters it.
 func jumpRules(ports spec.Ports) [][]string {
