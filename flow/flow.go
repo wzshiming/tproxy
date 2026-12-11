@@ -23,7 +23,7 @@ type Flow interface {
 
 // Handler serves the flows tproxy.Serve captures.
 type Handler interface {
-	// ServeFlow is called once per flow on its own goroutine, with a ctx that ends with tproxy.Serve, and for a tcp flow also once tproxy.Serve rejects it as left unanswered for tproxy.Options.AnswerTimeout. The flow is over once it returns: a flow neither accepted nor rejected is rejected, and an accepted conn still open is closed.
+	// ServeFlow is called once per flow on its own goroutine, with a ctx that ends with tproxy.Serve, and for a tcp flow also once tproxy.Serve rejects it as left unanswered for tproxy.Options.AnswerTimeout. The flow is over once it returns: a flow neither accepted nor rejected is rejected, and an accepted conn still open is closed. A ServeFlow that panics ends its flow the same way: tproxy.Serve recovers, logs the panic and goes on serving the other flows.
 	ServeFlow(ctx context.Context, f Flow)
 }
 

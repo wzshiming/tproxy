@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -459,5 +460,52 @@ func assertReset(t *testing.T, ln net.Listener) {
 	_, err = conn.Read(make([]byte, 1))
 	if !isReset(err) {
 		t.Fatalf("Read returned %v, want the connection reset", err)
+	}
+}
+
+// TestTCPHandlerPanics checks that a handler that panics resets its client and leaves the capture serving the next connections: a panic that ended the process would leave the rules of the machine behind.
+func TestTCPHandlerPanics(t *testing.T) {
+	dst := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 80}
+	var served atomic.Int32
+	ln := serveTCP(t, flow.HandlerFunc(func(ctx context.Context, f flow.Flow) {
+		if served.Add(1) == 1 {
+			panic("the handler gave up")
+		}
+		conn, err := f.Accept()
+		if err != nil {
+			return
+		}
+		io.Copy(conn, conn)
+	}), dst, 0)
+
+	assertReset(t, ln)
+
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("Dial after the panic: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	assertTransferred(t, conn, conn, "after the panic")
+}
+
+// TestTCPHandlerPanicsAfterAccept checks that the conn a handler accepted before it panicked is closed.
+func TestTCPHandlerPanicsAfterAccept(t *testing.T) {
+	dst := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 80}
+	ln := serveTCP(t, flow.HandlerFunc(func(ctx context.Context, f flow.Flow) {
+		if _, err := f.Accept(); err != nil {
+			return
+		}
+		panic("the handler gave up")
+	}), dst, 0)
+
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer conn.Close()
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("Read returned %v, want io.EOF once the conn is closed", err)
 	}
 }

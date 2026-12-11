@@ -233,6 +233,7 @@ func (o Options) logf(format string, args ...any) {
 
 // Serve hands each TCP connection and UDP session c captures to handler until ctx ends or a capture of c stops, as when c is closed under it, and always closes c, removing its rules.
 // A nil handler refuses every flow: TCP with a reset, UDP by dropping its datagrams.
+// A ServeFlow that panics is recovered from and logged, its flow ends as if it had returned; the process goes on, and so do the rules.
 // Before returning it waits for every ServeFlow to return. It returns ctx.Err() once ctx ends, and an error that wraps net.ErrClosed when c is closed under it.
 // A Capture is served once: a second Serve of it fails at once and leaves it alone.
 func Serve(ctx context.Context, c *Capture, handler flow.Handler, opts Options) error {

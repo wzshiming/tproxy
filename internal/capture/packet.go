@@ -49,7 +49,7 @@ type Packet struct {
 	// QueueLen is how many datagrams a session holds for its handler; a datagram arriving at a full queue is dropped. 0 means 128.
 	QueueLen int
 
-	// Logger reports the datagrams that could not be captured, it may be nil.
+	// Logger reports the datagrams that could not be captured and the handlers that panicked, it may be nil.
 	Logger *log.Logger
 
 	// flowCheck replaces defaultFlowCheck in a test.
@@ -70,7 +70,7 @@ type Packet struct {
 func (p *Packet) Serve(ctx context.Context, pc net.PacketConn) error {
 	stop := context.AfterFunc(ctx, func() { pc.Close() })
 	defer stop()
-	g := &flows{handler: p.Handler}
+	g := &flows{handler: p.Handler, logger: p.Logger}
 	defer g.wait()
 	defer p.stop()
 

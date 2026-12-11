@@ -3,6 +3,8 @@ package capture
 import (
 	"context"
 	"errors"
+	"io"
+	"log"
 	"net"
 	"net/netip"
 	"strconv"
@@ -978,4 +980,60 @@ func TestPacketServerStream(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPacketHandlerPanics checks that a handler that panics ends its session alone: the next datagram of the client starts a new one, which is served.
+func TestPacketHandlerPanics(t *testing.T) {
+	echo := startEcho(t, "echo:")
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	relay := pc.(*net.UDPConn)
+	t.Cleanup(func() { relay.Close() })
+
+	var served atomic.Int32
+	relayed := &udp.Handler{Dialer: &net.Dialer{}}
+	capture := &Packet{
+		Handler: flow.HandlerFunc(func(ctx context.Context, f flow.Flow) {
+			if served.Add(1) == 1 {
+				panic("the handler gave up")
+			}
+			relayed.ServeFlow(ctx, f)
+		}),
+		Flow:   flowTo(echo),
+		Logger: log.New(io.Discard, "", 0),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		capture.Serve(ctx, relay)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	client := newClient(t)
+	if _, err := client.WriteToUDP([]byte("lost"), relay.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatalf("WriteToUDP: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for served.Load() == 0 || capture.live() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the session of the handler that panicked did not end")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := roundTripPacket(t, client, relay, "one"); got != "echo:one" {
+		t.Fatalf("the answer after the panic is %q, want %q", got, "echo:one")
+	}
+}
+
+// live counts the sessions of p that are live.
+func (p *Packet) live() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.sessions)
 }

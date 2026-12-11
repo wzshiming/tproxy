@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -29,13 +30,16 @@ var (
 // flows runs the handler on the flows of one capture, and waits for them.
 type flows struct {
 	handler flow.Handler
+	// logger reports the handlers that panic, it may be nil.
+	logger  *log.Logger
 	running sync.WaitGroup
 }
 
-// serve runs the handler on f on a goroutine of its own and ends the flow once it returns. answerTimeout, unless 0, rejects the flow and ends its ctx when the handler leaves it unanswered for that long.
+// serve runs the handler on f on a goroutine of its own and ends the flow once it returns, or panics. answerTimeout, unless 0, rejects the flow and ends its ctx when the handler leaves it unanswered for that long.
 func (g *flows) serve(ctx context.Context, f *capturedFlow, answerTimeout time.Duration) {
 	g.running.Go(func() {
 		defer f.end()
+		defer g.survive(f)
 		if answerTimeout != 0 {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithCancel(ctx)
@@ -45,6 +49,13 @@ func (g *flows) serve(ctx context.Context, f *capturedFlow, answerTimeout time.D
 		}
 		g.handler.ServeFlow(ctx, f)
 	})
+}
+
+// survive recovers from a panic of the handler of f and logs it. A panic that reached the top of its goroutine would end the process, leaving the rules of the machine behind to send every connection to a proxy that is gone; the flow ends instead, the way it does when the handler returns. It has to be deferred itself, recover only stops a panic there.
+func (g *flows) survive(f *capturedFlow) {
+	if r := recover(); r != nil {
+		logf(g.logger, "%s -> %s %s: the handler panicked: %v\n%s", f.client, f.network, f.target, r, debug.Stack())
+	}
 }
 
 // wait returns once every flow has ended.

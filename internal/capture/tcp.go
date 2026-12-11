@@ -22,7 +22,7 @@ type TCP struct {
 	// AnswerTimeout is how long the handler may leave a flow neither accepted nor rejected before it is rejected and its ctx ended; 0 means 30s.
 	AnswerTimeout time.Duration
 
-	// Logger reports the connections that could not be captured, it may be nil.
+	// Logger reports the connections that could not be captured and the handlers that panicked, it may be nil.
 	Logger *log.Logger
 }
 
@@ -34,7 +34,7 @@ type TCP struct {
 func (p *TCP) Serve(ctx context.Context, ln net.Listener) error {
 	stop := context.AfterFunc(ctx, func() { ln.Close() })
 	defer stop()
-	g := &flows{handler: p.Handler}
+	g := &flows{handler: p.Handler, logger: p.Logger}
 	defer g.wait()
 
 	var delay time.Duration
