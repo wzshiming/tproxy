@@ -1,6 +1,7 @@
 package divert
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math/rand/v2"
 	"syscall"
@@ -36,7 +37,7 @@ func fullChecksum(packet []byte, ipv6 bool) uint16 {
 	return ^uint16(sum)
 }
 
-// randomPacket builds a TCP or UDP packet of the family with random addresses, ports and payload, of a valid checksum.
+// randomPacket builds a TCP or UDP packet of the family with random addresses, ports and payload, of a valid checksum. An IPv6 packet comes with up to two extension headers.
 func randomPacket(r *rand.Rand, proto uint8, ipv6 bool) []byte {
 	headerLen := 8
 	if proto == syscall.IPPROTO_TCP {
@@ -45,13 +46,18 @@ func randomPacket(r *rand.Rand, proto uint8, ipv6 bool) []byte {
 	payload := r.IntN(64)
 	var packet []byte
 	if ipv6 {
-		packet = make([]byte, ipv6HeaderLen+headerLen+payload)
+		var extensions []byte
+		for range r.IntN(3) {
+			extensions = extensionHeader(extensions, []uint8{ipv6HopByHop, ipv6DestinationOptions}[r.IntN(2)], r.IntN(3))
+		}
+		packet = make([]byte, ipv6HeaderLen, ipv6HeaderLen+len(extensions)+headerLen+payload)
 		packet[0] = 6 << 4
-		binary.BigEndian.PutUint16(packet[4:6], uint16(headerLen+payload))
-		packet[6] = proto
 		for i := 8; i < 40; i++ {
 			packet[i] = byte(r.Uint32())
 		}
+		packet = chain(append(packet, extensions...), proto)
+		packet = packet[:cap(packet)]
+		binary.BigEndian.PutUint16(packet[4:6], uint16(len(packet)-ipv6HeaderLen))
 	} else {
 		packet = make([]byte, 20+headerLen+payload)
 		packet[0] = 4<<4 | 5
@@ -72,6 +78,73 @@ func randomPacket(r *rand.Rand, proto uint8, ipv6 bool) []byte {
 	}
 	binary.BigEndian.PutUint16(header[checksumOffset(proto):], fullChecksum(packet, ipv6))
 	return packet
+}
+
+// extensionHeader appends an IPv6 extension header of the type to the ones of b, of 8 bytes and n times 8 more. The next header of each is filled in by chain.
+func extensionHeader(b []byte, typ uint8, n int) []byte {
+	header := make([]byte, (n+1)*8)
+	header[0] = typ
+	header[1] = uint8(n)
+	return append(b, header...)
+}
+
+// chain links the IPv6 header of packet and the extension headers behind it, every header carries the type of the next one, the last one proto. The type of each extension header is where extensionHeader left it, in its next header field.
+func chain(packet []byte, proto uint8) []byte {
+	next := 6
+	for at := ipv6HeaderLen; at < len(packet); at += (int(packet[at+1]) + 1) * 8 {
+		packet[next], packet[at] = packet[at], 0
+		next = at
+	}
+	packet[next] = proto
+	return packet
+}
+
+// TestTransportIPv6 checks the IPv6 extension headers transport walks past, and the packets it leaves to another protocol.
+func TestTransportIPv6(t *testing.T) {
+	packet := func(proto uint8, extensions []byte, tail int) []byte {
+		b := make([]byte, ipv6HeaderLen)
+		b[0] = 6 << 4
+		b = chain(append(b, extensions...), proto)
+		b = append(b, make([]byte, tail)...)
+		binary.BigEndian.PutUint16(b[4:6], uint16(len(b)-ipv6HeaderLen))
+		return b
+	}
+	options := extensionHeader(extensionHeader(nil, ipv6HopByHop, 0), ipv6DestinationOptions, 2)
+	for _, test := range []struct {
+		name   string
+		packet []byte
+		at     int
+	}{
+		{"no extension header", packet(syscall.IPPROTO_TCP, nil, 20), ipv6HeaderLen},
+		{"options", packet(syscall.IPPROTO_UDP, options, 8), ipv6HeaderLen + len(options)},
+		{"options of a short UDP header", packet(syscall.IPPROTO_UDP, options, 7), 0},
+		{"truncated options", packet(syscall.IPPROTO_TCP, options, 20)[:ipv6HeaderLen+12], 0},
+		{"a routing header", packet(syscall.IPPROTO_TCP, extensionHeader(nil, 43, 2), 20), 0},
+		{"a fragment", packet(syscall.IPPROTO_TCP, extensionHeader(nil, 44, 0), 20), 0},
+		{"options and a fragment", packet(syscall.IPPROTO_UDP, extensionHeader(options, 44, 0), 8), 0},
+		{"no next header", packet(59, options, 20), 0},
+		{"too many options", packet(syscall.IPPROTO_TCP, bytes.Repeat(extensionHeader(nil, ipv6DestinationOptions, 0), maxExtensionHeaders+1), 20), 0},
+		{"as many options as walked", packet(syscall.IPPROTO_TCP, bytes.Repeat(extensionHeader(nil, ipv6DestinationOptions, 0), maxExtensionHeaders), 20), ipv6HeaderLen + maxExtensionHeaders*8},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			proto, src, dst, header, ok := transport(test.packet, true)
+			if test.at == 0 {
+				if ok {
+					t.Fatalf("transport found a header of protocol %d at %d, want none", proto, len(test.packet)-len(header))
+				}
+				return
+			}
+			if !ok {
+				t.Fatal("transport found no header")
+			}
+			if got := len(test.packet) - len(header); got != test.at {
+				t.Errorf("the header is at %d, want %d", got, test.at)
+			}
+			if &src[0] != &test.packet[8] || &dst[0] != &test.packet[24] || len(src) != 16 || len(dst) != 16 {
+				t.Error("the addresses are not those of the IPv6 header")
+			}
+		})
+	}
 }
 
 // TestAdjustPorts checks that the checksum adjusted for a reflection, the addresses swapped and the ports rewritten, is the one computed from scratch.

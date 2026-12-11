@@ -8,7 +8,16 @@ import (
 // ipv6HeaderLen is the length of the fixed IPv6 header.
 const ipv6HeaderLen = 40
 
-// transport finds the TCP or UDP header of a packet of the family, IPv6 or IPv4, and its addresses, of 4 or 16 bytes. ok is false for a packet of another family or another protocol, or one too short for the 8 bytes of a UDP header, whose ports the TCP one starts with as well. Only a TCP or UDP header right behind the IPv6 header is found, a packet with extension headers is of another protocol.
+// The IPv6 extension headers transport walks past, the options for the hops on the way and for the destination. They leave the addresses of the packet and its pseudo header alone, a routing header does not: the destination of its pseudo header is the last address of the route, and a packet with one is of another protocol to the reflection, as is a fragment, whose datagram is only whole at the destination.
+const (
+	ipv6HopByHop           = 0
+	ipv6DestinationOptions = 60
+)
+
+// maxExtensionHeaders bounds the extension headers transport walks past, the stack sends one or two of them at most.
+const maxExtensionHeaders = 8
+
+// transport finds the TCP or UDP header of a packet of the family, IPv6 or IPv4, and its addresses, of 4 or 16 bytes. ok is false for a packet of another family or another protocol, or one too short for the 8 bytes of a UDP header, whose ports the TCP one starts with as well. The TCP or UDP header of an IPv6 packet may come behind the options for the hops and the destination, see ipv6HopByHop.
 func transport(packet []byte, ipv6 bool) (proto uint8, src, dst, header []byte, ok bool) {
 	switch {
 	case !ipv6 && len(packet) >= 20 && packet[0]>>4 == 4:
@@ -18,7 +27,19 @@ func transport(packet []byte, ipv6 bool) (proto uint8, src, dst, header []byte, 
 		}
 		proto, src, dst, header = packet[9], packet[12:16], packet[16:20], packet[headerLen:]
 	case ipv6 && len(packet) >= ipv6HeaderLen+8 && packet[0]>>4 == 6:
-		proto, src, dst, header = packet[6], packet[8:24], packet[24:40], packet[ipv6HeaderLen:]
+		proto, src, dst = packet[6], packet[8:24], packet[24:40]
+		at := ipv6HeaderLen
+		for i := 0; proto == ipv6HopByHop || proto == ipv6DestinationOptions; i++ {
+			// An extension header is 8 bytes long at least, the next header and the length in units of 8 bytes after the first 8 come first.
+			if i == maxExtensionHeaders || len(packet) < at+8 {
+				return 0, nil, nil, nil, false
+			}
+			proto, at = packet[at], at+(int(packet[at+1])+1)*8
+		}
+		if len(packet) < at+8 {
+			return 0, nil, nil, nil, false
+		}
+		header = packet[at:]
 	default:
 		return 0, nil, nil, nil, false
 	}
