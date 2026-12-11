@@ -1329,9 +1329,10 @@ func installedRules(t *testing.T) []string {
 			rules = append(rules, matchingLines(t, exec.Command("pfctl", args...), `"tproxy"`, `"tproxy-inbound"`, `"tproxy6"`, `"tproxy6-inbound"`)...)
 		}
 	case "linux":
-		rules = matchingLines(t, exec.Command("iptables", "-t", "nat", "-S"), "SNET")
+		// SNET is the chain of the versions before.
+		rules = matchingLines(t, exec.Command("iptables", "-t", "nat", "-S"), "TPROXY_OUTPUT", "SNET")
 		if _, err := exec.LookPath("ip6tables"); err == nil {
-			rules = append(rules, matchingLines(t, exec.Command("ip6tables", "-t", "nat", "-S"), "SNET")...)
+			rules = append(rules, matchingLines(t, exec.Command("ip6tables", "-t", "nat", "-S"), "TPROXY_OUTPUT", "SNET")...)
 		}
 	}
 	return rules

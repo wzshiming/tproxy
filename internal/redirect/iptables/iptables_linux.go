@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -214,11 +215,21 @@ func (r *Redirector) Close() error {
 }
 
 // cleanup removes the rules of the family on a best effort basis, most of them are not there when nothing was installed, and then checks that none of them is left. The ports the rules sent the datagrams of the machine to are kept in stale.
+//
+// The versions before kept their rules in legacyChainName and their networks in legacySetName: what one of them left behind, when it did not shut down cleanly, is removed as well. Their chain is only taken for theirs when its rules carry the comment of this package, a chain of the system by that name stays.
 func (r *Redirector) cleanup() error {
 	f := r.f
+	chains := []string{chainName}
+	if listed, err := f.output("-t", "nat", "-S", legacyChainName); err == nil && strings.Contains(listed, "--comment "+ruleComment) {
+		chains = append(chains, legacyChainName)
+	}
 	// The rules of an earlier run that did not shut down cleanly tell where its flows were sent as well.
-	if chain, err := f.output("-t", "nat", "-S", chainName); err == nil {
-		for _, port := range packetPorts(chain) {
+	for _, chain := range chains {
+		listed, err := f.output("-t", "nat", "-S", chain)
+		if err != nil {
+			continue
+		}
+		for _, port := range packetPorts(listed) {
 			if r.stale == nil {
 				r.stale = map[int]struct{}{}
 			}
@@ -226,7 +237,9 @@ func (r *Redirector) cleanup() error {
 		}
 	}
 
-	for _, jump := range allJumpRules {
+	// A jump carries the comment of this package, one to the chain of a version before is removed whoever owns the chain.
+	jumps := allJumps(chainName, legacyChainName)
+	for _, jump := range jumps {
 		args := rule([]string{"-t", "nat", "-D", "OUTPUT"}, jump)
 		// The same rule may have been installed more than once by an earlier run that did not shut down cleanly.
 		for range 16 {
@@ -235,20 +248,35 @@ func (r *Redirector) cleanup() error {
 			}
 		}
 	}
-	_ = f.run("-t", "nat", "-F", chainName)
-	_ = f.run("-t", "nat", "-X", chainName)
+	for _, chain := range chains {
+		_ = f.run("-t", "nat", "-F", chain)
+		_ = f.run("-t", "nat", "-X", chain)
+	}
 	if r.ipset {
 		_ = exec.Command("ipset", "destroy", f.setName).Run()
+		_ = exec.Command("ipset", "destroy", f.legacySetName).Run()
 	}
 
 	// A rule that could not be removed keeps sending the traffic of the machine to a proxy that is gone, the caller has to know.
-	for _, jump := range allJumpRules {
+	for _, jump := range jumps {
 		if f.run(rule([]string{"-t", "nat", "-C", "OUTPUT"}, jump)...) == nil {
-			return fmt.Errorf("failed to remove the jump to the %s chain from the nat OUTPUT chain of %s", chainName, f.command)
+			return fmt.Errorf("failed to remove the jump to the %s chain from the nat OUTPUT chain of %s", jump[len(jump)-1], f.command)
 		}
 	}
-	if f.run("-t", "nat", "-S", chainName) == nil {
-		return fmt.Errorf("failed to remove the %s chain of the nat table of %s", chainName, f.command)
+	for _, chain := range chains {
+		if f.run("-t", "nat", "-S", chain) == nil {
+			return fmt.Errorf("failed to remove the %s chain of the nat table of %s", chain, f.command)
+		}
 	}
 	return nil
+}
+
+// allJumps returns every rule that jumps to one of chains, see jumpsTo.
+func allJumps(chains ...string) [][]string {
+	var jumps [][]string
+	for _, chain := range chains {
+		tcp, udp, dns := jumpsTo(chain)
+		jumps = append(jumps, tcp, udp, dns)
+	}
+	return jumps
 }
