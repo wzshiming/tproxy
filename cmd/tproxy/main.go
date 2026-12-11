@@ -142,7 +142,7 @@ func run(ctx context.Context, s settings) error {
 		if err := tproxy.Clean(ctx, s.tproxy); err != nil {
 			return err
 		}
-		log.Printf("the rules have been removed")
+		log.Printf("nothing of an earlier run is left")
 		return nil
 	}
 	c, err := tproxy.Open(ctx, s.tproxy)
