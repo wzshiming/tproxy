@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"net/netip"
 	"sync"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/wzshiming/netflow"
 	"github.com/wzshiming/netflow/capture"
+	"github.com/wzshiming/netflow/flowlog"
 )
 
 const (
@@ -46,7 +46,7 @@ type Packet struct {
 	QueueLen int
 
 	// Logger reports the datagrams that could not be captured, it may be nil.
-	Logger *log.Logger
+	Logger flowlog.Logger
 
 	// flowCheck replaces defaultFlowCheck in a test.
 	flowCheck time.Duration

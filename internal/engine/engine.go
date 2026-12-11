@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/wzshiming/netflow"
+	"github.com/wzshiming/netflow/flowlog"
 	"github.com/wzshiming/netflow/prefixes"
 	"github.com/wzshiming/tproxy/internal/capture"
 	"github.com/wzshiming/tproxy/internal/redirect"
@@ -235,13 +236,14 @@ type Options struct {
 	AnswerTimeout   time.Duration
 	MaxUDPSessions  int
 	SessionQueueLen int
-	Logger          *log.Logger
+	Logger          flowlog.Logger
 }
 
 func (o Options) logf(format string, args ...any) {
-	if o.Logger != nil {
-		o.Logger.Printf(format, args...)
+	if l, ok := o.Logger.(*log.Logger); o.Logger == nil || ok && l == nil {
+		return
 	}
+	o.Logger.Println(fmt.Sprintf(format, args...))
 }
 
 // Serve hands each TCP connection and UDP session c captures to handler until ctx ends or a capture of c stops, as when c is closed under it, and always closes c, removing its rules.
