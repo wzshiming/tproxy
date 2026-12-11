@@ -2,14 +2,10 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/subtle"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wzshiming/elevate"
+	"github.com/wzshiming/elevate/connect"
 )
 
 // elevatedCommand is the first argument of the child runElevated launches; the arguments of dialParent follow it, and then the flags.
@@ -33,8 +30,6 @@ var (
 var (
 	// childConnectTimeout is how long the child may take to connect back, the prompt it starts behind included.
 	childConnectTimeout = 5 * time.Minute
-	// childTokenTimeout is how long a connection may take to present its token.
-	childTokenTimeout = 10 * time.Second
 	// childGrace is how long the connection of a child that exited already may take to be accepted.
 	childGrace = 250 * time.Millisecond
 	// childExitTimeout is how long the child may take to remove its rules and exit once told to stop.
@@ -61,11 +56,11 @@ func runElevated(ctx context.Context, args []string, out io.Writer) error {
 			return fmt.Errorf("tproxy: control character in argument %q", arg)
 		}
 	}
-	ln, where, token, cleanup, err := listenChild()
+	ln, err := connect.Listen()
 	if err != nil {
 		return fmt.Errorf("tproxy: %w", err)
 	}
-	defer cleanup()
+	defer ln.Close()
 	exe, err := os.Executable()
 	if err == nil {
 		exe, err = filepath.EvalSymlinks(exe)
@@ -79,7 +74,7 @@ func runElevated(ctx context.Context, args []string, out io.Writer) error {
 	defer lcancel()
 	stopCancel := context.AfterFunc(ctx, lcancel)
 	defer stopCancel()
-	proc, err := launch(lctx, exe, slices.Concat([]string{elevatedCommand}, where, args))
+	proc, err := launch(lctx, exe, slices.Concat([]string{elevatedCommand}, ln.Args(), args))
 	if err != nil {
 		return fmt.Errorf("tproxy: changing the network rules needs administrator privileges, and asking for them failed: %w", err)
 	}
@@ -88,7 +83,7 @@ func runElevated(ctx context.Context, args []string, out io.Writer) error {
 
 	found, done := make(chan net.Conn), make(chan struct{})
 	defer close(done)
-	go acceptChild(ln, token, found, done)
+	go acceptChild(ln, found, done)
 	connect := time.NewTimer(childConnectTimeout)
 	defer connect.Stop()
 	var conn net.Conn
@@ -174,96 +169,26 @@ func childFailure(err error, said bool) error {
 	return fmt.Errorf("tproxy: the tproxy with administrator privileges: %w", err)
 }
 
-// listenChild opens what the child connects back to, and returns where, the arguments that tell the child: a Unix socket that only this user and root reach,
-// or with childNetwork "tcp", a loopback port and a token, which the child presents first to prove this process launched it.
-func listenChild() (ln net.Listener, where []string, token string, cleanup func(), err error) {
-	if childNetwork == "tcp" {
-		b := make([]byte, 32)
-		if _, err := rand.Read(b); err != nil {
-			return nil, nil, "", nil, err
-		}
-		token = hex.EncodeToString(b)
-		ln, err = net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			return nil, nil, "", nil, err
-		}
-		return ln, []string{ln.Addr().String(), token}, token, func() { ln.Close() }, nil
-	}
-	dir, err := os.MkdirTemp("", "tproxy-")
-	// The path of a Unix socket holds about a hundred bytes.
-	if err == nil && len(dir+"/s") > 100 {
-		os.Remove(dir)
-		dir, err = os.MkdirTemp("/tmp", "tproxy-")
-	}
-	if err != nil {
-		return nil, nil, "", nil, err
-	}
-	if err = os.Chmod(dir, 0o700); err == nil {
-		ln, err = net.Listen("unix", dir+"/s")
-	}
-	if err != nil {
-		os.RemoveAll(dir)
-		return nil, nil, "", nil, err
-	}
-	return ln, []string{dir + "/s"}, "", func() {
-		ln.Close()
-		os.RemoveAll(dir)
-	}, nil
-}
-
-// acceptChild sends to found each connection to ln, one that presents token within childTokenTimeout when there is a token, until ln closes; once done closes, late ones are closed instead.
-func acceptChild(ln net.Listener, token string, found chan<- net.Conn, done <-chan struct{}) {
+// acceptChild sends to found each child that connects to ln until ln closes; once done closes, late ones are closed instead.
+func acceptChild(ln *connect.Listener, found chan<- net.Conn, done <-chan struct{}) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		go func() {
-			if token != "" {
-				got := make([]byte, len(token))
-				conn.SetReadDeadline(time.Now().Add(childTokenTimeout))
-				if _, err := io.ReadFull(conn, got); err != nil || subtle.ConstantTimeCompare(got, []byte(token)) != 1 {
-					conn.Close()
-					return
-				}
-				conn.SetReadDeadline(time.Time{})
-			}
-			select {
-			case found <- conn:
-			case <-done:
-				conn.Close()
-			}
-		}()
+		select {
+		case found <- conn:
+		case <-done:
+			conn.Close()
+		}
 	}
 }
 
-// dialParent connects the child to the process that launched it, at where the first of args say, the arguments listenChild returned, and returns the rest of them, the flags.
+// dialParent connects the child to the process that launched it, at where the first of args say, the Args of its connect.Listener, and returns the rest of them, the flags.
 func dialParent(args []string) (conn net.Conn, flags []string, err error) {
-	usage := errors.New("usage: " + elevatedCommand + " <where the tproxy that runs it listens> [flags]")
-	if childNetwork == "tcp" {
-		if len(args) < 2 {
-			return nil, nil, usage
-		}
-		addr, err := netip.ParseAddrPort(args[0])
-		if err != nil || !addr.Addr().IsLoopback() {
-			return nil, nil, usage
-		}
-		conn, err := net.DialTimeout("tcp", addr.String(), 5*time.Second)
-		if err != nil {
-			return nil, nil, err
-		}
-		if _, err := io.WriteString(conn, args[1]); err != nil {
-			conn.Close()
-			return nil, nil, err
-		}
-		return conn, args[2:], nil
+	conn, flags, err = connect.Dial(context.Background(), args)
+	if errors.Is(err, connect.ErrUsage) {
+		return nil, nil, errors.New("usage: " + elevatedCommand + " <where the tproxy that runs it listens> [flags]")
 	}
-	if len(args) < 1 || !filepath.IsAbs(args[0]) {
-		return nil, nil, usage
-	}
-	conn, err = net.DialTimeout("unix", args[0], 5*time.Second)
-	if err != nil {
-		return nil, nil, err
-	}
-	return conn, args[1:], nil
+	return conn, flags, err
 }
