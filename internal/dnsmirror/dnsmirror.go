@@ -1,4 +1,4 @@
-// Package dnsmirror is the mirror DNS server of package handler/dns: it answers the DNS queries of the conns it serves, over UDP and over TCP, with what the upstream DNS server answers, which it asks over TCP, and keeps the replies to answer later queries itself, also while the upstream is down.
+// Package dnsmirror is the mirror DNS server of package handler/dns: it answers the DNS queries of the conns it serves, over UDP and over TCP, with what the upstream DNS server answers, which it asks over TCP, or over UDP when the server takes no TCP conn, and keeps the replies to answer later queries itself, also while the upstream is down.
 package dnsmirror
 
 import (
@@ -16,7 +16,7 @@ import (
 	"github.com/wzshiming/tproxy/internal/idle"
 )
 
-// Handler serves a UDP session or a TCP conn as a DNS server that mirrors its upstream: every DNS query a client sends gets the answer of the upstream, which is the servers of Upstreams or else the server the client addressed, asked over TCP conns dialled through Dialer that all flows share. The replies are kept in a cache all flows share, and a query a kept reply answers is answered from it at once: within the lifetime the TTLs of the reply give it without asking upstream, and for Stale after with TTLs of 0, the upstream then being asked for a new reply once the client has its answer, so that a mirror whose upstream is down goes on answering what it has. A query no kept reply answers goes upstream, once for the clients asking the same at once, is sent once more on a new conn if a failed one left it unanswered, and is answered with SERVFAIL if the upstream does not answer. A reply too long for the client's UDP payload size, 512 bytes unless its OPT record tells more, is sent truncated, for the client to ask again over TCP. Any other request is refused without asking upstream: a zone transfer, which takes more than one reply, with REFUSED, another opcode with NOTIMP, and a query of not exactly one question, or that does not parse, with FORMERR.
+// Handler serves a UDP session or a TCP conn as a DNS server that mirrors its upstream: every DNS query a client sends gets the answer of the upstream, which is the servers of Upstreams or else the server the client addressed, asked over TCP conns dialled through Dialer that all flows share, or over UDP where a server takes no TCP conn. The replies are kept in a cache all flows share, and a query a kept reply answers is answered from it at once: within the lifetime the TTLs of the reply give it without asking upstream, and for Stale after with TTLs of 0, the upstream then being asked for a new reply once the client has its answer, so that a mirror whose upstream is down goes on answering what it has. A query no kept reply answers goes upstream, once for the clients asking the same at once, is sent once more on a new conn if a failed one left it unanswered, and is answered with SERVFAIL if the upstream does not answer. A reply too long for the client's UDP payload size, 512 bytes unless its OPT record tells more, is sent truncated, for the client to ask again over TCP. Any other request is refused without asking upstream: a zone transfer, which takes more than one reply, with REFUSED, another opcode with NOTIMP, and a query of not exactly one question, or that does not parse, with FORMERR.
 type Handler struct {
 	Dialer flow.Dialer
 	// Upstreams, when set, are the host:port of the DNS servers mirrored, as one, for every query, whichever server the client addressed; replies still come back from that server. Empty mirrors each addressed server. A query goes to the first of them, and on to the next when one fails: when it cannot be dialled, does not answer within its share of Idle, which the servers not yet asked split evenly, or answers SERVFAIL; the reply of the last one asked stands. A server that failed to answer is asked after the others for the FailedFor that follows. Set them before the Handler serves flows.
@@ -37,12 +37,13 @@ type Handler struct {
 	sized sync.Once
 	cache cache
 
-	// mu guards flows, the number of flows being served, links, the upstream conns by address, which last until no flow is served, flights, the DNS queries being asked upstream, and failed, when each server that failed to answer last did.
+	// mu guards flows, the number of flows being served, links, the upstream conns by address, which last until no flow is served, flights, the DNS queries being asked upstream, failed, when each server that failed to answer last did, and udp, when each server asked over UDP answered there first, see udpFor.
 	mu      sync.Mutex
 	flows   int
 	links   map[string]*link
 	flights map[origin]chan struct{}
 	failed  map[string]time.Time
+	udp     map[string]time.Time
 }
 
 // mirrored returns the upstream of a query sent to the server at addressed: the name the cache keeps its replies under and the addresses of its servers.

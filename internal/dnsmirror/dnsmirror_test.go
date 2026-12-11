@@ -1,6 +1,7 @@
 package dnsmirror
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -55,19 +56,40 @@ type fakeUpstream struct {
 	// route, when set, tells for the address dialled the error that fails the dial or how its conns are served; nil, nil serves as any other.
 	route func(address string) (serve func(u *fakeUpstream, n int, conn net.Conn), err error)
 
+	// udp, when set, serves the conns dialled over UDP, which fail otherwise: each read of conn is a datagram of the client, each write one to it.
+	udp func(u *fakeUpstream, conn net.Conn)
+
 	// silent has the server answer no query it gets while set: what counts is when the query is among queries, not when its answer would be made.
 	silent atomic.Bool
 
-	mu     sync.Mutex
-	dials  []dialRecord
-	asked  []dnsmessage.Message
-	closed int
+	mu       sync.Mutex
+	dials    []dialRecord
+	udpDials []dialRecord
+	asked    []dnsmessage.Message
+	closed   int
 }
+
+// errTestNoUDP fails the UDP dials of a fakeUpstream that serves no UDP.
+var errTestNoUDP = errors.New("no UDP")
 
 func (u *fakeUpstream) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	client := ""
 	if addr := flow.ClientAddr(ctx); addr != nil {
 		client = addr.Network() + " " + addr.String()
+	}
+	if network == "udp" {
+		u.mu.Lock()
+		u.udpDials = append(u.udpDials, dialRecord{network, address, client})
+		u.mu.Unlock()
+		if u.udp == nil {
+			return nil, errTestNoUDP
+		}
+		local, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			u.udp(u, server)
+		}()
+		return local, nil
 	}
 	u.mu.Lock()
 	n := len(u.dials)
@@ -124,19 +146,8 @@ func (u *fakeUpstream) loopWith(conn net.Conn, answer func(q dnsmessage.Message,
 			continue
 		}
 		go func() {
-			reply := dnsmessage.Message{Header: q.Header, Questions: q.Questions}
-			reply.Response, reply.RecursionAvailable = true, true
-			if answer != nil {
-				if !answer(q, &reply) {
-					return
-				}
-			} else if len(q.Questions) == 1 {
-				for i := range max(u.records, 1) {
-					reply.Answers = append(reply.Answers, testRecord(q.Questions[0].Name.String(), 60, &dnsmessage.AResource{A: [4]byte{192, 0, 2, byte(i)}}))
-				}
-			}
-			packed, err := reply.Pack()
-			if err != nil {
+			packed, ok := u.reply(q, answer)
+			if !ok {
 				return
 			}
 			writing.Lock()
@@ -144,6 +155,64 @@ func (u *fakeUpstream) loopWith(conn net.Conn, answer func(q dnsmessage.Message,
 			writeFrame(conn, packed)
 		}()
 	}
+}
+
+// reply returns the reply of the server to q, made by answer if set, false when it sends none.
+func (u *fakeUpstream) reply(q dnsmessage.Message, answer func(q dnsmessage.Message, reply *dnsmessage.Message) bool) ([]byte, bool) {
+	reply := dnsmessage.Message{Header: q.Header, Questions: q.Questions}
+	reply.Response, reply.RecursionAvailable = true, true
+	if answer != nil {
+		if !answer(q, &reply) {
+			return nil, false
+		}
+	} else if len(q.Questions) == 1 {
+		for i := range max(u.records, 1) {
+			reply.Answers = append(reply.Answers, testRecord(q.Questions[0].Name.String(), 60, &dnsmessage.AResource{A: [4]byte{192, 0, 2, byte(i)}}))
+		}
+	}
+	packed, err := reply.Pack()
+	return packed, err == nil
+}
+
+// testDatagrams serves a conn dialled over UDP as the server does, each datagram it sends ahead of its reply made by forge from that reply, for a reply to be ignored.
+func testDatagrams(forge ...func(reply []byte) []byte) func(u *fakeUpstream, conn net.Conn) {
+	return func(u *fakeUpstream, conn net.Conn) {
+		buf := make([]byte, 0xffff)
+		for {
+			n, err := conn.Read(buf)
+			if err != nil {
+				return
+			}
+			var q dnsmessage.Message
+			if q.Unpack(buf[:n]) != nil {
+				continue
+			}
+			u.mu.Lock()
+			u.asked = append(u.asked, q)
+			u.mu.Unlock()
+			if u.silent.Load() {
+				continue
+			}
+			packed, ok := u.reply(q, u.answer)
+			if !ok {
+				continue
+			}
+			for _, f := range forge {
+				if _, err := conn.Write(f(bytes.Clone(packed))); err != nil {
+					return
+				}
+			}
+			if _, err := conn.Write(packed); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (u *fakeUpstream) recordedUDP() []dialRecord {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]dialRecord(nil), u.udpDials...)
 }
 
 func (u *fakeUpstream) recorded() []dialRecord {
@@ -851,5 +920,85 @@ func TestUpstreamsShareOneCache(t *testing.T) {
 	testExpectAnswered(t, testServeTCP(t, h, testOther).ask(t, asking.query), 0x1234, "example.com.", 1)
 	if asked := up.queries(); len(asked) != 1 {
 		t.Errorf("the upstreams got %d queries, want 1", len(asked))
+	}
+}
+
+func TestAsksServerThatTakesNoTCPOverUDP(t *testing.T) {
+	up := &fakeUpstream{dialErr: errors.New("connection refused"), udp: testDatagrams()}
+	h := testMirror(up, 0)
+	s := testServeUDP(t, h, testClient)
+	testExpectAnswered(t, s.ask(t, testAsk(t, "a.example.com.").query, testServer), 0x1234, "a.example.com.", 1)
+	if dials, udp := up.recorded(), up.recordedUDP(); len(dials) != 1 || len(udp) != 1 || udp[0].address != testServer.String() {
+		t.Fatalf("dials = %v over TCP and %v over UDP, want one of each to %v", dials, udp, testServer)
+	}
+	// The server that answered over UDP is asked there at once, a TCP client of the mirror as well.
+	testExpectAnswered(t, testServeTCP(t, h, testServer).ask(t, testAsk(t, "b.example.com.").query), 0x1234, "b.example.com.", 1)
+	if dials, udp := up.recorded(), up.recordedUDP(); len(dials) != 1 || len(udp) != 2 {
+		t.Fatalf("dials = %v over TCP and %v over UDP after the second query, want 1 and 2", dials, udp)
+	}
+
+	// Once udpFor passed, TCP is tried again first.
+	h.mu.Lock()
+	h.udp[testServer.String()] = time.Now().Add(-udpFor)
+	h.mu.Unlock()
+	testExpectAnswered(t, s.ask(t, testAsk(t, "c.example.com.").query, testServer), 0x1234, "c.example.com.", 1)
+	if dials, udp := up.recorded(), up.recordedUDP(); len(dials) != 2 || len(udp) != 3 {
+		t.Fatalf("dials = %v over TCP and %v over UDP after udpFor, want 2 and 3", dials, udp)
+	}
+}
+
+func TestIgnoresUDPRepliesThatDoNotAnswerTheQuery(t *testing.T) {
+	up := &fakeUpstream{dialErr: errors.New("connection refused"), udp: testDatagrams(
+		// Another ID.
+		func(reply []byte) []byte { reply[0] ^= 0xff; return reply },
+		// Another question, of the same length.
+		func(reply []byte) []byte { reply[13] ^= 0x20; return reply },
+		// A query, not a reply.
+		func(reply []byte) []byte { reply[2] &^= 0x80; return reply },
+		// Too short for a header.
+		func(reply []byte) []byte { return reply[:11] },
+		// A forged answer, under the right ID and question, comes after the reply it races against here.
+	)}
+	h := testMirror(up, 0)
+	reply := testServeUDP(t, h, testClient).ask(t, testAsk(t, "example.com.").query, testServer)
+	testExpectAnswered(t, reply, 0x1234, "example.com.", 1)
+	if asked := up.queries(); len(asked) != 1 {
+		t.Fatalf("the server got %d queries, want 1", len(asked))
+	}
+}
+
+func TestAsksOverTCPAgainWhenUDPFails(t *testing.T) {
+	var refuse atomic.Bool
+	refuse.Store(true)
+	up := &fakeUpstream{udp: testDatagrams(), route: func(string) (func(*fakeUpstream, int, net.Conn), error) {
+		if refuse.Load() {
+			return nil, errors.New("connection refused")
+		}
+		return nil, nil
+	}}
+	h := testMirror(up, 200*time.Millisecond)
+	s := testServeUDP(t, h, testClient)
+	testExpectAnswered(t, s.ask(t, testAsk(t, "a.example.com.").query, testServer), 0x1234, "a.example.com.", 1)
+
+	// The server stops answering over UDP and takes TCP: the query over UDP fails, the next one goes over TCP.
+	up.silent.Store(true)
+	refuse.Store(false)
+	testExpectFailed(t, s.ask(t, testAsk(t, "b.example.com.").query, testServer), 0x1234, "b.example.com.", dnsmessage.RCodeServerFailure)
+	up.silent.Store(false)
+	testExpectAnswered(t, s.ask(t, testAsk(t, "c.example.com.").query, testServer), 0x1234, "c.example.com.", 1)
+	if dials, udp := up.recorded(), up.recordedUDP(); len(dials) != 2 || len(udp) != 2 {
+		t.Fatalf("dials = %v over TCP and %v over UDP, want 2 of each", dials, udp)
+	}
+}
+
+func TestAsksNoUDPWhenTheDialTookAllTheTime(t *testing.T) {
+	up := &fakeUpstream{udp: testDatagrams(), route: func(string) (func(*fakeUpstream, int, net.Conn), error) {
+		time.Sleep(300 * time.Millisecond)
+		return nil, errors.New("connection timed out")
+	}}
+	h := testMirror(up, 200*time.Millisecond)
+	testExpectFailed(t, testServeUDP(t, h, testClient).ask(t, testAsk(t, "example.com.").query, testServer), 0x1234, "example.com.", dnsmessage.RCodeServerFailure)
+	if udp := up.recordedUDP(); len(udp) != 0 {
+		t.Fatalf("dials over UDP = %v, want none once the time of the query is up", udp)
 	}
 }

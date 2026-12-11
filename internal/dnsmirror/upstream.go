@@ -1,7 +1,9 @@
 package dnsmirror
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -34,12 +36,29 @@ type link struct {
 	down    chan struct{}
 }
 
-// exchange sends query to the upstream at address and returns its reply, within ctx; a query that a failed conn left unanswered is sent once more on a new one.
+// exchange sends query to the upstream at address and returns its reply, within ctx; a query that a failed conn left unanswered is sent once more on a new one. A server that takes no TCP conn, as the resolver of many a home router, is asked over UDP when its dial fails with time left, and for udpFor after it answered there; see exchangeUDP.
 func (h *Handler) exchange(ctx context.Context, address string, query []byte) ([]byte, error) {
+	if h.overUDP(address) {
+		reply, err := h.exchangeUDP(ctx, address, query)
+		if err != nil {
+			// The next query tries TCP again, the server may take it by now.
+			h.setOverUDP(address, false)
+		}
+		return reply, err
+	}
 	for again := true; ; again = false {
 		l, err := h.connect(ctx, address)
 		if err != nil {
-			return nil, err
+			// A dial that ran out of time, its own or that of the query, leaves none to ask over UDP.
+			if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				return nil, err
+			}
+			reply, udpErr := h.exchangeUDP(ctx, address, query)
+			if udpErr != nil {
+				return nil, errors.Join(err, udpErr)
+			}
+			h.setOverUDP(address, true)
+			return reply, nil
 		}
 		reply, err := l.roundTrip(ctx, query, h.idle())
 		if err == nil {
@@ -50,6 +69,85 @@ func (h *Handler) exchange(ctx context.Context, address string, query []byte) ([
 		}
 		h.drop(address, l)
 	}
+}
+
+// udpFor is how long a server that answered over UDP when it could not be dialled over TCP is asked over UDP alone.
+const udpFor = 5 * time.Minute
+
+// overUDP tells whether the server at address is asked over UDP, see udpFor.
+func (h *Handler) overUDP(address string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	at, ok := h.udp[address]
+	return ok && time.Since(at) < udpFor
+}
+
+// setOverUDP has the server at address asked over UDP from now on, see udpFor, or over TCP again.
+func (h *Handler) setOverUDP(address string, on bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !on {
+		delete(h.udp, address)
+		return
+	}
+	if h.udp == nil {
+		h.udp = make(map[string]time.Time)
+	}
+	h.udp[address] = time.Now()
+}
+
+// exchangeUDP sends query to the upstream at address in a datagram, from a socket of its own, and returns its reply, within ctx and Idle. A datagram is easier to forge than a conn: the query goes under an ID of chance, the reply has to come under it with the question of the query, anything else that comes is ignored. A reply too long for the datagram stays truncated, the server takes no TCP conn to ask it again on.
+func (h *Handler) exchangeUDP(ctx context.Context, address string, query []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, h.idle())
+	defer cancel()
+	question, err := questionOf(query)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := h.dial(ctx, "udp", address)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
+	defer stop()
+
+	message := bytes.Clone(query)
+	var id [2]byte
+	rand.Read(id[:])
+	copy(message, id[:])
+	if _, err := conn.Write(message); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 0xffff)
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+		reply := buf[:n]
+		if n < 12 || !bytes.Equal(reply[:2], id[:]) || reply[2]&0x80 == 0 {
+			continue
+		}
+		if q, err := questionOf(reply); err != nil || q != question {
+			continue
+		}
+		reply = bytes.Clone(reply)
+		copy(reply, query[:2])
+		return reply, nil
+	}
+}
+
+// questionOf returns the first question of message.
+func questionOf(message []byte) (dnsmessage.Question, error) {
+	var p dnsmessage.Parser
+	if _, err := p.Start(message); err != nil {
+		return dnsmessage.Question{}, err
+	}
+	return p.Question()
 }
 
 // connect returns the link to address once its dial is back, starting one if h has none: the dial gets the values of ctx but outlasts it, as other flows wait for it too.
@@ -86,7 +184,7 @@ func (h *Handler) drop(address string, l *link) {
 // run dials l, giving the dial Idle to come back, and hands each message read from its conn to the one awaiting it, until the conn fails or l ends; it then drops l and fails what it left unanswered.
 func (h *Handler) run(address string, l *link) {
 	defer l.cancel()
-	l.conn, l.err = h.dial(l.ctx, address)
+	l.conn, l.err = h.dial(l.ctx, "tcp", address)
 	if l.err != nil {
 		h.drop(address, l)
 		close(l.dialled)
@@ -122,8 +220,8 @@ func (h *Handler) run(address string, l *link) {
 	}
 }
 
-// dial dials the TCP conn on a goroutine of its own, so that neither the bound of Idle nor the end of ctx waits for a dialer that ignores its ctx; a conn that comes too late is closed.
-func (h *Handler) dial(ctx context.Context, address string) (net.Conn, error) {
+// dial dials the conn of network on a goroutine of its own, so that neither the bound of Idle nor the end of ctx waits for a dialer that ignores its ctx; a conn that comes too late is closed.
+func (h *Handler) dial(ctx context.Context, network, address string) (net.Conn, error) {
 	bounded, cancel := context.WithCancel(ctx)
 	defer cancel()
 	bound := time.AfterFunc(h.idle(), cancel)
@@ -135,7 +233,7 @@ func (h *Handler) dial(ctx context.Context, address string) (net.Conn, error) {
 	done := make(chan result)
 	go func() {
 		// The conn keeps ctx, which a dialer may bind it to; only the wait for it is bounded.
-		conn, err := h.Dialer.DialContext(ctx, "tcp", address)
+		conn, err := h.Dialer.DialContext(ctx, network, address)
 		select {
 		case done <- result{conn, err}:
 		case <-bounded.Done():

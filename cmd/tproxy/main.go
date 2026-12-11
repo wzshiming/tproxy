@@ -113,7 +113,7 @@ func main() {
 	flag.IntVar(&s.serve.MaxUDPSessions, "max-udp-sessions", 0, "most UDP sessions live at once, the idlest ending for one more (0 means 4096, negative no limit)")
 	flag.BoolVar(&s.clean, "clean", false, "remove the rules left over by an earlier run and exit")
 	dnsTargets := &s.dnsTargets
-	flag.Func("dns", "host:port of a DNS server mirrored, over TCP, for every DNS query to port 53, repeatable: a later one is asked when the earlier ones fail; given, the DNS queries are captured even without -udp (default the server the query is addressed to)", func(v string) error {
+	flag.Func("dns", "host:port of a DNS server mirrored, over TCP or over UDP when it takes no TCP, for every DNS query to port 53, repeatable: a later one is asked when the earlier ones fail; given, the DNS queries are captured even without -udp (default the server the query is addressed to)", func(v string) error {
 		host, port, err := net.SplitHostPort(v)
 		if err != nil {
 			return err
@@ -176,7 +176,7 @@ func run(ctx context.Context, s settings) error {
 	return err
 }
 
-// newHandler relays every flow through dialer, UDP full cone through its ListenPacket, and answers the DNS queries to port 53, of UDP and of TCP, as a mirror of the server they are addressed to, or of s.dnsTargets if any, which it asks over TCP. It logs every flow, whichever handler serves it, and through dialer each dial and listen that fails.
+// newHandler relays every flow through dialer, UDP full cone through its ListenPacket, and answers the DNS queries to port 53, of UDP and of TCP, as a mirror of the server they are addressed to, or of s.dnsTargets if any, which it asks over TCP, or over UDP a server that takes no TCP. It logs every flow, whichever handler serves it, and through dialer each dial and listen that fails.
 func newHandler(dialer *flowlog.Dialer, s settings) flow.Handler {
 	m := flow.NewMux()
 	m.Handle("tcp", "", &tcp.Handler{Dialer: dialer, HalfCloseIdle: s.tcpHalfCloseIdle})
