@@ -1,7 +1,6 @@
 package capture
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -24,11 +23,6 @@ type TCP struct {
 
 	// AnswerTimeout is how long the handler may leave a flow neither accepted nor rejected before it is rejected and its ctx ended; 0 means 30s.
 	AnswerTimeout time.Duration
-
-	// KeepAliveIdle is how long a client may stay silent before it is sent keepalive probes; 0 means 60s, a negative value leaves the system's.
-	KeepAliveIdle time.Duration
-	// KeepAliveInterval is the time between those probes, of which 9 in a row go unanswered before a Read blocked on the conn fails; 0 means 15s, a negative value leaves the system's.
-	KeepAliveInterval time.Duration
 
 	// Logger reports the connections that could not be captured, it may be nil.
 	Logger flowlog.Logger
@@ -80,11 +74,6 @@ func (p *TCP) capture(ctx context.Context, g *sync.WaitGroup, conn net.Conn, tcp
 		logf(p.Logger, "%s: failed to get the original destination: %v", conn.RemoteAddr(), err)
 		conn.Close()
 		return
-	}
-	keepAlive := net.KeepAliveConfig{Enable: true, Idle: cmp.Or(p.KeepAliveIdle, defaultKeepAliveIdle), Interval: cmp.Or(p.KeepAliveInterval, defaultKeepAliveInterval)}
-	if err := tcpConn.SetKeepAliveConfig(keepAlive); err != nil {
-		// The connection is served all the same, with the probes the system sends.
-		logf(p.Logger, "%s: failed to set the keepalive probes: %v", conn.RemoteAddr(), err)
 	}
 	f := capture.NewFlow("tcp", capture.AddrPortOf(dst), capture.AddrPortOf(tcpConn.RemoteAddr()),
 		func() (net.Conn, error) { return withHalfClose(conn, tcpConn), nil },

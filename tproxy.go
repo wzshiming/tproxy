@@ -106,10 +106,6 @@ func Clean(ctx context.Context, cfg Config) error {
 type Options struct {
 	// AnswerTimeout is how long a handler may leave a TCP flow neither accepted nor rejected before Serve rejects it and ends its ctx; 0 means 30s.
 	AnswerTimeout time.Duration
-	// KeepAliveIdle is how long the client of a captured TCP connection may stay silent before Serve sends it keepalive probes; 0 means 60s, a negative value leaves the system's.
-	KeepAliveIdle time.Duration
-	// KeepAliveInterval is the time between those probes, of which 9 in a row go unanswered before a Read blocked on the conn fails; 0 means 15s, a negative value leaves the system's.
-	KeepAliveInterval time.Duration
 	// MaxUDPSessions is how many UDP sessions, one for each socket of a client, may be live at once; one more ends the session whose last datagram is the oldest.
 	// 0 means 4096, a negative value no limit.
 	MaxUDPSessions int
