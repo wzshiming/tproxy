@@ -107,17 +107,22 @@ func (s *divertSession) handlePacket(packet []byte, addr *windivert.Address, now
 	case actionDrop:
 		return false
 	case actionReflect:
-		// The checksums of an outbound packet may be left to the network adapter, the address tells whether they were computed. Only those that were can be adjusted for the new ports.
-		valid := s.ipv6 || addr.IPChecksum()
-		if proto == syscall.IPPROTO_TCP {
-			valid = valid && addr.TCPChecksum()
-		} else {
-			valid = valid && addr.UDPChecksum()
+		// The checksum of a TCP or UDP header may be left to the network adapter, the address tells whether it was computed. Only one that was can be adjusted for the new ports.
+		valid := addr.TCPChecksum()
+		if proto == syscall.IPPROTO_UDP {
+			valid = addr.UDPChecksum()
 		}
-		if ok && valid {
-			adjustPorts(proto, header, ports)
-		} else if err := windivert.HelperCalcChecksums(packet, addr, 0); err != nil {
-			return false
+		if !ok || !valid {
+			if err := windivert.HelperCalcChecksums(packet, addr, 0); err != nil {
+				return false
+			}
+			return true
+		}
+		adjustPorts(proto, header, ports)
+		// The IPv4 header of a datagram the stack still has to split up has no checksum yet, though the address tells it is valid: the fragments get theirs. A header is a few words, its checksum is computed anyway.
+		if !s.ipv6 {
+			setIPv4Checksum(packet)
+			addr.SetIPChecksum(true)
 		}
 	}
 	return true

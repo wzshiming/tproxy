@@ -59,7 +59,24 @@ func adjustChecksum(sum, old, new uint16) uint16 {
 	return ^uint16(s)
 }
 
-// adjustPorts updates the checksum of the TCP or UDP header for the ports it starts with, which were the ports of old. The checksum covers the addresses of the IP header as well, a pseudo header: their swap leaves it as it was, the sum of words is the same in any order, and so it leaves the checksum of the IPv4 header. A UDP checksum of 0 tells that an IPv4 datagram has none, it stays so.
+// setIPv4Checksum computes the checksum of the IPv4 header packet starts with from scratch.
+func setIPv4Checksum(packet []byte) {
+	headerLen := int(packet[0]&0x0f) * 4
+	if headerLen < 20 || len(packet) < headerLen {
+		return
+	}
+	binary.BigEndian.PutUint16(packet[10:12], 0)
+	var sum uint32
+	for i := 0; i < headerLen; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(packet[i:]))
+	}
+	for sum>>16 != 0 {
+		sum = sum&0xffff + sum>>16
+	}
+	binary.BigEndian.PutUint16(packet[10:12], ^uint16(sum))
+}
+
+// adjustPorts updates the checksum of the TCP or UDP header for the ports it starts with, which were the ports of old. The checksum covers the addresses of the IP header as well, a pseudo header: their swap leaves it as it was, the sum of words is the same in any order. A UDP checksum of 0 tells that an IPv4 datagram has none, it stays so.
 func adjustPorts(proto uint8, header []byte, old [4]byte) {
 	at := checksumOffset(proto)
 	if len(header) < at+2 {

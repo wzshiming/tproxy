@@ -451,7 +451,7 @@ func udp6Packet(src, dst [16]byte, srcPort, dstPort uint16) []byte {
 	return packet
 }
 
-// TestHandlePacketChecksums checks that a reflected packet leaves with a checksum the stack accepts: adjusted for the new ports where the captured one was valid, computed from scratch where the network adapter was to compute it.
+// TestHandlePacketChecksums checks that a reflected packet leaves with a checksum the stack accepts: adjusted for the new ports where the captured one was valid, computed from scratch where the network adapter was to compute it. The IPv4 header of the packet has no checksum though the address tells it is valid, as for a datagram the stack still has to split up, it gets one.
 func TestHandlePacketChecksums(t *testing.T) {
 	r := rand.New(rand.NewPCG(5, 6))
 	for _, test := range []struct {
@@ -505,6 +505,9 @@ func TestHandlePacketChecksums(t *testing.T) {
 			want := fullChecksum(packet, test.ipv6)
 			if got != want && !(got == 0xffff && want == 0) && !(got == 0 && want == 0xffff) {
 				t.Fatalf("the checksum is %#04x, want %#04x", got, want)
+			}
+			if !test.ipv6 && (!ipv4HeaderValid(packet) || !addr.IPChecksum()) {
+				t.Fatalf("the IPv4 header has no valid checksum: %#04x, the address tells %v", binary.BigEndian.Uint16(packet[10:12]), addr.IPChecksum())
 			}
 		})
 	}

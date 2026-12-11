@@ -125,6 +125,39 @@ func TestAdjustPortsWithoutUDPChecksum(t *testing.T) {
 	}
 }
 
+// ipv4HeaderValid reports whether the checksum of the IPv4 header of packet is right: the header sums to all ones.
+func ipv4HeaderValid(packet []byte) bool {
+	var sum uint32
+	for i := 0; i < int(packet[0]&0x0f)*4; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(packet[i:]))
+	}
+	for sum>>16 != 0 {
+		sum = sum&0xffff + sum>>16
+	}
+	return sum == 0xffff
+}
+
+// TestSetIPv4Checksum checks the checksum of IPv4 headers with and without options, over one left at zero or another value.
+func TestSetIPv4Checksum(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 4))
+	for _, words := range []int{5, 6, 15} {
+		for range 500 {
+			packet := make([]byte, words*4+8)
+			for i := range packet {
+				packet[i] = byte(r.Uint32())
+			}
+			packet[0] = 4<<4 | byte(words)
+			if r.IntN(2) == 0 {
+				packet[10], packet[11] = 0, 0
+			}
+			setIPv4Checksum(packet)
+			if !ipv4HeaderValid(packet) {
+				t.Fatalf("the checksum of the header of %d words is not right:\n% x", words, packet)
+			}
+		}
+	}
+}
+
 func TestPacketLen(t *testing.T) {
 	r := rand.New(rand.NewPCG(3, 4))
 	v4 := randomPacket(r, syscall.IPPROTO_TCP, false)
