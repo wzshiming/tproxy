@@ -525,3 +525,133 @@ func TestRelaysThroughItsPooledBufferNotTheConnsWriteTo(t *testing.T) {
 	default:
 	}
 }
+
+// TestNoByteLostWhenTheOpenDirectionIsWatched streams from the target while the client half-closes: the copy of the direction left open is interrupted then, to go on counting its bytes, and every byte still has to arrive, in order.
+func TestNoByteLostWhenTheOpenDirectionIsWatched(t *testing.T) {
+	dialled, target := loopbackPair(t)
+	env := testIdleEnv(t, dialled)
+	waitAccepted(t, env)
+
+	const size = 16 << 20
+	payload := make([]byte, size)
+	for i := range payload {
+		payload[i] = byte(i * 7)
+	}
+	sent := make(chan error, 1)
+	go func() {
+		_, err := target.Write(payload)
+		if err == nil {
+			err = target.CloseWrite()
+		}
+		sent <- err
+	}()
+
+	got := make([]byte, 0, size)
+	buf := make([]byte, 64<<10)
+	halfClosed := false
+	env.client.SetReadDeadline(time.Now().Add(testWait))
+	for {
+		n, err := env.client.Read(buf)
+		got = append(got, buf[:n]...)
+		if !halfClosed && len(got) > size/4 {
+			halfClosed = true
+			if err := env.client.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Read after %d bytes: %v", len(got), err)
+		}
+	}
+	if err := <-sent; err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if !halfClosed {
+		t.Fatal("the client never half-closed")
+	}
+	if len(got) != size {
+		t.Fatalf("the client received %d bytes, want %d", len(got), size)
+	}
+	for i := range got {
+		if got[i] != payload[i] {
+			t.Fatalf("byte %d is %d, want %d", i, got[i], payload[i])
+		}
+	}
+	env.wait(t, "both directions ended")
+}
+
+// relayConn wraps a conn and passes it on with RelayConn, as the conn of package flowlog does.
+type relayConn struct{ net.Conn }
+
+func (c relayConn) RelayConn() net.Conn { return c.Conn }
+
+func TestInterruptible(t *testing.T) {
+	tcp, _ := loopbackPair(t)
+	for _, test := range []struct {
+		name string
+		conn net.Conn
+		want bool
+	}{
+		{"a TCP conn", tcp, true},
+		{"a wrapper that passes a TCP conn on", relayConn{tcp}, true},
+		{"a wrapper of a wrapper", relayConn{relayConn{tcp}}, true},
+		{"a conn without deadlines", noDeadlineConn{tcp}, false},
+		{"a wrapper of a conn without deadlines", relayConn{noDeadlineConn{tcp}}, false},
+		{"a pipe", func() net.Conn { a, b := net.Pipe(); b.Close(); return a }(), false},
+	} {
+		if got := interruptible(test.conn); got != test.want {
+			t.Errorf("interruptible(%s) = %v, want %v", test.name, got, test.want)
+		}
+	}
+}
+
+// BenchmarkTunnel relays a stream between two pairs of loopback TCP conns, the way a captured connection is relayed to its target.
+func BenchmarkTunnel(b *testing.B) {
+	pair := func() (*net.TCPConn, *net.TCPConn) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer ln.Close()
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			b.Fatal(err)
+		}
+		p, err := ln.Accept()
+		if err != nil {
+			b.Fatal(err)
+		}
+		return c.(*net.TCPConn), p.(*net.TCPConn)
+	}
+	client, accepted := pair()
+	dialled, target := pair()
+	defer client.Close()
+	defer target.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tunnel(context.Background(), accepted, dialled, time.Minute)
+	}()
+
+	const chunk = 1 << 20
+	buf := make([]byte, chunk)
+	b.SetBytes(chunk)
+	b.ResetTimer()
+	go func() {
+		for range b.N {
+			if _, err := client.Write(buf); err != nil {
+				return
+			}
+		}
+		client.CloseWrite()
+	}()
+	if _, err := io.Copy(io.Discard, target); err != nil {
+		b.Fatal(err)
+	}
+	b.StopTimer()
+	target.CloseWrite()
+	<-done
+}
