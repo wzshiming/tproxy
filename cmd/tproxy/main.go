@@ -140,6 +140,10 @@ func main() {
 		os.Exit(2)
 	}
 	cfg.DNS = len(s.dnsTargets) != 0
+	if isWatchdog() {
+		runWatchdog(s.tproxy)
+		return
+	}
 	s.serve.Logger = log.Default()
 
 	// SIGHUP is sent when the terminal goes away; a process that died of it would leave its rules behind, redirecting every connection of the machine to a proxy that is gone.
@@ -161,6 +165,14 @@ func run(ctx context.Context, s settings) error {
 		log.Printf("the rules have been removed")
 		return nil
 	}
+	wd, err := startWatchdog()
+	if err != nil {
+		log.Printf("no watchdog removes the rules should tproxy be killed: %v", err)
+	}
+	// A failed Open removed what it installed, a Serve whose Close failed leaves the rules to the watchdog.
+	removed := true
+	defer func() { wd.stop(removed) }()
+
 	c, err := tproxy.Open(ctx, s.tproxy)
 	if err != nil {
 		return err
@@ -169,7 +181,10 @@ func run(ctx context.Context, s settings) error {
 
 	listen := bypass.NewListenConfig()
 	dialer := &flowlog.Dialer{Dialer: bypass.NewDialer(), ListenConfig: listen}
+	removed = false
 	err = tproxy.Serve(ctx, c, newHandler(dialer, s), s.serve)
+	// Serve closed c, Close tells again how that went.
+	removed = c.Close() == nil
 	if ctx.Err() != nil {
 		return nil
 	}

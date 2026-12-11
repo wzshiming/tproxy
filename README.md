@@ -73,7 +73,7 @@ err = tproxy.Serve(ctx, c, flowlog.Handler(m, nil), tproxy.Options{})
 
 ## Limitations
 
-- A killed process leaves its rules behind and every connection is refused until `tproxy -clean` or the next run. Stop it with Ctrl-C, `SIGTERM` or `SIGHUP`.
+- Stop it with Ctrl-C, `SIGTERM` or `SIGHUP`. On Linux and macOS the command starts a watchdog process that removes the rules of a `tproxy` killed any other way, `SIGKILL` included; should both be killed, every connection is refused until `tproxy -clean` or the next run. On Windows the rules end with the process. A program using the library calls `tproxy.Clean` itself.
 - A UDP socket only hears back from addresses it sent to, as behind a port-restricted NAT.
 - On macOS and Windows the sockets of package `bypass` use local ports 40000 to 44999, which the rules leave alone: pf matches no TOS on IPv6, Windows has no mark at all. A program of the machine that binds one of these ports is not captured.
 - Without `nf_conntrack_netlink` on Linux, `-udp` fails and a captured DNS query's server is unknown, so only `-dns` servers can answer it.
