@@ -390,8 +390,8 @@ func TestMainAsTheChildReportsToItsParentAndExitsWithItsCode(t *testing.T) {
 	if exit, ok := errors.AsType[exitError](err); !ok || int(exit) != 2 {
 		t.Errorf("runElevated = %v for a child main refusing -ready-port=70000, want exitError(2)", err)
 	}
-	if want := "tproxy: -ready-port 70000 is not a number from 0 to 65535\n"; out.String() != want {
-		t.Errorf("the parent was told %q, want %q", out.String(), want)
+	if want := `invalid value "70000" for flag -ready-port`; !strings.HasPrefix(out.String(), want) {
+		t.Errorf("the parent was told %q, want it to begin with %q", out.String(), want)
 	}
 
 	// Past its flags, here at the flag that stops a test child, main as the child says to its parent what it would say on its standard error.

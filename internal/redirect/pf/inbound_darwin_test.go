@@ -14,6 +14,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/wzshiming/netflow/prefixes"
 	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
@@ -64,7 +65,7 @@ func TestInboundAnswer(t *testing.T) {
 		}
 	}()
 
-	pf := &Redirector{f: ipv4, bypassCidrs: cidr.Whitelist(), eni: tun.name}
+	pf := &Redirector{f: ipv4, bypassCidrs: cidr.Strings(prefixes.Reserved()), eni: tun.name}
 	if err := pf.Redirect(ports); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}

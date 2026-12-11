@@ -7,12 +7,11 @@ import (
 	"log"
 	"net"
 	"net/netip"
-	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/wzshiming/netflow"
+	"github.com/wzshiming/netflow/capture"
 )
 
 const (
@@ -62,11 +61,8 @@ type Packet struct {
 	// swept is when placed was last rid of the flows that are too old.
 	swept time.Time
 
-	mu       sync.Mutex
-	stopped  bool
-	sessions map[netip.AddrPort]*session
-	// clock orders the sessions by their last datagram.
-	clock atomic.Uint64
+	// sessions are the live sessions by client, each with what it knows of its destinations.
+	sessions capture.Sessions[netip.AddrPort, *targets]
 }
 
 // Serve captures the datagrams received on pc until the context is done, it returns nil then, and the error that closed pc otherwise. It returns once the handler is done with every session, and ctx ends theirs.
@@ -77,17 +73,20 @@ type Packet struct {
 func (p *Packet) Serve(ctx context.Context, pc net.PacketConn) error {
 	stop := context.AfterFunc(ctx, func() { pc.Close() })
 	defer stop()
-	g := &flows{handler: p.Handler}
-	defer g.wait()
-	defer p.stop()
+	var g sync.WaitGroup
+	defer g.Wait()
+	defer p.sessions.Stop()
 
 	local, ok := pc.LocalAddr().(*net.UDPAddr)
 	if !ok {
 		return fmt.Errorf("the socket of the relay is bound to the %T %s, want a UDP address", pc.LocalAddr(), pc.LocalAddr())
 	}
-	p.mu.Lock()
-	p.stopped, p.sessions = false, map[netip.AddrPort]*session{}
-	p.mu.Unlock()
+	p.sessions.Max = p.MaxSessions
+	if p.sessions.Max == 0 {
+		p.sessions.Max = defaultMaxSessions
+	}
+	p.sessions.QueueLen = p.QueueLen
+	p.sessions.Reset()
 	p.placed, p.swept = map[netip.AddrPort]placement{}, time.Time{}
 
 	buf := make([]byte, maxPacketSize)
@@ -114,43 +113,31 @@ func (p *Packet) Serve(ctx context.Context, pc net.PacketConn) error {
 			// No datagram of this socket can be captured, and the traffic of the machine keeps being redirected to it.
 			return fmt.Errorf("the socket of the relay received a datagram from the %T %s, want a UDP address", from, from)
 		}
-		p.receive(ctx, g, pc, local, remote, buf[:n])
+		p.receive(ctx, &g, pc, local, remote, buf[:n])
 	}
 }
 
 // receive queues a datagram on the session of its client, first starting the session and its flow if none is live.
-func (p *Packet) receive(ctx context.Context, g *flows, pc net.PacketConn, local, remote *net.UDPAddr, payload []byte) {
+func (p *Packet) receive(ctx context.Context, g *sync.WaitGroup, pc net.PacketConn, local, remote *net.UDPAddr, payload []byte) {
 	client, dst, known, err := p.flow(local, remote)
 	if err != nil {
 		logf(p.Logger, "%s: failed to get the original destination: %v", remote, err)
 		return
 	}
 
-	var evicted *session
-	p.mu.Lock()
-	s, ok := p.sessions[client]
+	s, ts, _, ok := p.sessions.Session(client, func(s *capture.Session) *targets {
+		ts := &targets{client: client, known: map[netip.AddrPort]*target{}}
+		conn := &udpConn{Session: s, targets: ts, p: p, pc: pc, local: local, target: dst, client: client}
+		f := capture.NewFlow("udp", dst, client, func() (net.Conn, error) { return conn, nil }, func() { s.Close() })
+		g.Go(func() { capture.Serve(ctx, p.Handler, f, 0, p.Logger) })
+		return ts
+	})
 	if !ok {
-		if p.stopped {
-			p.mu.Unlock()
-			return
-		}
-		evicted = p.evict()
-		s = p.open(client)
-		conn := &udpConn{session: s, p: p, pc: pc, local: local, target: dst, client: client}
-		g.serve(ctx, &capturedFlow{
-			network: "udp",
-			target:  dst,
-			client:  client,
-			accept:  func() (net.Conn, error) { return conn, nil },
-			reject:  func() { s.Close() },
-		}, 0)
+		return
 	}
-	p.mu.Unlock()
-	if evicted != nil {
-		// Its handler finds the conn closed and returns, which ends the flow.
-		evicted.Close()
-	}
-	s.deliver(datagram{payload: append([]byte(nil), payload...), target: dst}, remote, known)
+	ts.record(dst, remote, known)
+	// The handler of an evicted session finds its conn closed and returns, which ends the flow.
+	s.Deliver(capture.Datagram{Payload: append([]byte(nil), payload...), Target: dst})
 }
 
 // placement is what Flow told about the datagrams from one address, and when.
@@ -214,79 +201,15 @@ func (p *Packet) check() time.Duration {
 	return defaultFlowCheck
 }
 
-// evict returns the session that makes room for one more, the one whose last datagram is the oldest, removed from the live ones; nil while there is room. The caller holds mu and closes it once it released mu.
-func (p *Packet) evict() *session {
-	limit := p.MaxSessions
-	if limit == 0 {
-		limit = defaultMaxSessions
-	}
-	if limit < 0 || len(p.sessions) < limit {
-		return nil
-	}
-	var idlest *session
-	for _, s := range p.sessions {
-		if idlest == nil || s.active.Load() < idlest.active.Load() {
-			idlest = s
-		}
-	}
-	delete(p.sessions, idlest.client)
-	return idlest
-}
-
-// open starts the session of client, the caller holds mu.
-func (p *Packet) open(client netip.AddrPort) *session {
-	queueLen := p.QueueLen
-	if queueLen <= 0 {
-		queueLen = defaultQueueLen
-	}
-	s := &session{
-		client:       client,
-		queue:        make(chan datagram, queueLen),
-		readDeadline: deadline{passed: make(chan struct{})},
-		closed:       make(chan struct{}),
-		clock:        &p.clock,
-		targets:      map[netip.AddrPort]*target{},
-	}
-	s.onClose = func() {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		if p.sessions[client] == s {
-			delete(p.sessions, client)
-		}
-	}
-	p.sessions[client] = s
-	return s
-}
-
-// stop refuses new sessions and closes the live ones.
-func (p *Packet) stop() {
-	p.mu.Lock()
-	p.stopped = true
-	live := make([]*session, 0, len(p.sessions))
-	for _, s := range p.sessions {
-		live = append(live, s)
-	}
-	p.mu.Unlock()
-	for _, s := range live {
-		s.Close()
-	}
-}
-
 // answerable reports whether what the relay sends to remote still reaches the client of a session as an answer of dst.
 //
 // The packet filter gives the answer the address of the destination for as long as it knows the flow, and it forgets a flow that is quiet before the session is over, after half a minute on Linux. The address the datagrams of the client came from means nothing after that, or it is the address of another flow by then: the answer would reach a socket that never asked, or carry the address of a destination that never sent it. A flow that was quiet is looked up again, and the answer is dropped when the flow is gone. The next datagram of the client opens it again.
-func (p *Packet) answerable(local *net.UDPAddr, s *session, dst netip.AddrPort, remote *net.UDPAddr, quiet time.Duration) bool {
+func (p *Packet) answerable(local *net.UDPAddr, ts *targets, dst netip.AddrPort, remote *net.UDPAddr, quiet time.Duration) bool {
 	if quiet < p.check() {
 		return true
 	}
 	client, to, err := p.Flow(local, remote)
-	return err == nil && unmap(client) == s.client && unmap(to) == dst
-}
-
-// datagram is one payload and the destination its client addressed.
-type datagram struct {
-	payload []byte
-	target  netip.AddrPort
+	return err == nil && unmap(client) == ts.client && unmap(to) == dst
 }
 
 // target is what a session knows about one of its destinations.
@@ -298,68 +221,52 @@ type target struct {
 	known bool
 }
 
-// session is the side of a UDP session the capture keeps: the datagrams queued for the handler, the destinations the client sent to, the read deadline, and the end.
-type session struct {
-	client       netip.AddrPort
-	queue        chan datagram
-	readDeadline deadline
-	closed       chan struct{}
-	closeOnce    sync.Once
-	onClose      func()
-	// active is the tick of the capture's clock at the session's last datagram, either way.
-	active atomic.Uint64
-	clock  *atomic.Uint64
+// targets are the destinations the client of a session sent to, which it may be answered from.
+type targets struct {
+	client netip.AddrPort
 
-	mu      sync.Mutex
-	targets map[netip.AddrPort]*target
+	mu    sync.Mutex
+	known map[netip.AddrPort]*target
 }
 
-// touch marks the session as the one most recently active.
-func (s *session) touch() { s.active.Store(s.clock.Add(1)) }
-
-// deliver queues d for the handler, dropping it if the queue is full, and records where the answers of its target go.
-func (s *session) deliver(d datagram, remote *net.UDPAddr, known bool) {
-	s.touch()
+// record notes that the client sent to dst a datagram the relay received from remote: the answers of dst go there.
+func (s *targets) record(dst netip.AddrPort, remote *net.UDPAddr, known bool) {
 	now := time.Now()
 	s.mu.Lock()
-	t := s.targets[d.target]
+	defer s.mu.Unlock()
+	t := s.known[dst]
 	if t == nil {
 		s.makeRoom()
 		t = &target{}
-		s.targets[d.target] = t
+		s.known[dst] = t
 	}
 	t.seen, t.known = now, known
 	// The packet filter may know the flow by another address than before, when it forgot the flow in between.
 	if t.remote == nil || t.remote.Port != remote.Port || !t.remote.IP.Equal(remote.IP) {
 		t.remote = &net.UDPAddr{IP: append(net.IP(nil), remote.IP...), Port: remote.Port, Zone: remote.Zone}
 	}
-	s.mu.Unlock()
-	select {
-	case s.queue <- d:
-	default:
-	}
 }
 
 // makeRoom drops the destination that was quiet for the longest time when the session cannot remember another one. The caller holds mu.
-func (s *session) makeRoom() {
-	if len(s.targets) < maxTargets {
+func (s *targets) makeRoom() {
+	if len(s.known) < maxTargets {
 		return
 	}
 	var quietest netip.AddrPort
 	var seen time.Time
-	for dst, t := range s.targets {
+	for dst, t := range s.known {
 		if !quietest.IsValid() || t.seen.Before(seen) {
 			quietest, seen = dst, t.seen
 		}
 	}
-	delete(s.targets, quietest)
+	delete(s.known, quietest)
 }
 
 // lookup returns where the answers of dst go and how long it has been quiet.
-func (s *session) lookup(dst netip.AddrPort) (t target, quiet time.Duration, ok bool) {
+func (s *targets) lookup(dst netip.AddrPort) (t target, quiet time.Duration, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	found := s.targets[dst]
+	found := s.known[dst]
 	if found == nil {
 		return target{}, 0, false
 	}
@@ -367,75 +274,25 @@ func (s *session) lookup(dst netip.AddrPort) (t target, quiet time.Duration, ok 
 }
 
 // answered records that dst sent an answer on its way to the client.
-func (s *session) answered(dst netip.AddrPort) {
-	s.touch()
+func (s *targets) answered(dst netip.AddrPort) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if t := s.targets[dst]; t != nil {
+	if t := s.known[dst]; t != nil {
 		t.seen = time.Now()
 	}
 }
 
 // forget drops a destination, its answers no longer reach the client.
-func (s *session) forget(dst netip.AddrPort) {
+func (s *targets) forget(dst netip.AddrPort) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.targets, dst)
+	delete(s.known, dst)
 }
-
-// next returns the next datagram; a closed session or a passed deadline fails it even with datagrams queued.
-func (s *session) next() (datagram, error) {
-	select {
-	case <-s.closed:
-		return datagram{}, net.ErrClosed
-	default:
-	}
-	select {
-	case <-s.readDeadline.wait():
-		return datagram{}, os.ErrDeadlineExceeded
-	default:
-	}
-	select {
-	case d := <-s.queue:
-		return d, nil
-	case <-s.closed:
-		return datagram{}, net.ErrClosed
-	case <-s.readDeadline.wait():
-		return datagram{}, os.ErrDeadlineExceeded
-	}
-}
-
-func (s *session) isClosed() bool {
-	select {
-	case <-s.closed:
-		return true
-	default:
-		return false
-	}
-}
-
-// Close ends the session; the client's next datagram starts a new one.
-func (s *session) Close() error {
-	s.closeOnce.Do(func() {
-		close(s.closed)
-		s.onClose()
-	})
-	return nil
-}
-
-func (s *session) SetDeadline(t time.Time) error { return s.SetReadDeadline(t) }
-
-func (s *session) SetReadDeadline(t time.Time) error {
-	s.readDeadline.set(t)
-	return nil
-}
-
-// SetWriteDeadline does nothing, as writes never block.
-func (s *session) SetWriteDeadline(time.Time) error { return nil }
 
 // udpConn is the conn of a UDP session: it reads the datagrams its client sends to any destination and writes datagrams to its client from those.
 type udpConn struct {
-	*session
+	*capture.Session
+	*targets
 	p              *Packet
 	pc             net.PacketConn
 	local          *net.UDPAddr
@@ -446,11 +303,11 @@ var _ net.PacketConn = (*udpConn)(nil)
 
 // ReadFrom returns the next datagram and the destination the client sent it to.
 func (c *udpConn) ReadFrom(b []byte) (int, net.Addr, error) {
-	d, err := c.next()
+	d, err := c.Next()
 	if err != nil {
 		return 0, nil, err
 	}
-	return copy(b, d.payload), net.UDPAddrFromAddrPort(d.target), nil
+	return copy(b, d.Payload), net.UDPAddrFromAddrPort(d.Target), nil
 }
 
 func (c *udpConn) Read(b []byte) (int, error) {
@@ -472,7 +329,7 @@ func (c *udpConn) Write(b []byte) (int, error) {
 }
 
 func (c *udpConn) writeFrom(b []byte, src netip.AddrPort) (int, error) {
-	if c.isClosed() {
+	if c.Closed() {
 		return 0, net.ErrClosed
 	}
 	t, quiet, ok := c.lookup(src)
@@ -480,7 +337,7 @@ func (c *udpConn) writeFrom(b []byte, src netip.AddrPort) (int, error) {
 		// The client never sent there, it is not waiting for anything from this address and nothing could carry it back.
 		return 0, fmt.Errorf("capture: write udp from %v: the client %v never sent there", src, c.client)
 	}
-	if t.known && !c.p.answerable(c.local, c.session, src, t.remote, quiet) {
+	if t.known && !c.p.answerable(c.local, c.targets, src, t.remote, quiet) {
 		c.forget(src)
 		return 0, fmt.Errorf("capture: write udp from %v: the packet filter forgot the flow of %v", src, c.client)
 	}
@@ -488,52 +345,10 @@ func (c *udpConn) writeFrom(b []byte, src netip.AddrPort) (int, error) {
 	if err != nil {
 		return n, err
 	}
+	c.Touch()
 	c.answered(src)
 	return n, nil
 }
 
 func (c *udpConn) LocalAddr() net.Addr  { return net.UDPAddrFromAddrPort(c.target) }
 func (c *udpConn) RemoteAddr() net.Addr { return net.UDPAddrFromAddrPort(c.client) }
-
-// deadline closes its passed channel once the time last set passes; setting it again reopens the channel.
-type deadline struct {
-	mu     sync.Mutex
-	timer  *time.Timer
-	passed chan struct{}
-}
-
-func (d *deadline) set(t time.Time) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.timer != nil && !d.timer.Stop() {
-		// The timer fired, so its callback closes passed.
-		<-d.passed
-	}
-	d.timer = nil
-	wait := time.Until(t)
-	select {
-	case <-d.passed:
-		if t.IsZero() || wait > 0 {
-			d.passed = make(chan struct{})
-		}
-	default:
-	}
-	switch {
-	case t.IsZero():
-	case wait > 0:
-		passed := d.passed
-		d.timer = time.AfterFunc(wait, func() { close(passed) })
-	default:
-		select {
-		case <-d.passed:
-		default:
-			close(d.passed)
-		}
-	}
-}
-
-func (d *deadline) wait() <-chan struct{} {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.passed
-}

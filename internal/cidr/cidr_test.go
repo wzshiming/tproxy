@@ -4,6 +4,8 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+
+	"github.com/wzshiming/netflow/prefixes"
 )
 
 func TestNormalize(t *testing.T) {
@@ -34,8 +36,9 @@ func TestNormalize(t *testing.T) {
 	}
 }
 
-func TestWhitelist(t *testing.T) {
-	for _, network := range Whitelist() {
+// TestStrings checks that the reserved networks are written in the canonical form a firewall rule takes.
+func TestStrings(t *testing.T) {
+	for _, network := range Strings(prefixes.Reserved()) {
 		got, err := Normalize(network)
 		if err != nil {
 			t.Errorf("%q: %v", network, err)

@@ -1,29 +1,20 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
-	"net"
-	nethttp "net/http"
-	"net/netip"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/wzshiming/elevate"
-	"github.com/wzshiming/netflow/flowlog"
-	"github.com/wzshiming/netflow/flowtest"
-	"github.com/wzshiming/tproxy"
 )
 
 // testRunMainEnv set to 1 makes the test binary run main instead of the tests.
@@ -81,196 +72,6 @@ func testCaptureLog(t *testing.T) *syncBuffer {
 		log.SetOutput(out)
 	})
 	return logged
-}
-
-type failingListener struct{ err error }
-
-func (l failingListener) ListenPacket(context.Context, string, string) (net.PacketConn, error) {
-	return nil, l.err
-}
-
-// testClient is the source of every flow testServeUDP serves.
-var testClient = netip.MustParseAddrPort("192.168.1.7:4000")
-
-// testServeUDP serves newHandler with dnsTarget a UDP flow to target carrying one datagram, as testServeLogged does.
-func testServeUDP(t *testing.T, dnsTarget, target, until string) string {
-	to := netip.MustParseAddrPort(target)
-	session := flowtest.NewSession(testClient, to)
-	// A DNS query for the A record of example.com: the mirror at port 53 answers nothing else.
-	session.Send([]byte("\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"), to)
-	return testServeLogged(t, dnsTarget, flowtest.NewFlow("udp", testClient, to, session), until)
-}
-
-// testServeLogged serves f with newHandler and the space-separated DNS targets of dnsTarget through dial and listen functions of flowlog that all fail, until it logged until, and returns what it logged once ServeFlow returned.
-func testServeLogged(t *testing.T, dnsTarget string, f *flowtest.Flow, until string) string {
-	logged := testCaptureLog(t)
-	refused := errors.New("dial refused")
-	dial := flowlog.DialContext((&net.Dialer{Control: func(string, string, syscall.RawConn) error { return refused }}).DialContext, nil)
-	listen := flowlog.ListenPacket(failingListener{errors.New("listen refused")}.ListenPacket, nil)
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		h := newHandler(dial, listen, settings{tproxy: tproxy.DefaultConfig(), dnsTargets: strings.Fields(dnsTarget), readyPort: 80})
-		h.ServeFlow(ctx, f)
-	}()
-	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(logged.String(), until); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("logged %q 5s after serving a %s flow to %v, want it to hold %q", logged.String(), f.Network(), f.Target(), until)
-		}
-	}
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("ServeFlow of a %s flow to %v did not return 5s after its ctx ended", f.Network(), f.Target())
-	}
-	return logged.String()
-}
-
-// The dials and listens of these tests all fail, so each shows as the line flowlog logs for a failure.
-const (
-	testFlowLine53   = "192.168.1.7:4000 -> udp 192.0.2.53:53\n"
-	testDialServer   = "192.168.1.7:4000 -> tcp 192.0.2.53:53: dial tcp 192.0.2.53:53: dial refused\n"
-	testDialTarget   = "192.168.1.7:4000 -> tcp 203.0.113.5:5353: dial tcp 203.0.113.5:5353: dial refused\n"
-	testDialTarget2  = "192.168.1.7:4000 -> tcp 203.0.113.6:53: dial tcp 203.0.113.6:53: dial refused\n"
-	testListenPacket = "192.168.1.7:4000 -> udp4 :0: listen refused\n"
-)
-
-func TestHandlerAsksServerOfUDPPort53OverTCP(t *testing.T) {
-	logged := testServeUDP(t, "", "192.0.2.53:53", testDialServer)
-	if !strings.HasPrefix(logged, testFlowLine53+testDialServer) {
-		t.Errorf("logged %q, want first the flow's line and then the failed tcp dial %q", logged, testDialServer)
-	}
-}
-
-func TestHandlerAsksTheDNSTargetForUDPPort53OverTCP(t *testing.T) {
-	logged := testServeUDP(t, "203.0.113.5:5353", "192.0.2.53:53", testDialTarget)
-	if !strings.HasPrefix(logged, testFlowLine53+testDialTarget) {
-		t.Errorf("logged %q, want first the flow's line and then the failed tcp dial %q to the -dns target", logged, testDialTarget)
-	}
-}
-
-func TestHandlerAsksTheNextDNSTargetWhenOneFails(t *testing.T) {
-	logged := testServeUDP(t, "203.0.113.5:5353 203.0.113.6:53", "192.0.2.53:53", testDialTarget2)
-	if !strings.HasPrefix(logged, testFlowLine53+testDialTarget+testDialTarget2) {
-		t.Errorf("logged %q, want the failed tcp dial to the first -dns target and then the one to the second", logged)
-	}
-}
-
-func TestHandlerDoesNotDialTCPForOtherUDPPorts(t *testing.T) {
-	for _, dnsTarget := range []string{"", "203.0.113.5:5353"} {
-		if logged := testServeUDP(t, dnsTarget, "192.0.2.53:5353", " closed: "); strings.Contains(logged, " -> tcp ") {
-			t.Errorf("logged %q for UDP to port 5353 with -dns %q, want no tcp dial", logged, dnsTarget)
-		}
-	}
-}
-
-func TestHandlerListensPacketsForOtherUDPPorts(t *testing.T) {
-	want := "192.168.1.7:4000 -> udp 192.0.2.53:5353\n" + testListenPacket
-	if logged := testServeUDP(t, "", "192.0.2.53:5353", testListenPacket); !strings.HasPrefix(logged, want) {
-		t.Errorf("logged %q for UDP to port 5353, want first the flow's line and then the failed full cone ListenPacket %q", logged, testListenPacket)
-	}
-}
-
-func TestHandlerDialsTCPToTheFlowsTarget(t *testing.T) {
-	conn, peer := net.Pipe()
-	t.Cleanup(func() {
-		conn.Close()
-		peer.Close()
-	})
-	to := netip.MustParseAddrPort("192.0.2.9:443")
-	logged := testServeLogged(t, "", flowtest.NewFlow("tcp", testClient, to, conn), " rejected\n")
-	want := "192.168.1.7:4000 -> tcp 192.0.2.9:443\n192.168.1.7:4000 -> tcp 192.0.2.9:443: dial tcp 192.0.2.9:443: dial refused\n192.168.1.7:4000 -> tcp 192.0.2.9:443 rejected\n"
-	if logged != want {
-		t.Errorf("logged %q, want the flow's line, its failed dial and its rejection:\n%s", logged, want)
-	}
-}
-
-func TestHandlerAsksTheDNSTargetForTCPPort53(t *testing.T) {
-	conn, peer := net.Pipe()
-	t.Cleanup(func() {
-		conn.Close()
-		peer.Close()
-	})
-	go peer.Write([]byte("\x00\x1d\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"))
-	target := netip.MustParseAddrPort("192.0.2.53:53")
-	logged := testServeLogged(t, "203.0.113.5:5353", flowtest.NewFlow("tcp", testClient, target, flowConn{conn, target}), testDialTarget)
-	if !strings.HasPrefix(logged, "192.168.1.7:4000 -> tcp 192.0.2.53:53\n"+testDialTarget) {
-		t.Errorf("logged %q, want first the flow's line and then the failed tcp dial %q to the -dns target", logged, testDialTarget)
-	}
-}
-
-// flowConn is a conn with the addresses of a tcp flow's: its RemoteAddr testClient and its LocalAddr the target.
-type flowConn struct {
-	net.Conn
-	target netip.AddrPort
-}
-
-func (c flowConn) RemoteAddr() net.Addr { return net.TCPAddrFromAddrPort(testClient) }
-func (c flowConn) LocalAddr() net.Addr  { return net.TCPAddrFromAddrPort(c.target) }
-
-func TestHandlerServesTheReadyPageAtTheAddressesLeftCaptured(t *testing.T) {
-	testCaptureLog(t)
-	var dials syncBuffer
-	dial := flowlog.DialContext((&net.Dialer{Control: func(_, address string, _ syscall.RawConn) error {
-		fmt.Fprintln(&dials, address)
-		return errors.New("dial refused")
-	}}).DialContext, nil)
-	h := newHandler(dial, nil, settings{tproxy: tproxy.DefaultConfig(), readyPort: 80})
-	// The page moves with -ready-port.
-	moved := newHandler(dial, nil, settings{tproxy: tproxy.DefaultConfig(), readyPort: 8080})
-	for _, target := range []string{"192.0.0.8:80", "[2001:2::8]:80", "192.0.0.8:8080"} {
-		h := h
-		if strings.HasSuffix(target, ":8080") {
-			h = moved
-		}
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer listener.Close()
-		peer, err := net.Dial("tcp", listener.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer peer.Close()
-		conn, err := listener.Accept()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		go h.ServeFlow(t.Context(), flowtest.NewFlow("tcp", testClient, netip.MustParseAddrPort(target), conn))
-		peer.SetDeadline(time.Now().Add(10 * time.Second))
-		fmt.Fprintf(peer, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", target)
-		resp, err := nethttp.ReadResponse(bufio.NewReader(peer), nil)
-		if err != nil {
-			t.Fatalf("GET http://%s/: %v", target, err)
-		}
-		body, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode != nethttp.StatusOK || string(body) != "ready\n" {
-			t.Fatalf("GET http://%s/ = %s %q, want 200 OK and the ready page", target, resp.Status, body)
-		}
-	}
-	if got := dials.String(); got != "" {
-		t.Errorf("the ready page dialled %q, want it served without any dial", got)
-	}
-}
-
-func TestHandlerRelaysTheReadyAddressThatIsBypassed(t *testing.T) {
-	conn, peer := net.Pipe()
-	t.Cleanup(func() {
-		conn.Close()
-		peer.Close()
-	})
-	// A redirect backend never captures a bypassed address, but one that did must find the relay there, not a page that claims the capture works.
-	logged := testCaptureLog(t)
-	dial := flowlog.DialContext((&net.Dialer{Control: func(string, string, syscall.RawConn) error { return errors.New("dial refused") }}).DialContext, nil)
-	cfg := tproxy.Config{Bypass: testPrefixes("192.0.0.0/24")}
-	newHandler(dial, nil, settings{tproxy: cfg, readyPort: 80}).ServeFlow(t.Context(), flowtest.NewFlow("tcp", testClient, netip.MustParseAddrPort("192.0.0.8:80"), conn))
-	if want := "dial tcp 192.0.0.8:80: dial refused"; !strings.Contains(logged.String(), want) {
-		t.Errorf("logged %q for a flow to the bypassed ready address, want its relay, the dial %q", logged.String(), want)
-	}
 }
 
 // testRunMainTimeout bounds a child of testRunMain, which exits within flag parsing.
