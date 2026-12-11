@@ -40,12 +40,6 @@ func (f *fakeRules) Close() error {
 	return f.closeErr
 }
 
-func (f *fakeRules) failNext(errs ...error) {
-	f.mut.Lock()
-	defer f.mut.Unlock()
-	f.failures = errs
-}
-
 func (f *fakeRules) expect(t *testing.T, closed int, redirects ...redirect.Ports) {
 	t.Helper()
 	f.mut.Lock()
