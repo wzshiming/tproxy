@@ -75,7 +75,7 @@ func (p *TCP) capture(ctx context.Context, g *sync.WaitGroup, conn net.Conn, tcp
 		conn.Close()
 		return
 	}
-	f := capture.NewFlow("tcp", addrPortOf(dst), addrPortOf(tcpConn.RemoteAddr()),
+	f := capture.NewFlow("tcp", capture.AddrPortOf(dst), capture.AddrPortOf(tcpConn.RemoteAddr()),
 		func() (net.Conn, error) { return withHalfClose(conn, tcpConn), nil },
 		func() {
 			// The client learns of it the way it would from the destination.

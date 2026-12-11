@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/signal"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -24,53 +23,6 @@ import (
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/bypass"
 )
-
-// portList is a list of ports that defaults to defaults until a flag sets it, each value a comma-separated list as that of a relay.PrefixList.
-type portList struct {
-	defaults []int
-	list     []int
-	set      bool
-}
-
-func (p *portList) String() string {
-	if p == nil {
-		return ""
-	}
-	list := p.get()
-	s := make([]string, len(list))
-	for i, v := range list {
-		s[i] = strconv.Itoa(v)
-	}
-	return strings.Join(s, ",")
-}
-
-func (p *portList) Set(v string) error {
-	var add []int
-	for _, item := range strings.Split(v, ",") {
-		switch item = strings.TrimSpace(item); item {
-		case "":
-		case "default":
-			add = append(add, p.defaults...)
-		default:
-			n, err := strconv.ParseUint(item, 10, 16)
-			if err != nil || n == 0 {
-				return fmt.Errorf("port %q is not a number from 1 to 65535", item)
-			}
-			add = append(add, int(n))
-		}
-	}
-	p.list = append(p.list, add...)
-	p.set = true
-	return nil
-}
-
-// get returns the list the flags gave, else defaults.
-func (p *portList) get() []int {
-	if !p.set {
-		return slices.Clone(p.defaults)
-	}
-	return p.list
-}
 
 // settings are what the flags set.
 type settings struct {
@@ -139,9 +91,9 @@ func main() {
 func parseFlags(args []string) settings {
 	s := settings{tproxy: tproxy.DefaultConfig()}
 	cfg := &s.tproxy
-	bypassed := relay.NewPrefixList(cfg.Bypass)
-	included := relay.NewPrefixList(cfg.Include)
-	udpBypassPorts := &portList{defaults: cfg.UDPBypassPorts}
+	bypassed := newPrefixList(cfg.Bypass)
+	included := newPrefixList(cfg.Include)
+	udpBypassPorts := newPortList(cfg.UDPBypassPorts)
 	flag.StringVar(&cfg.Backend, "backend", "", fmt.Sprintf("redirect backend that captures the traffic, one of %s (default %q)", strings.Join(tproxy.Backends(), ", "), tproxy.DefaultBackend))
 	flag.StringVar(&cfg.Listen, "listen", "", fmt.Sprintf("address the captured traffic is redirected to (default %s)", tproxy.ListenAddr))
 	flag.BoolVar(&cfg.UDP, "udp", false, "capture the UDP traffic as well")
@@ -151,7 +103,7 @@ func parseFlags(args []string) settings {
 	flag.DurationVar(&s.serve.AnswerTimeout, "answer-timeout", 0, "how long a TCP connection may wait for its target to be dialled (0 means 30s)")
 	flag.IntVar(&s.serve.MaxUDPSessions, "max-udp-sessions", 0, "most UDP sessions live at once, the idlest ending for one more (0 means 4096, negative no limit)")
 	flag.BoolVar(&s.clean, "clean", false, "remove the rules left over by an earlier run and exit")
-	s.relay.RegisterFlags(flag.CommandLine)
+	relayFlags(flag.CommandLine, &s.relay)
 	dnsFlag := flag.Lookup("dns")
 	dnsFlag.Usage = strings.Replace(dnsFlag.Usage, " (default", "; given, the DNS queries are captured even without -udp (default", 1)
 	// The flag set exits on an argument that is no flag of it, and on -h.
@@ -161,8 +113,8 @@ func parseFlags(args []string) settings {
 		flag.Usage()
 		os.Exit(2)
 	}
-	cfg.Bypass = bypassed.Get()
-	cfg.Include = included.Get()
+	cfg.Bypass = bypassed.get()
+	cfg.Include = included.get()
 	cfg.UDPBypassPorts = udpBypassPorts.get()
 	cfg.DNS = len(s.relay.DNS) != 0
 	s.relay.ReadyAddrs = readyAddrs(*cfg)
