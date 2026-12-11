@@ -233,10 +233,12 @@ func Clean(cfg Config) error {
 
 // Options is tproxy.Options, which converts to it, see there.
 type Options struct {
-	AnswerTimeout   time.Duration
-	MaxUDPSessions  int
-	SessionQueueLen int
-	Logger          flowlog.Logger
+	AnswerTimeout     time.Duration
+	KeepAliveIdle     time.Duration
+	KeepAliveInterval time.Duration
+	MaxUDPSessions    int
+	SessionQueueLen   int
+	Logger            flowlog.Logger
 }
 
 func (o Options) logf(format string, args ...any) {
@@ -309,6 +311,8 @@ func (f *familyCapture) serve(relays *relayGroup, handler netflow.Handler, opts 
 		Handler:             handler,
 		OriginalDestination: f.rules.OriginalDestination,
 		AnswerTimeout:       opts.AnswerTimeout,
+		KeepAliveIdle:       opts.KeepAliveIdle,
+		KeepAliveInterval:   opts.KeepAliveInterval,
 		Logger:              opts.Logger,
 	}
 	relays.start(prefix+"TCP", func(ctx context.Context) error { return tcp.Serve(ctx, f.ln) })

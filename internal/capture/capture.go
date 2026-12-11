@@ -14,6 +14,10 @@ const (
 	// defaultAnswerTimeout is how long a handler may leave a TCP flow unanswered.
 	defaultAnswerTimeout = 30 * time.Second
 
+	// defaultKeepAliveIdle and defaultKeepAliveInterval are those of the keepalive probes of a TCP client, the defaults of tun.
+	defaultKeepAliveIdle     = 60 * time.Second
+	defaultKeepAliveInterval = 15 * time.Second
+
 	// maxRetryDelay is the longest a capture waits before it accepts or reads again after a failure.
 	maxRetryDelay = time.Second
 )
