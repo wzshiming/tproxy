@@ -195,3 +195,65 @@ func TestDialerLogsAFailedDial(t *testing.T) {
 		t.Errorf("logged %q, want the one line %q", got, want)
 	}
 }
+
+// TestHandlerCountsTheBytesOfACopy checks that the bytes a handler copies with io.Copy, which goes through ReadFrom and WriteTo, are counted as those it reads and writes, and that the conn is passed on with RelayConn.
+func TestHandlerCountsTheBytesOfACopy(t *testing.T) {
+	captured, logger := testLogger()
+	accepted, client := tcpPair(t)
+	target, peer := tcpPair(t)
+	go func() {
+		client.Write([]byte("hello"))
+		client.CloseWrite()
+		io.Copy(io.Discard, client)
+	}()
+	go func() {
+		peer.Write([]byte("reply to it"))
+		peer.CloseWrite()
+		io.Copy(io.Discard, peer)
+	}()
+	served := flowtest.NewFlow("tcp", testClient, netip.MustParseAddrPort("192.0.2.9:443"), accepted)
+	Handler(flow.HandlerFunc(func(_ context.Context, f flow.Flow) {
+		c, err := f.Accept()
+		if err != nil {
+			t.Errorf("Accept: %v", err)
+			return
+		}
+		relayed, ok := c.(interface{ RelayConn() net.Conn })
+		if !ok || relayed.RelayConn() != accepted {
+			t.Errorf("the conn of the flow does not pass the accepted conn on with RelayConn")
+		}
+		if n, err := io.Copy(target, c); n != 5 || err != nil {
+			t.Errorf("copied %d bytes from the client, %v; want 5", n, err)
+		}
+		if n, err := io.Copy(c, target); n != 11 || err != nil {
+			t.Errorf("copied %d bytes to the client, %v; want 11", n, err)
+		}
+	}), logger).ServeFlow(t.Context(), served)
+	want := "198.18.0.1:4000 -> tcp 192.0.2.9:443\n198.18.0.1:4000 -> tcp 192.0.2.9:443 closed: read 11, written 5 bytes in T\n"
+	if got := durations.ReplaceAllString(captured.String(), " in T\n"); got != want {
+		t.Errorf("logged %q, want %q", got, want)
+	}
+}
+
+// tcpPair returns both ends of a loopback TCP connection.
+func tcpPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		c.Close()
+		p.Close()
+	})
+	return c.(*net.TCPConn), p.(*net.TCPConn)
+}

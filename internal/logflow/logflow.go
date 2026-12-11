@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/netip"
@@ -138,6 +139,23 @@ func (c *logConn) Write(b []byte) (int, error) {
 	c.read.Add(int64(n))
 	return n, err
 }
+
+// ReadFrom writes what r reads to the client with the ReadFrom of the conn, if it has one: io.Copy between two sockets then moves the bytes inside the kernel, with splice(2) on Linux, and the count is added once the copy returns.
+func (c *logConn) ReadFrom(r io.Reader) (int64, error) {
+	n, err := io.Copy(c.Conn, r)
+	c.read.Add(n)
+	return n, err
+}
+
+// WriteTo writes what the client sends to w with the WriteTo of the conn, if it has one, see ReadFrom.
+func (c *logConn) WriteTo(w io.Writer) (int64, error) {
+	n, err := io.Copy(w, c.Conn)
+	c.written.Add(n)
+	return n, err
+}
+
+// RelayConn is the conn the logConn passes its reads, writes, deadlines and copies on to: a relay that knows it, as package tcprelay does, may interrupt a copy of the logConn with a deadline where it may interrupt one of the conn.
+func (c *logConn) RelayConn() net.Conn { return c.Conn }
 
 // CloseWrite lets a handler half-close a TCP flow instead of closing both ends at the first EOF.
 func (c *logConn) CloseWrite() error {
