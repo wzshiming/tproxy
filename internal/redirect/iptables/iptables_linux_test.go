@@ -129,6 +129,9 @@ func TestIPTablesFallsBackWithoutIPSetSupport(t *testing.T) {
 					t.Errorf("iptables log is missing %q:\n%s", want, iptables)
 				}
 			}
+			if got := strings.Count(iptables, "restored"); got != 1 {
+				t.Errorf("the rules went in with %d batches, want 1:\n%s", got, iptables)
+			}
 			// The set that could not be used is not left behind.
 			if ipset := readTestLog(t, ipsetLog); !strings.HasSuffix(strings.TrimSpace(ipset), "destroy BYPASS_SNET") {
 				t.Errorf("the unused set was not destroyed:\n%s", ipset)
@@ -145,8 +148,102 @@ func TestIPTablesWithoutAddrType(t *testing.T) {
 	if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
-	if iptables := readTestLog(t, iptablesLog); !strings.Contains(iptables, "-t nat -A OUTPUT -p tcp -j SNET") {
+	iptables := readTestLog(t, iptablesLog)
+	if !strings.Contains(iptables, "-t nat -A OUTPUT -p tcp -j SNET") {
 		t.Fatalf("the chain was not hooked into OUTPUT:\n%s", iptables)
+	}
+	// The batch is refused for the rule of the addresses of the machine, and taken without it.
+	if attempts, taken := strings.Count(iptables, "restore -w --noflush"), strings.Count(iptables, "restored"); attempts != 2 || taken != 1 {
+		t.Fatalf("%d batches were tried and %d taken, want 2 and 1:\n%s", attempts, taken, iptables)
+	}
+}
+
+// TestIPTablesInstallsAtOnce checks that the rules go in with a single batch of iptables-restore: the chain, its rules in order and the jumps into it last.
+func TestIPTablesInstallsAtOnce(t *testing.T) {
+	iptablesLog, _, _ := installFakeNetfilter(t)
+	useFakeKernel(t, map[flowTuple]flowTuple{})
+	rules := &Redirector{f: ipv4, bypassCidrs: []string{"10.0.0.0/8"}, bypassPorts: []int{5353}, ipset: true}
+	if err := rules.Redirect(spec.Ports{TCP: 1080, UDP: 1081}); err != nil {
+		t.Fatalf("Redirect: %v", err)
+	}
+	iptables := readTestLog(t, iptablesLog)
+	start := strings.Index(iptables, "restore -w --noflush\n")
+	end := strings.Index(iptables, "restored\n")
+	if start < 0 || end < start || strings.Count(iptables, "restore -w --noflush") != 1 {
+		t.Fatalf("the rules did not go in with a single batch:\n%s", iptables)
+	}
+	want := []string{
+		"-w -t nat -N SNET",
+		"-w -t nat -A SNET -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
+		"-w -t nat -A SNET -m set --match-set BYPASS_SNET dst -j RETURN -m comment --comment tproxy",
+		"-w -t nat -A SNET -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
+		"-w -t nat -A SNET -p udp --dport 5353 -j RETURN -m comment --comment tproxy",
+		"-w -t nat -A SNET -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
+		"-w -t nat -A SNET -p udp -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
+		"-w -t nat -A OUTPUT -p tcp -j SNET -m comment --comment tproxy",
+		"-w -t nat -A OUTPUT -p udp -j SNET -m comment --comment tproxy",
+	}
+	got := strings.Split(strings.TrimSpace(iptables[start+len("restore -w --noflush\n"):end]), "\n")
+	if !slices.Equal(got, want) {
+		t.Fatalf("the batch is\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	// Nothing went in one rule at a time.
+	if strings.Count(iptables, "-A SNET") != 6 || strings.Count(iptables, "-N SNET") != 1 {
+		t.Fatalf("rules went in outside the batch:\n%s", iptables)
+	}
+}
+
+// TestIPTablesWithoutRestore checks that the rules go in one after the other when iptables-restore takes no batch at all, an old one that cannot wait for the lock of the tables or one that is not there.
+func TestIPTablesWithoutRestore(t *testing.T) {
+	missing := *ipv4
+	missing.restoreCommand = "tproxy-test-no-such-iptables-restore"
+	for name, test := range map[string]struct {
+		f   *family
+		env string
+	}{
+		"refused": {f: ipv4, env: "1"},
+		"missing": {f: &missing},
+	} {
+		t.Run(name, func(t *testing.T) {
+			iptablesLog, ipsetLog, _ := installFakeNetfilter(t)
+			t.Setenv("TPROXY_IPTABLES_RESTORE_BROKEN", test.env)
+			rules := &Redirector{f: test.f, bypassCidrs: []string{"10.0.0.0/8"}, ipset: true}
+			if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+				t.Fatalf("Redirect: %v", err)
+			}
+			iptables := readTestLog(t, iptablesLog)
+			if strings.Contains(iptables, "restored") {
+				t.Fatalf("a batch was taken:\n%s", iptables)
+			}
+			for _, want := range []string{
+				"-w -t nat -N SNET",
+				"-w -t nat -A SNET -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
+				"-w -t nat -A SNET -m set --match-set BYPASS_SNET dst -j RETURN -m comment --comment tproxy",
+				"-w -t nat -A SNET -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
+				"-w -t nat -A OUTPUT -p tcp -j SNET -m comment --comment tproxy",
+			} {
+				if !strings.Contains(iptables, want) {
+					t.Errorf("iptables log is missing %q:\n%s", want, iptables)
+				}
+			}
+			// The set of the batches is filled again for the rules that go in one after the other.
+			if ipset := readTestLog(t, ipsetLog); strings.HasSuffix(strings.TrimSpace(ipset), "destroy BYPASS_SNET") {
+				t.Errorf("the set the rules use was destroyed:\n%s", ipset)
+			}
+		})
+	}
+}
+
+// TestBatch checks the input of iptables-restore.
+func TestBatch(t *testing.T) {
+	got := batch([][]string{{"-d", "10.0.0.0/8", "-j", "RETURN"}}, [][]string{jumpTCP})
+	want := "*nat\n" +
+		":SNET - [0:0]\n" +
+		"-A SNET -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy\n" +
+		"-A OUTPUT -p tcp -j SNET -m comment --comment tproxy\n" +
+		"COMMIT\n"
+	if got != want {
+		t.Fatalf("batch =\n%s\nwant\n%s", got, want)
 	}
 }
 
@@ -507,8 +604,9 @@ func installFakeNetfilter(t *testing.T) (iptablesLog, ipsetLog, restoreLog strin
 		"if [ \"$1\" = \"restore\" ]; then cat >> \"$TPROXY_IPSET_RESTORE_LOG\"; fi\n" +
 		"if [ -n \"$TPROXY_IPSET_BROKEN\" ] && [ \"$1\" = \"restore\" ]; then exit 1; fi\n"
 	for name, script := range map[string]string{
-		"iptables": iptablesScript,
-		"ipset":    ipsetScript,
+		"iptables":         iptablesScript,
+		"iptables-restore": fakeRestoreScript("TPROXY_IPTABLES_LOG"),
+		"ipset":            ipsetScript,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o700); err != nil {
 			t.Fatalf("WriteFile %s: %v", name, err)
@@ -547,12 +645,31 @@ func fakeIPTablesScript(logVar string) string {
 		"if [ -n \"$TPROXY_IPTABLES_REFUSE\" ]; then case \"$*\" in *\"$TPROXY_IPTABLES_REFUSE\"*) exit 1;; esac; fi\n"
 }
 
-// installFakeIP6Tables puts a fake ip6tables on the PATH and returns the file it logs to.
+// fakeRestoreScript is a fake iptables-restore that takes a batch of the nat table in or refuses all of it, like the real one. It refuses one with a rule the fake iptables refuses, and any when TPROXY_IPTABLES_RESTORE_BROKEN is set. It logs the arguments it was run with to the file the environment variable logVar names, prefixed with restore, and every chain and rule of a batch it takes the way the fake iptables logs them one at a time, followed by restored.
+func fakeRestoreScript(logVar string) string {
+	return "#!/bin/sh\n" +
+		"printf 'restore %s\\n' \"$*\" >> \"$" + logVar + "\"\n" +
+		"input=$(cat)\n" +
+		"if [ \"$1 $2\" != \"-w --noflush\" ] || [ -n \"$TPROXY_IPTABLES_RESTORE_BROKEN\" ]; then exit 1; fi\n" +
+		"if [ -n \"$TPROXY_IPTABLES_REFUSE\" ]; then case \"$input\" in *\"$TPROXY_IPTABLES_REFUSE\"*) exit 1;; esac; fi\n" +
+		"printf '%s\\n' \"$input\" | while read -r line; do\n" +
+		"  case \"$line\" in\n" +
+		"    :*) name=${line#:}; printf -- '-w -t nat -N %s\\n' \"${name%% *}\";;\n" +
+		"    -*) printf -- '-w -t nat %s\\n' \"$line\";;\n" +
+		"  esac\n" +
+		"done >> \"$" + logVar + "\"\n" +
+		"echo restored >> \"$" + logVar + "\"\n"
+}
+
+// installFakeIP6Tables puts a fake ip6tables and ip6tables-restore on the PATH and returns the file it logs to.
 func installFakeIP6Tables(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	log := filepath.Join(dir, "ip6tables.log")
 	if err := os.WriteFile(filepath.Join(dir, "ip6tables"), []byte(fakeIPTablesScript("TPROXY_IP6TABLES_LOG")), 0o700); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ip6tables-restore"), []byte(fakeRestoreScript("TPROXY_IP6TABLES_LOG")), 0o700); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	t.Setenv("TPROXY_IP6TABLES_LOG", log)
