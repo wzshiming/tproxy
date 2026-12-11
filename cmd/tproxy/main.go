@@ -11,7 +11,6 @@ import (
 	"io"
 	"log"
 	"net"
-	nethttp "net/http"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -19,73 +18,14 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
-	"github.com/wzshiming/netflow"
-	"github.com/wzshiming/netflow/defaultroute"
-	"github.com/wzshiming/netflow/flowlog"
-	"github.com/wzshiming/netflow/handler/dns"
-	"github.com/wzshiming/netflow/handler/tcp"
-	"github.com/wzshiming/netflow/handler/udp"
 	"github.com/wzshiming/netflow/prefixes"
-	"github.com/wzshiming/netflow/tracker"
+	"github.com/wzshiming/netflow/relay"
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/bypass"
 )
 
-// prefixList is a list of prefixes that defaults to defaults until a flag sets it.
-// Each value is a comma-separated list of CIDR prefixes, of IP addresses, each for itself alone, or "default" for defaults; an empty value adds nothing, so that a list given only empty values is empty.
-type prefixList struct {
-	defaults []netip.Prefix
-	list     []netip.Prefix
-	set      bool
-}
-
-func (p *prefixList) String() string {
-	if p == nil {
-		return ""
-	}
-	list := p.get()
-	s := make([]string, len(list))
-	for i, v := range list {
-		s[i] = v.String()
-	}
-	return strings.Join(s, ",")
-}
-
-func (p *prefixList) Set(v string) error {
-	var add []netip.Prefix
-	for _, item := range strings.Split(v, ",") {
-		switch item = strings.TrimSpace(item); item {
-		case "":
-		case "default":
-			add = append(add, p.defaults...)
-		default:
-			prefix, err := netip.ParsePrefix(item)
-			if err != nil {
-				addr, addrErr := netip.ParseAddr(item)
-				if addrErr != nil {
-					return err
-				}
-				prefix = netip.PrefixFrom(addr, addr.BitLen())
-			}
-			add = append(add, prefix)
-		}
-	}
-	p.list = append(p.list, add...)
-	p.set = true
-	return nil
-}
-
-// get returns the list the flags gave, else defaults.
-func (p *prefixList) get() []netip.Prefix {
-	if !p.set {
-		return slices.Clone(p.defaults)
-	}
-	return p.list
-}
-
-// portList is a list of ports that defaults to defaults until a flag sets it, each value a comma-separated list as that of a prefixList.
+// portList is a list of ports that defaults to defaults until a flag sets it, each value a comma-separated list as that of a relay.PrefixList.
 type portList struct {
 	defaults []int
 	list     []int
@@ -136,17 +76,10 @@ func (p *portList) get() []int {
 type settings struct {
 	tproxy tproxy.Config
 	serve  tproxy.Options
+	// relay is the handler the flows are served with.
+	relay relay.Config
 	// clean removes the rules of an earlier run and exits.
 	clean bool
-	// dnsTargets are the DNS servers mirrored, the server each query is addressed to when empty.
-	dnsTargets []string
-	// The idles of the handlers, their size and their lifetime, each with the handler's default when 0.
-	tcpHalfCloseIdle, udpIdle, dnsIdle, dnsStale, dnsFailedFor time.Duration
-	dnsCacheSize                                               int
-	// readyPort is the port of the ready page, which 0 leaves unserved.
-	readyPort uint
-	// resetOnChange closes the relayed connections of a family when its default interface changes.
-	resetOnChange bool
 }
 
 // stderr is where main reports why it failed, the connection to its parent in a child with administrator privileges.
@@ -206,8 +139,8 @@ func main() {
 func parseFlags(args []string) settings {
 	s := settings{tproxy: tproxy.DefaultConfig()}
 	cfg := &s.tproxy
-	bypassed := &prefixList{defaults: cfg.Bypass}
-	included := &prefixList{defaults: cfg.Include}
+	bypassed := relay.NewPrefixList(cfg.Bypass)
+	included := relay.NewPrefixList(cfg.Include)
 	udpBypassPorts := &portList{defaults: cfg.UDPBypassPorts}
 	flag.StringVar(&cfg.Backend, "backend", "", fmt.Sprintf("redirect backend that captures the traffic, one of %s (default %q)", strings.Join(tproxy.Backends(), ", "), tproxy.DefaultBackend))
 	flag.StringVar(&cfg.Listen, "listen", "", fmt.Sprintf("address the captured traffic is redirected to (default %s)", tproxy.ListenAddr))
@@ -218,44 +151,21 @@ func parseFlags(args []string) settings {
 	flag.DurationVar(&s.serve.AnswerTimeout, "answer-timeout", 0, "how long a TCP connection may wait for its target to be dialled (0 means 30s)")
 	flag.IntVar(&s.serve.MaxUDPSessions, "max-udp-sessions", 0, "most UDP sessions live at once, the idlest ending for one more (0 means 4096, negative no limit)")
 	flag.BoolVar(&s.clean, "clean", false, "remove the rules left over by an earlier run and exit")
-	dnsTargets := &s.dnsTargets
-	flag.Func("dns", "host:port of a DNS server mirrored, over TCP, for every DNS query to port 53, repeatable: a later one is asked when the earlier ones fail; given, the DNS queries are captured even without -udp (default the server the query is addressed to)", func(v string) error {
-		host, port, err := net.SplitHostPort(v)
-		if err != nil {
-			return err
-		}
-		if host == "" {
-			return errors.New("missing host")
-		}
-		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-			return fmt.Errorf("port %q is not a number from 1 to 65535", port)
-		}
-		*dnsTargets = append(*dnsTargets, v)
-		return nil
-	})
-	flag.DurationVar(&s.dnsIdle, "dns-idle", 0, "how long a DNS flow may idle, and a DNS query wait for its answer (0 means 10s)")
-	flag.IntVar(&s.dnsCacheSize, "dns-cache-size", 0, "most DNS replies kept to answer later queries (0 means 4096, negative disables the cache)")
-	flag.DurationVar(&s.dnsStale, "dns-stale", 0, "how long past its lifetime a kept DNS reply still answers while the server gives no new one (0 means 24h, negative not at all)")
-	flag.DurationVar(&s.dnsFailedFor, "dns-failed-for", 0, "how long a -dns server that failed to answer is asked after the others (0 means 30s, negative not at all)")
-	flag.DurationVar(&s.tcpHalfCloseIdle, "tcp-half-close-idle", 0, "how long a half-closed TCP connection may idle (0 means 60s)")
-	flag.DurationVar(&s.udpIdle, "udp-idle", 0, "how long a UDP session may idle (0 means 60s)")
-	flag.UintVar(&s.readyPort, "ready-port", 80, "port of the ready page, 0 to serve none")
-	flag.BoolVar(&s.resetOnChange, "reset-on-change", true, "close the TCP connections and UDP sessions of a family when its default interface changes, so that clients reconnect through the new one at once rather than hang until they time out")
+	s.relay.RegisterFlags(flag.CommandLine)
+	dnsFlag := flag.Lookup("dns")
+	dnsFlag.Usage = strings.Replace(dnsFlag.Usage, " (default", "; given, the DNS queries are captured even without -udp (default", 1)
 	// The flag set exits on an argument that is no flag of it, and on -h.
 	flag.CommandLine.Parse(args)
-	if s.readyPort > 65535 {
-		fmt.Fprintf(stderr, "tproxy: -ready-port %d is not a number from 0 to 65535\n", s.readyPort)
-		os.Exit(2)
-	}
 	if flag.NArg() != 0 {
 		fmt.Fprintf(stderr, "tproxy: unexpected argument %q\n", flag.Arg(0))
 		flag.Usage()
 		os.Exit(2)
 	}
-	cfg.Bypass = bypassed.get()
-	cfg.Include = included.get()
+	cfg.Bypass = bypassed.Get()
+	cfg.Include = included.Get()
 	cfg.UDPBypassPorts = udpBypassPorts.get()
-	cfg.DNS = len(s.dnsTargets) != 0
+	cfg.DNS = len(s.relay.DNS) != 0
+	s.relay.ReadyAddrs = readyAddrs(*cfg)
 	s.serve.Logger = log.Default()
 	return s
 }
@@ -273,62 +183,17 @@ func run(ctx context.Context, s settings) error {
 		return err
 	}
 	log.Printf("the traffic is captured, press Ctrl-C to stop and restore the system")
-	if s.readyPort != 0 {
-		for _, addr := range readyAddrs(s.tproxy) {
-			log.Printf("ready page at http://%s/", readyHost(addr, uint16(s.readyPort)))
-		}
+	for _, url := range s.relay.ReadyURLs() {
+		log.Printf("ready page at %s", url)
 	}
 
-	// The conns are those of package bypass, which stay out of the redirection; the tracker keeps them, to close them with their network, and each that fails to open is logged.
-	var relayed tracker.Tracker
-	dial := relayed.DialContext(flowlog.DialContext(bypass.NewDialer().DialContext, nil))
-	listen := relayed.ListenPacket(flowlog.ListenPacket(bypass.NewListenConfig().ListenPacket, nil))
-	watchDefaultInterface(ctx, &relayed, s.resetOnChange)
-	err = tproxy.Serve(ctx, c, newHandler(dial, listen, s), s.serve)
+	// The conns are those of package bypass, which stay out of the redirection.
+	dial, listen := s.relay.Track(ctx, bypass.NewDialer().DialContext, bypass.NewListenConfig().ListenPacket)
+	err = tproxy.Serve(ctx, c, s.relay.Handler(dial, listen), s.serve)
 	if ctx.Err() != nil {
 		return nil
 	}
 	return err
-}
-
-// watchDefaultInterface logs each change of a network's default interface for as long as ctx lasts, and if reset, closes the conns of relayed of that network,
-// which the old interface no longer carries.
-func watchDefaultInterface(ctx context.Context, relayed *tracker.Tracker, reset bool) {
-	changes, err := defaultroute.Watch(ctx)
-	if err != nil {
-		log.Printf("warning: not watching default interface changes: %v", err)
-		return
-	}
-	go func() {
-		for c := range changes {
-			if !reset {
-				log.Printf("%s", c)
-				continue
-			}
-			n, _ := relayed.CloseNetwork(c.Network)
-			log.Printf("%s: closed %d connections and sessions", c, n)
-		}
-	}()
-}
-
-// newHandler relays every flow through dial, UDP full cone through listen, and answers the DNS queries to port 53, of UDP and of TCP, as a mirror of the server they are addressed to, or of s.dnsTargets if any, which it asks over TCP.
-// It logs every flow, whichever handler serves it; dial and listen log what they fail to open.
-func newHandler(dial netflow.DialFunc, listen netflow.ListenPacketFunc, s settings) netflow.Handler {
-	m := netflow.NewServeMux()
-	m.Handle("tcp", "", &tcp.Handler{DialContext: dial, HalfCloseTimeout: s.tcpHalfCloseIdle})
-	m.Handle("udp", "", &udp.Handler{DialContext: dial, ListenPacket: listen, IdleTimeout: s.udpIdle})
-	mirror := &dns.Handler{DialContext: dial, Upstreams: s.dnsTargets, FailTimeout: s.dnsFailedFor, IdleTimeout: s.dnsIdle, CacheSize: s.dnsCacheSize, MaxStale: s.dnsStale}
-	m.Handle("udp", ":53", mirror)
-	m.Handle("tcp", ":53", mirror)
-	// The server below serves its listener for as long as the process runs.
-	if addrs := readyAddrs(s.tproxy); len(addrs) > 0 && s.readyPort != 0 {
-		ready := netflow.NewListener()
-		for _, addr := range addrs {
-			m.Handle("tcp", netip.AddrPortFrom(addr, uint16(s.readyPort)).String(), ready)
-		}
-		go (&nethttp.Server{Handler: nethttp.HandlerFunc(serveReady), ReadHeaderTimeout: 10 * time.Second}).Serve(ready)
-	}
-	return flowlog.Handler(m, nil)
 }
 
 // defaultReadyAddrs are the addresses of the ready page: the IPv4 dummy address of RFC 7600 and an address of the IPv6 benchmarking range of RFC 5180.
@@ -345,25 +210,4 @@ func readyAddrs(cfg tproxy.Config) []netip.Addr {
 		}
 	}
 	return addrs
-}
-
-// readyHost returns the host of the URL of the ready page at addr and port, without the port when it is 80.
-func readyHost(addr netip.Addr, port uint16) string {
-	if port != 80 {
-		return netip.AddrPortFrom(addr, port).String()
-	}
-	if addr.Is6() {
-		return "[" + addr.String() + "]"
-	}
-	return addr.String()
-}
-
-// serveReady answers a request for / with the page that says the traffic is captured and its flows served, which a client reaches only through the capture.
-func serveReady(w nethttp.ResponseWriter, r *nethttp.Request) {
-	if r.URL.Path != "/" {
-		nethttp.NotFound(w, r)
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	io.WriteString(w, "ready\n")
 }

@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/wzshiming/netflow"
-	"github.com/wzshiming/tproxy/internal/cidr"
+	"github.com/wzshiming/netflow/prefixes"
 	"github.com/wzshiming/tproxy/internal/engine"
 	"github.com/wzshiming/tproxy/internal/redirect"
 )
@@ -50,7 +50,7 @@ type Config struct {
 	// Where the backend cannot tell the server a query was sent to, on a Linux kernel without nf_conntrack_netlink, the target of its flow is 0.0.0.0:53, or [::]:53 for an IPv6 query, and the handler answers it from a server of its own.
 	DNS bool
 	// Bypass lists the destinations never redirected; empty redirects every destination.
-	// DefaultConfig sets it to the reserved ranges, such as 10.0.0.0/8, 127.0.0.0/8, 192.168.0.0/16, fc00::/7 and fe80::/10.
+	// DefaultConfig sets it to the reserved ranges of prefixes.Reserved, such as 10.0.0.0/8, 127.0.0.0/8, 192.168.0.0/16, fc00::/7 and fe80::/10.
 	// The NAT64 prefix 64:ff9b::/96 is not among them: an IPv6-only network reaches the IPv4 Internet through it.
 	Bypass []netip.Prefix
 	// Include lists the destinations within Bypass that are redirected all the same; it adds nothing to what an empty Bypass redirects already.
@@ -63,13 +63,8 @@ type Config struct {
 // DefaultConfig returns the Config of the default capture: TCP only, through DefaultBackend, leaving the reserved ranges and the UDP ports of the local network alone.
 // Each call returns lists of its own, the caller is free to change them.
 func DefaultConfig() Config {
-	whitelist := cidr.Whitelist()
-	bypass := make([]netip.Prefix, len(whitelist))
-	for i, s := range whitelist {
-		bypass[i] = netip.MustParsePrefix(s)
-	}
 	return Config{
-		Bypass:         bypass,
+		Bypass:         prefixes.Reserved(),
 		UDPBypassPorts: slices.Clone(redirect.DefaultBypassPorts),
 	}
 }

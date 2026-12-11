@@ -191,9 +191,7 @@ func TestPacketServerIdle(t *testing.T) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		server.mu.Lock()
-		open := len(server.sessions)
-		server.mu.Unlock()
+		open := server.sessions.Len()
 		if open == 0 {
 			break
 		}
@@ -290,13 +288,11 @@ func TestPacketServerLostFlow(t *testing.T) {
 				t.Fatalf("the client received %q for a flow that is gone", buf[:n])
 			}
 			// The session of the client carries its other destinations on, it only forgot this one.
-			server.mu.Lock()
-			for _, s := range server.sessions {
-				if _, _, ok := s.lookup(dst.AddrPort()); ok {
+			for _, ts := range server.sessions.All() {
+				if _, _, ok := ts.lookup(dst.AddrPort()); ok {
 					t.Errorf("the session still answers from %s, a flow that is gone", dst)
 				}
 			}
-			server.mu.Unlock()
 
 			// The client is heard again as soon as it sends.
 			quiet.Store(false)
@@ -455,9 +451,7 @@ func TestPacketServerEvicts(t *testing.T) {
 		}
 	}
 
-	server.mu.Lock()
-	open := len(server.sessions)
-	server.mu.Unlock()
+	open := server.sessions.Len()
 	if open != limit {
 		t.Fatalf("%d sessions are open, want the %d the table holds", open, limit)
 	}
@@ -654,9 +648,7 @@ func TestPacketServerListen(t *testing.T) {
 		t.Fatalf("the destinations saw the client at %s and %s, want both at %s", seenByFirst, seenBySecond, want)
 	}
 
-	server.mu.Lock()
-	open := len(server.sessions)
-	server.mu.Unlock()
+	open := server.sessions.Len()
 	if open != 1 {
 		t.Fatalf("%d sessions are open, want 1", open)
 	}
@@ -858,9 +850,7 @@ func TestPacketServerListenIdle(t *testing.T) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		server.mu.Lock()
-		open := len(server.sessions)
-		server.mu.Unlock()
+		open := server.sessions.Len()
 		if open == 0 {
 			break
 		}
@@ -919,9 +909,7 @@ func TestPacketServerListenFails(t *testing.T) {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		server.mu.Lock()
-		open := len(server.sessions)
-		server.mu.Unlock()
+		open := server.sessions.Len()
 		if open == 0 {
 			break
 		}

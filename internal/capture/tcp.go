@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/wzshiming/netflow"
+	"github.com/wzshiming/netflow/capture"
 )
 
 // TCP turns the connections redirected to a listener into "tcp" flows.
@@ -34,8 +36,8 @@ type TCP struct {
 func (p *TCP) Serve(ctx context.Context, ln net.Listener) error {
 	stop := context.AfterFunc(ctx, func() { ln.Close() })
 	defer stop()
-	g := &flows{handler: p.Handler}
-	defer g.wait()
+	var g sync.WaitGroup
+	defer g.Wait()
 
 	var delay time.Duration
 	for {
@@ -61,29 +63,26 @@ func (p *TCP) Serve(ctx context.Context, ln net.Listener) error {
 			conn.Close()
 			return fmt.Errorf("the listener accepted a %T, want a TCP connection or one that hands it out with NetConn", conn)
 		}
-		p.capture(ctx, g, conn, tcpConn)
+		p.capture(ctx, &g, conn, tcpConn)
 	}
 }
 
 // capture serves the flow of conn, tcpConn is the TCP connection it is or wraps.
-func (p *TCP) capture(ctx context.Context, g *flows, conn net.Conn, tcpConn *net.TCPConn) {
+func (p *TCP) capture(ctx context.Context, g *sync.WaitGroup, conn net.Conn, tcpConn *net.TCPConn) {
 	dst, err := p.OriginalDestination(tcpConn)
 	if err != nil {
 		logf(p.Logger, "%s: failed to get the original destination: %v", conn.RemoteAddr(), err)
 		conn.Close()
 		return
 	}
-	g.serve(ctx, &capturedFlow{
-		network: "tcp",
-		target:  addrPortOf(dst),
-		client:  addrPortOf(tcpConn.RemoteAddr()),
-		accept:  func() (net.Conn, error) { return withHalfClose(conn, tcpConn), nil },
-		reject: func() {
+	f := capture.NewFlow("tcp", addrPortOf(dst), addrPortOf(tcpConn.RemoteAddr()),
+		func() (net.Conn, error) { return withHalfClose(conn, tcpConn), nil },
+		func() {
 			// The client learns of it the way it would from the destination.
 			_ = tcpConn.SetLinger(0)
 			conn.Close()
-		},
-	}, p.answerTimeout())
+		})
+	g.Go(func() { capture.Serve(ctx, p.Handler, f, p.answerTimeout(), p.Logger) })
 }
 
 func (p *TCP) answerTimeout() time.Duration {

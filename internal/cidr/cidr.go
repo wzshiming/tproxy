@@ -4,40 +4,17 @@ package cidr
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 )
 
-// whitelist are the reserved networks, those ranges are not routable on the Internet. https://en.wikipedia.org/wiki/Reserved_IP_addresses
-// The NAT64 prefix 64:ff9b::/96 is not among them: an IPv6-only network reaches the IPv4 Internet through it, so its traffic is the machine's traffic to the Internet.
-var whitelist = []string{
-	"0.0.0.0/8",
-	"10.0.0.0/8",
-	"100.64.0.0/10",
-	"127.0.0.0/8",
-	"169.254.0.0/16",
-	"172.16.0.0/12",
-	"192.0.2.0/24",
-	"192.88.99.0/24",
-	"192.168.0.0/16",
-	"198.18.0.0/15",
-	"198.51.100.0/24",
-	"203.0.113.0/24",
-	"224.0.0.0/4",
-	"240.0.0.0/4",
-	"255.255.255.255/32",
-
-	"::/128",
-	"::1/128",
-	"100::/64",
-	"2001:db8::/32",
-	"fc00::/7",
-	"fe80::/10",
-	"ff00::/8",
-}
-
-// Whitelist returns the reserved networks, which the default configuration never redirects. The result is a copy, the caller is free to append to it.
-func Whitelist() []string {
-	return append([]string(nil), whitelist...)
+// Strings returns the prefixes in their CIDR form, as the rules of a backend take them.
+func Strings(ps []netip.Prefix) []string {
+	out := make([]string, len(ps))
+	for i, p := range ps {
+		out[i] = p.String()
+	}
+	return out
 }
 
 // IPv4Only drops the IPv6 networks of a list of CIDRs, the IPv4 rules of a backend cannot hold them.
