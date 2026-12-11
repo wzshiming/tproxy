@@ -14,9 +14,9 @@ import (
 
 	"github.com/wzshiming/netflow"
 	"github.com/wzshiming/netflow/flowlog"
-	"github.com/wzshiming/netflow/prefixes"
 	"github.com/wzshiming/tproxy/internal/engine"
 	"github.com/wzshiming/tproxy/internal/redirect"
+	"github.com/wzshiming/tproxy/internal/reserved"
 )
 
 // ListenAddr is the address Open listens on when Config.Listen is empty, with a port the system picks: the loopback interface, and every address of the machine on Windows.
@@ -50,7 +50,7 @@ type Config struct {
 	// Where the backend cannot tell the server a query was sent to, on a Linux kernel without nf_conntrack_netlink, the target of its flow is 0.0.0.0:53, or [::]:53 for an IPv6 query, and the handler answers it from a server of its own.
 	DNS bool
 	// Bypass lists the destinations never redirected; empty redirects every destination.
-	// DefaultConfig sets it to the reserved ranges of prefixes.Reserved, such as 10.0.0.0/8, 127.0.0.0/8, 192.168.0.0/16, fc00::/7 and fe80::/10.
+	// DefaultConfig sets it to the blocks of addresses reserved by the IANA, such as 10.0.0.0/8, 127.0.0.0/8, 192.168.0.0/16, fc00::/7 and fe80::/10.
 	// The NAT64 prefix 64:ff9b::/96 is not among them: an IPv6-only network reaches the IPv4 Internet through it.
 	Bypass []netip.Prefix
 	// Include lists the destinations within Bypass that are redirected all the same; it adds nothing to what an empty Bypass redirects already.
@@ -64,7 +64,7 @@ type Config struct {
 // Each call returns lists of its own, the caller is free to change them.
 func DefaultConfig() Config {
 	return Config{
-		Bypass:         prefixes.Reserved(),
+		Bypass:         reserved.Prefixes(),
 		UDPBypassPorts: slices.Clone(redirect.DefaultBypassPorts),
 	}
 }

@@ -14,9 +14,9 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/wzshiming/netflow/prefixes"
 	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
+	"github.com/wzshiming/tproxy/internal/reserved"
 )
 
 // The test of this file needs a network that another machine sends from, a utun interface is one: what the machine routes to it is read from the socket the interface was opened with, and what is written to that socket comes in on the interface, as if a machine behind it had sent it. The rules are loaded for this interface instead of the one of the default route, the traffic of the machine is left alone.
@@ -65,7 +65,7 @@ func TestInboundAnswer(t *testing.T) {
 		}
 	}()
 
-	pf := &Redirector{f: ipv4, bypassCidrs: cidr.Strings(prefixes.Reserved()), eni: tun.name}
+	pf := &Redirector{f: ipv4, bypassCidrs: cidr.Strings(reserved.Prefixes()), eni: tun.name}
 	if err := pf.Redirect(ports); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}

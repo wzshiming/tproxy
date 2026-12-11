@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/wzshiming/netflow/prefixes"
+	"github.com/wzshiming/tproxy/internal/reserved"
 )
 
 func TestNormalize(t *testing.T) {
@@ -38,7 +38,7 @@ func TestNormalize(t *testing.T) {
 
 // TestStrings checks that the reserved networks are written in the canonical form a firewall rule takes.
 func TestStrings(t *testing.T) {
-	for _, network := range Strings(prefixes.Reserved()) {
+	for _, network := range Strings(reserved.Prefixes()) {
 		got, err := Normalize(network)
 		if err != nil {
 			t.Errorf("%q: %v", network, err)

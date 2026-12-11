@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wzshiming/netflow/prefixes"
 	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
+	"github.com/wzshiming/tproxy/internal/reserved"
 )
 
 // testDestination is the only address the filter tests redirect.
@@ -29,7 +29,7 @@ func TestBypassExpr(t *testing.T) {
 		},
 		{
 			name:  "everything but one address",
-			cidrs: append(bypassAllExcept(t, testDestination), cidr.Strings(prefixes.Reserved())...),
+			cidrs: append(bypassAllExcept(t, testDestination), cidr.Strings(reserved.Prefixes())...),
 			want: "(ip.DstAddr < 0.0.0.0 or ip.DstAddr > 1.2.3.3) and " +
 				"(ip.DstAddr < 1.2.3.5 or ip.DstAddr > 255.255.255.255)",
 		},
@@ -53,7 +53,7 @@ func TestBypassExpr(t *testing.T) {
 
 func TestFilter(t *testing.T) {
 	w := &Redirector{bypassPorts: []int{67, 68, 5353}}
-	bypass, err := cidr.Merge(cidr.Strings(prefixes.Reserved()))
+	bypass, err := cidr.Merge(cidr.Strings(reserved.Prefixes()))
 	if err != nil {
 		t.Fatalf("Merge: %v", err)
 	}
@@ -143,7 +143,7 @@ func bypassAllExcept(t *testing.T, address string) []string {
 // TestFilterIPv6 checks the filter of the IPv6 traffic: the IPv6 packets alone, tested with the IPv6 networks.
 func TestFilterIPv6(t *testing.T) {
 	w := &Redirector{bypassPorts: []int{67, 68, 5353}, ipv6: true}
-	bypass6, err := cidr.Merge6(cidr.Strings(prefixes.Reserved()))
+	bypass6, err := cidr.Merge6(cidr.Strings(reserved.Prefixes()))
 	if err != nil {
 		t.Fatalf("Merge6: %v", err)
 	}

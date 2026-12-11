@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wzshiming/netflow/prefixes"
 	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
+	"github.com/wzshiming/tproxy/internal/reserved"
 )
 
 // TestOpenWithManyNetworks opens a handle with more bypassed networks than fit into a filter of the driver, it has to open either way. The test says which way it went, the limit is the one of the driver that is installed.
@@ -131,7 +131,7 @@ func TestOpenIPv6(t *testing.T) {
 	if err := CheckPrivileges(); err != nil {
 		t.Skipf("skipping, %v", err)
 	}
-	w := &Redirector{bypassPorts: []int{67, 68}, bypassCidrs: cidr.Strings(prefixes.Reserved()), ipv6: true}
+	w := &Redirector{bypassPorts: []int{67, 68}, bypassCidrs: cidr.Strings(reserved.Prefixes()), ipv6: true}
 	handle, bypass, err := w.open(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, defaultPriority)
 	if err != nil {
 		t.Fatalf("open: %v", err)

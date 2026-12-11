@@ -8,9 +8,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/wzshiming/netflow/prefixes"
 	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
+	"github.com/wzshiming/tproxy/internal/reserved"
 )
 
 // fakePfctl puts a pfctl in the PATH that loads nothing and writes what it is given, arguments and rulesets, to the file it returns.
@@ -49,7 +49,7 @@ func TestFollowRoute(t *testing.T) {
 	}
 	t.Cleanup(func() { defaultInterface = old })
 
-	pf := &Redirector{f: ipv4, bypassCidrs: cidr.Strings(prefixes.Reserved()), eni: "en0"}
+	pf := &Redirector{f: ipv4, bypassCidrs: cidr.Strings(reserved.Prefixes()), eni: "en0"}
 	if err := pf.Redirect(spec.Ports{TCP: 1080}); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
