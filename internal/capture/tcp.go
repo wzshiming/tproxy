@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"sync"
 	"time"
 
 	"github.com/wzshiming/netflow"
 	"github.com/wzshiming/netflow/capture"
+	"github.com/wzshiming/netflow/flowlog"
 )
 
 // TCP turns the connections redirected to a listener into "tcp" flows.
@@ -25,7 +25,7 @@ type TCP struct {
 	AnswerTimeout time.Duration
 
 	// Logger reports the connections that could not be captured, it may be nil.
-	Logger *log.Logger
+	Logger flowlog.Logger
 }
 
 // Serve captures the connections received on ln until the context is done, it returns nil then, and the error that closed the listener otherwise. It returns once the handler is done with every flow, and ctx ends theirs.

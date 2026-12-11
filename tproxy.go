@@ -8,12 +8,12 @@ package tproxy
 import (
 	"context"
 	"errors"
-	"log"
 	"net/netip"
 	"slices"
 	"time"
 
 	"github.com/wzshiming/netflow"
+	"github.com/wzshiming/netflow/flowlog"
 	"github.com/wzshiming/netflow/prefixes"
 	"github.com/wzshiming/tproxy/internal/engine"
 	"github.com/wzshiming/tproxy/internal/redirect"
@@ -107,8 +107,8 @@ type Options struct {
 	MaxUDPSessions int
 	// SessionQueueLen is how many datagrams a UDP session holds for its handler; a datagram arriving at a full queue is dropped. 0 means 128.
 	SessionQueueLen int
-	// Logger reports what happens; nil reports nothing.
-	Logger *log.Logger
+	// Logger reports what happens; a *log.Logger is one, and nil, a nil *log.Logger included, reports nothing.
+	Logger flowlog.Logger
 }
 
 // Serve hands each TCP connection and UDP session c captures to handler until ctx ends or a capture of c stops, as when c is closed under it, and always closes c, removing its rules.
