@@ -1,0 +1,80 @@
+package divert
+
+import (
+	"encoding/binary"
+	"syscall"
+)
+
+// ipv6HeaderLen is the length of the fixed IPv6 header.
+const ipv6HeaderLen = 40
+
+// transport finds the TCP or UDP header of a packet of the family, IPv6 or IPv4, and its addresses, of 4 or 16 bytes. ok is false for a packet of another family or another protocol, or one too short for the 8 bytes of a UDP header, whose ports the TCP one starts with as well. Only a TCP or UDP header right behind the IPv6 header is found, a packet with extension headers is of another protocol.
+func transport(packet []byte, ipv6 bool) (proto uint8, src, dst, header []byte, ok bool) {
+	switch {
+	case !ipv6 && len(packet) >= 20 && packet[0]>>4 == 4:
+		headerLen := int(packet[0]&0x0f) * 4
+		if headerLen < 20 || len(packet) < headerLen+8 {
+			return 0, nil, nil, nil, false
+		}
+		proto, src, dst, header = packet[9], packet[12:16], packet[16:20], packet[headerLen:]
+	case ipv6 && len(packet) >= ipv6HeaderLen+8 && packet[0]>>4 == 6:
+		proto, src, dst, header = packet[6], packet[8:24], packet[24:40], packet[ipv6HeaderLen:]
+	default:
+		return 0, nil, nil, nil, false
+	}
+	if proto != syscall.IPPROTO_TCP && proto != syscall.IPPROTO_UDP {
+		return 0, nil, nil, nil, false
+	}
+	return proto, src, dst, header, true
+}
+
+// packetLen returns the length of the IP packet b starts with, as its header tells, 0 when b does not hold all of it.
+func packetLen(b []byte) int {
+	var n int
+	switch {
+	case len(b) >= 20 && b[0]>>4 == 4:
+		n = int(binary.BigEndian.Uint16(b[2:4]))
+	case len(b) >= ipv6HeaderLen && b[0]>>4 == 6:
+		n = ipv6HeaderLen + int(binary.BigEndian.Uint16(b[4:6]))
+	}
+	if n == 0 || n > len(b) {
+		return 0
+	}
+	return n
+}
+
+// checksumOffset is where the checksum of a TCP or UDP header is.
+func checksumOffset(proto uint8) int {
+	if proto == syscall.IPPROTO_TCP {
+		return 16
+	}
+	return 6
+}
+
+// adjustChecksum returns the Internet checksum sum once a 16-bit word of what it covers changed from old to new, RFC 1624 equation 3.
+func adjustChecksum(sum, old, new uint16) uint16 {
+	s := uint32(^sum) + uint32(^old) + uint32(new)
+	s = s&0xffff + s>>16
+	s = s&0xffff + s>>16
+	return ^uint16(s)
+}
+
+// adjustPorts updates the checksum of the TCP or UDP header for the ports it starts with, which were the ports of old. The checksum covers the addresses of the IP header as well, a pseudo header: their swap leaves it as it was, the sum of words is the same in any order, and so it leaves the checksum of the IPv4 header. A UDP checksum of 0 tells that an IPv4 datagram has none, it stays so.
+func adjustPorts(proto uint8, header []byte, old [4]byte) {
+	at := checksumOffset(proto)
+	if len(header) < at+2 {
+		return
+	}
+	sum := binary.BigEndian.Uint16(header[at:])
+	if proto == syscall.IPPROTO_UDP && sum == 0 {
+		return
+	}
+	for i := 0; i < 4; i += 2 {
+		sum = adjustChecksum(sum, binary.BigEndian.Uint16(old[i:]), binary.BigEndian.Uint16(header[i:]))
+	}
+	// 0 is no checksum for UDP, the same sum is written 0xffff.
+	if proto == syscall.IPPROTO_UDP && sum == 0 {
+		sum = 0xffff
+	}
+	binary.BigEndian.PutUint16(header[at:], sum)
+}

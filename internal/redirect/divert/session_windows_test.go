@@ -3,6 +3,7 @@ package divert
 import (
 	"bytes"
 	"encoding/binary"
+	"math/rand/v2"
 	"syscall"
 	"testing"
 	"time"
@@ -448,4 +449,63 @@ func udp6Packet(src, dst [16]byte, srcPort, dstPort uint16) []byte {
 	binary.BigEndian.PutUint16(packet[40:42], srcPort)
 	binary.BigEndian.PutUint16(packet[42:44], dstPort)
 	return packet
+}
+
+// TestHandlePacketChecksums checks that a reflected packet leaves with a checksum the stack accepts: adjusted for the new ports where the captured one was valid, computed from scratch where the network adapter was to compute it.
+func TestHandlePacketChecksums(t *testing.T) {
+	r := rand.New(rand.NewPCG(5, 6))
+	for _, test := range []struct {
+		name  string
+		proto uint8
+		ipv6  bool
+		valid bool
+	}{
+		{"TCP", syscall.IPPROTO_TCP, false, true},
+		{"TCP left to the adapter", syscall.IPPROTO_TCP, false, false},
+		{"UDP", syscall.IPPROTO_UDP, false, true},
+		{"UDP left to the adapter", syscall.IPPROTO_UDP, false, false},
+		{"TCP over IPv6", syscall.IPPROTO_TCP, true, true},
+		{"UDP over IPv6", syscall.IPPROTO_UDP, true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			defer redirected.reset()
+			session := &divertSession{snetPort: 1080, udpPort: 1053, ipv6: test.ipv6}
+			packet := randomPacket(r, test.proto, test.ipv6)
+			_, _, _, header, _ := transport(packet, test.ipv6)
+			binary.BigEndian.PutUint16(header[0:2], 50000)
+			binary.BigEndian.PutUint16(header[2:4], 443)
+			if test.proto == syscall.IPPROTO_TCP {
+				header[13] = tcpSYN
+			}
+			if test.ipv6 {
+				packet[8], packet[24] = 0x20, 0x26
+			} else {
+				copy(packet[12:16], testLocal[:])
+				copy(packet[16:20], testRemote[:])
+			}
+			sum := fullChecksum(packet, test.ipv6)
+			if !test.valid {
+				// What the adapter is to compute is not there yet.
+				sum ^= 0x5a5a
+			}
+			binary.BigEndian.PutUint16(header[checksumOffset(test.proto):], sum)
+
+			addr := new(windivert.Address)
+			addr.SetOutbound(true)
+			addr.SetIPChecksum(test.valid)
+			addr.SetTCPChecksum(test.valid && test.proto == syscall.IPPROTO_TCP)
+			addr.SetUDPChecksum(test.valid && test.proto == syscall.IPPROTO_UDP)
+			if !session.handlePacket(packet, addr, time.Now()) {
+				t.Fatal("the packet of a client was not sent on")
+			}
+			if addr.Outbound() {
+				t.Fatal("the packet of a client was not reflected")
+			}
+			got := binary.BigEndian.Uint16(header[checksumOffset(test.proto):])
+			want := fullChecksum(packet, test.ipv6)
+			if got != want && !(got == 0xffff && want == 0) && !(got == 0 && want == 0xffff) {
+				t.Fatalf("the checksum is %#04x, want %#04x", got, want)
+			}
+		})
+	}
 }

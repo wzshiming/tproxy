@@ -8,6 +8,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/windivert"
@@ -56,14 +57,20 @@ func (s *divertSession) closeHandle() {
 	_ = s.handle.Close()
 }
 
+// batchSize is how many packets the loop receives at once: every receive is a trip into the driver. The driver hands over what is queued, a packet never waits for the batch to fill.
+const batchSize = 32
+
+// addressSize is the size of the address of a packet, in which RecvEx tells how many it received.
+const addressSize = uint32(unsafe.Sizeof(windivert.Address{}))
+
 func (s *divertSession) serve() {
 	defer s.wg.Done()
 
-	packet := make([]byte, windivert.MTUMax)
-	addr := new(windivert.Address)
+	packets := make([]byte, batchSize*windivert.MTUMax)
+	addrs := make([]windivert.Address, batchSize)
 	for {
-		n, err := s.handle.Recv(packet, addr)
-		if err != nil {
+		var recvLen, addrLen uint32
+		if err := s.handle.RecvEx(packets, &recvLen, 0, addrs, &addrLen, nil); err != nil {
 			if errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) {
 				continue
 			}
@@ -72,16 +79,48 @@ func (s *divertSession) serve() {
 			return
 		}
 
-		switch s.rewrite(packet[:n], addr, time.Now()) {
-		case actionDrop:
-			continue
-		case actionReflect:
-			if err := windivert.HelperCalcChecksums(packet[:n], addr, 0); err != nil {
-				continue
+		// The packets of a batch follow each other, where one ends its header tells.
+		now := time.Now()
+		rest := packets[:min(int(recvLen), len(packets))]
+		for i := range min(int(addrLen/addressSize), len(addrs)) {
+			n := packetLen(rest)
+			if n == 0 {
+				break
+			}
+			packet := rest[:n]
+			rest = rest[n:]
+			if s.handlePacket(packet, &addrs[i], now) {
+				_, _ = s.handle.Send(packet, &addrs[i])
 			}
 		}
-		_, _ = s.handle.Send(packet[:n], addr)
 	}
+}
+
+// handlePacket rewrites a captured packet and reports whether it is to be sent on.
+func (s *divertSession) handlePacket(packet []byte, addr *windivert.Address, now time.Time) bool {
+	proto, _, _, header, ok := transport(packet, s.ipv6)
+	var ports [4]byte
+	if ok {
+		copy(ports[:], header[:4])
+	}
+	switch s.rewrite(packet, addr, now) {
+	case actionDrop:
+		return false
+	case actionReflect:
+		// The checksums of an outbound packet may be left to the network adapter, the address tells whether they were computed. Only those that were can be adjusted for the new ports.
+		valid := s.ipv6 || addr.IPChecksum()
+		if proto == syscall.IPPROTO_TCP {
+			valid = valid && addr.TCPChecksum()
+		} else {
+			valid = valid && addr.UDPChecksum()
+		}
+		if ok && valid {
+			adjustPorts(proto, header, ports)
+		} else if err := windivert.HelperCalcChecksums(packet, addr, 0); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 type action int
@@ -97,23 +136,8 @@ const (
 
 // rewrite decides what happens to a captured packet. A packet of a flow a client of this machine opened is reflected: its addresses are swapped and one of its ports is replaced, so it arrives at the proxy, or back at the client, with the addresses both ends expect. Everything else the filter let through is left the way it is, see flowTable.
 func (s *divertSession) rewrite(packet []byte, addr *windivert.Address, now time.Time) action {
-	var proto uint8
-	var src, dst, header []byte
-	switch {
-	case !s.ipv6 && len(packet) >= 20 && packet[0]>>4 == 4:
-		headerLen := int(packet[0]&0x0f) * 4
-		if headerLen < 20 || len(packet) < headerLen+8 {
-			return actionPass
-		}
-		proto = packet[9]
-		src, dst = packet[12:16], packet[16:20]
-		header = packet[headerLen:]
-	case s.ipv6 && len(packet) >= ipv6HeaderLen+8 && packet[0]>>4 == 6:
-		// Only a TCP or UDP header right behind the IPv6 header is looked at, a packet with extension headers goes its way.
-		proto = packet[6]
-		src, dst = packet[8:24], packet[24:40]
-		header = packet[ipv6HeaderLen:]
-	default:
+	proto, src, dst, header, ok := transport(packet, s.ipv6)
+	if !ok {
 		return actionPass
 	}
 
@@ -127,9 +151,6 @@ func (s *divertSession) rewrite(packet []byte, addr *windivert.Address, now time
 			return actionPass
 		}
 		flags = header[13]
-	case syscall.IPPROTO_UDP:
-	default:
-		return actionPass
 	}
 
 	if !addr.Outbound() {
@@ -182,9 +203,6 @@ func (s *divertSession) rewrite(packet []byte, addr *windivert.Address, now time
 	binary.BigEndian.PutUint16(header[2:4], localPort)
 	return actionReflect
 }
-
-// ipv6HeaderLen is the length of the fixed IPv6 header.
-const ipv6HeaderLen = 40
 
 // bypassed reports whether the address, of 4 or 16 bytes, is in one of the networks the loop has to leave alone itself.
 func (s *divertSession) bypassed(addr []byte) bool {
