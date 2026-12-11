@@ -68,7 +68,7 @@ err = tproxy.Serve(ctx, c, flowlog.Handler(m, nil), tproxy.Options{})
 - The sockets a handler opens must stay out of the capture: open them with `bypass.NewDialer()` and `bypass.NewListenConfig()`.
 - `tproxy.DefaultConfig()` leaves the reserved ranges and the UDP ports of the local network alone; a zero `tproxy.Config` bypasses nothing, its `Bypass` and `UDPBypassPorts` are all that is left alone.
 - `tproxy.Open` installs the rules a `tproxy.Config` describes and returns a `*tproxy.Capture`; `tproxy.Serve` serves it: it always closes it, removing the rules, waits for every handler, and returns `ctx.Err()` once `ctx` ends. A nil handler refuses every flow.
-- One `Capture` is open at a time; `Capture.Close` removes its rules without `Serve`.
+- One `Capture` is open at a time on the machine: while one is, `tproxy.Open` and `tproxy.Clean` fail with `tproxy.ErrInUse`, in this process or in another. `Capture.Close` removes its rules without `Serve`.
 - The IPv6 traffic has rules and sockets of its own, on `::1` (every address on Windows); where it cannot be captured only the IPv4 traffic is. `tproxy -clean` removes the rules of both families.
 
 ## Limitations

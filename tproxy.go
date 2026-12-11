@@ -16,6 +16,7 @@ import (
 	"github.com/wzshiming/tproxy/flow"
 	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/engine"
+	"github.com/wzshiming/tproxy/internal/instance"
 	"github.com/wzshiming/tproxy/internal/redirect"
 )
 
@@ -32,6 +33,9 @@ const DefaultBackend = redirect.DefaultBackend
 
 // ErrUnsupported reports a machine that cannot redirect what was asked, such as the UDP traffic on a Linux kernel without nf_conntrack_netlink.
 var ErrUnsupported = errors.ErrUnsupported
+
+// ErrInUse reports that a Capture of the machine is open, in this process or in another: Open and Clean fail with it then.
+var ErrInUse = instance.ErrInUse
 
 // Config describes the capture to open.
 //
@@ -80,7 +84,7 @@ type Capture struct {
 }
 
 // Open redirects the traffic of the machine that cfg describes to a listener and sockets of its own, which wait for Serve to serve their flows.
-// A machine has one set of rules, so Open fails while another Capture is open.
+// A machine has one set of rules, so Open fails with an error that wraps ErrInUse while another Capture is open, in this process or in another.
 // Close, or Serve, removes the rules; those of a process that died without either are removed by Clean, or by the next Open.
 func Open(ctx context.Context, cfg Config) (*Capture, error) {
 	c, err := engine.Open(ctx, engine.Config(cfg))
@@ -96,6 +100,7 @@ func (c *Capture) Close() error {
 }
 
 // Clean removes the rules left over by a run of cfg.Backend that did not shut down cleanly.
+// While a Capture is open, in this process or in another, the rules are not leftovers: Clean fails with an error that wraps ErrInUse and leaves them alone.
 func Clean(cfg Config) error {
 	return engine.Clean(engine.Config(cfg))
 }

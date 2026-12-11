@@ -822,7 +822,7 @@ func TestE2EServeClosed(t *testing.T) {
 	requireSystemRestored(t)
 }
 
-// TestE2EOpenTwice checks that a second Capture cannot open while one is, and that the first one keeps the machine's traffic.
+// TestE2EOpenTwice checks that a second Capture cannot open while one is, that Clean leaves the rules of the first one alone, as they are not the leftovers of a run that died, and that the first one keeps the machine's traffic.
 func TestE2EOpenTwice(t *testing.T) {
 	requirePrivileges(t)
 
@@ -831,9 +831,15 @@ func TestE2EOpenTwice(t *testing.T) {
 	if c, err := (testOptions{Bypass: bypassAllExcept(t, testDestination)}).open(context.Background()); err == nil {
 		c.Close()
 		t.Fatal("a second Capture opened while the first one is open")
+	} else if !errors.Is(err, tproxy.ErrInUse) {
+		t.Fatalf("a second Open returned %v, want ErrInUse", err)
 	} else {
 		t.Logf("Open: %v", err)
 	}
+	if err := tproxy.Clean(tproxy.Config{}); !errors.Is(err, tproxy.ErrInUse) {
+		t.Fatalf("Clean returned %v while a Capture is open, want ErrInUse", err)
+	}
+	requireRedirectionInstalled(t)
 	roundTrip(t, dialDestination(t, testDestinationAddr), []byte("hello-first"))
 	expectDestination(t, fwd.destinations, testDestinationAddr)
 }

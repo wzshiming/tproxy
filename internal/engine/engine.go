@@ -16,6 +16,7 @@ import (
 
 	"github.com/wzshiming/tproxy/flow"
 	"github.com/wzshiming/tproxy/internal/capture"
+	"github.com/wzshiming/tproxy/internal/instance"
 	"github.com/wzshiming/tproxy/internal/redirect"
 )
 
@@ -53,6 +54,9 @@ type Capture struct {
 	// v4 captures the IPv4 traffic and v6 the IPv6 traffic, v6 is nil where the machine or the backend has no IPv6.
 	v4, v6 *familyCapture
 
+	// lock keeps the captures of other processes away until c is closed.
+	lock *instance.Lock
+
 	served    atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
@@ -70,13 +74,23 @@ type familyCapture struct {
 }
 
 // Open redirects the traffic of the machine that cfg describes to a listener and sockets of its own, which wait for Serve to serve their flows.
-// A machine has one set of rules, so Open fails while another Capture is open.
+// A machine has one set of rules, so Open fails with an error that wraps instance.ErrInUse while another Capture is open, in this process or in another.
 // Close, or Serve, removes the rules; those of a process that died without either are removed by Clean, or by the next Open.
 func Open(ctx context.Context, cfg Config) (*Capture, error) {
 	if err := redirect.CheckPrivileges(); err != nil {
 		return nil, fmt.Errorf("tproxy: %w", err)
 	}
-	return open(ctx, cfg)
+	lock, err := instance.Acquire()
+	if err != nil {
+		return nil, fmt.Errorf("tproxy: %w", err)
+	}
+	c, err := open(ctx, cfg)
+	if err != nil {
+		lock.Release()
+		return nil, err
+	}
+	c.lock = lock
+	return c, nil
 }
 
 // open is Open without the check of the privileges, which tests of fake rules do not need.
@@ -179,6 +193,8 @@ func (c *Capture) Close() error {
 			errs = append(errs, machine.remove(f.rules))
 			f.closeSockets()
 		}
+		// Rules that could not be removed are leftovers for the next capture to remove, which it can only open without the lock.
+		c.lock.Release()
 		c.closeErr = errors.Join(errs...)
 	})
 	return c.closeErr
@@ -206,11 +222,16 @@ func (f *familyCapture) closeSockets() {
 	}
 }
 
-// Clean removes the rules left over by a run of cfg.Backend that did not shut down cleanly.
+// Clean removes the rules left over by a run of cfg.Backend that did not shut down cleanly. While a Capture is open the rules are not leftovers, and it fails with an error that wraps instance.ErrInUse.
 func Clean(cfg Config) error {
 	if err := redirect.CheckPrivileges(); err != nil {
 		return fmt.Errorf("tproxy: %w", err)
 	}
+	lock, err := instance.Acquire()
+	if err != nil {
+		return fmt.Errorf("tproxy: %w", err)
+	}
+	defer lock.Release()
 	if err := redirect.Clean(cfg.Backend, cfg.bypassRoutes()); err != nil {
 		return fmt.Errorf("tproxy: %w", err)
 	}
