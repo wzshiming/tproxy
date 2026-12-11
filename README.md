@@ -38,7 +38,9 @@ sudo tproxy -clean                          # remove rules left by a killed run
 | Side | Flags |
 | --- | --- |
 | Capture | `-backend`, `-listen`, `-udp`, `-bypass`, `-udp-bypass-port`, `-answer-timeout`, `-max-udp-sessions`, `-clean` |
-| Handlers | `-dns`, `-dns-idle`, `-dns-cache-size`, `-dns-stale`, `-dns-failed-for`, `-tcp-half-close-idle`, `-udp-idle` |
+| Handlers | `-dns`, `-dns-idle`, `-dns-cache-size`, `-dns-stale`, `-dns-failed-for`, `-tcp-half-close-idle`, `-udp-idle`, `-ready-port` |
+
+Once the traffic is captured, `curl http://192.0.0.8/` (or `http://[2001:2::8]/`) answers `ready`: the page is served by tproxy itself, at port 80 or that of `-ready-port` (`0` serves none), so a client reaches it only through the capture. An address that `-bypass` leaves to the system has no page.
 
 `tproxy -h` describes each flag and its default.
 

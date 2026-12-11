@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+
+	"github.com/wzshiming/tproxy"
 )
 
 // TestPrefixes checks that the first -bypass replaces the default list and the next ones add to it, an address standing for itself alone.
@@ -55,5 +57,30 @@ func TestPorts(t *testing.T) {
 	// The flag package asks a zero value for its default.
 	if (&ports{}).String() != "" || (&prefixes{}).String() != "" {
 		t.Error("a zero value has a list")
+	}
+}
+
+// TestReadyAddrs checks that the ready page leaves out an address that -bypass leaves to the system, as a connection to it never reaches the handler, and that the defaults bypass neither.
+func TestReadyAddrs(t *testing.T) {
+	if got := readyAddrs(tproxy.DefaultConfig().Bypass); !slices.Equal(got, defaultReadyAddrs) {
+		t.Errorf("readyAddrs of the default bypass = %v, want %v", got, defaultReadyAddrs)
+	}
+	got := readyAddrs([]netip.Prefix{netip.MustParsePrefix("192.0.0.0/24")})
+	if want := []netip.Addr{netip.MustParseAddr("2001:2::8")}; !slices.Equal(got, want) {
+		t.Errorf("readyAddrs = %v, want %v", got, want)
+	}
+	for _, c := range []struct {
+		addr string
+		port uint16
+		want string
+	}{
+		{"192.0.0.8", 80, "192.0.0.8"},
+		{"2001:2::8", 80, "[2001:2::8]"},
+		{"192.0.0.8", 8080, "192.0.0.8:8080"},
+		{"2001:2::8", 8080, "[2001:2::8]:8080"},
+	} {
+		if got := readyHost(netip.MustParseAddr(c.addr), c.port); got != c.want {
+			t.Errorf("readyHost(%s, %d) = %q, want %q", c.addr, c.port, got, c.want)
+		}
 	}
 }
