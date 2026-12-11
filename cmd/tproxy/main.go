@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -23,6 +24,20 @@ import (
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/bypass"
 )
+
+// newPortList returns a list of ports.
+func newPortList(defaults []int) *list[int] {
+	return &list[int]{defaults: slices.Clone(defaults), parse: parsePort}
+}
+
+// parsePort parses a port of -udp-bypass-port.
+func parsePort(s string) (int, error) {
+	n, err := strconv.ParseUint(s, 10, 16)
+	if err != nil || n == 0 {
+		return 0, fmt.Errorf("port %q is not a number from 1 to 65535", s)
+	}
+	return int(n), nil
+}
 
 // settings are what the flags set.
 type settings struct {
