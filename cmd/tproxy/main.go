@@ -139,7 +139,7 @@ func parseFlags(args []string) settings {
 
 func run(ctx context.Context, s settings) error {
 	if s.clean {
-		if err := tproxy.Clean(s.tproxy); err != nil {
+		if err := tproxy.Clean(ctx, s.tproxy); err != nil {
 			return err
 		}
 		log.Printf("the rules have been removed")
