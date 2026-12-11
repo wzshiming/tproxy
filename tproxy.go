@@ -39,25 +39,25 @@ var ErrUnsupported = errors.ErrUnsupported
 // Only the IPv4 traffic is captured on a machine without IPv6, and where the backend cannot redirect the IPv6 traffic, as the iptables backend without ip6tables. Serve logs it.
 type Config struct {
 	// Backend is the redirect backend that captures the traffic, one of Backends; empty is DefaultBackend.
-	Backend string
+	Backend string `json:"backend,omitempty"`
 	// Listen is the address the listener and the UDP socket of the capture are opened on; empty is ListenAddr.
 	// The redirected traffic has to reach it: it is the host of ListenAddr with a port of the caller, or every address on Unix without UDP.
-	Listen string
+	Listen string `json:"listen,omitempty"`
 	// UDP captures the UDP traffic as well.
-	UDP bool
+	UDP bool `json:"udp,omitempty"`
 	// DNS captures the DNS queries, the UDP datagrams to port 53, even when the rest of the UDP traffic is not; it is unused with UDP, which captures them anyway.
 	// They are served as "udp" flows to port 53, which a netflow.ServeMux serves with the pattern ":53".
 	// Where the backend cannot tell the server a query was sent to, on a Linux kernel without nf_conntrack_netlink, the target of its flow is 0.0.0.0:53, or [::]:53 for an IPv6 query, and the handler answers it from a server of its own.
-	DNS bool
+	DNS bool `json:"dns,omitempty"`
 	// Bypass lists the destinations never redirected; empty redirects every destination.
 	// DefaultConfig sets it to the reserved ranges of prefixes.Reserved, such as 10.0.0.0/8, 127.0.0.0/8, 192.168.0.0/16, fc00::/7 and fe80::/10.
 	// The NAT64 prefix 64:ff9b::/96 is not among them: an IPv6-only network reaches the IPv4 Internet through it.
-	Bypass []netip.Prefix
+	Bypass []netip.Prefix `json:"bypass,omitempty"`
 	// Include lists the destinations within Bypass that are redirected all the same; it adds nothing to what an empty Bypass redirects already.
-	Include []netip.Prefix
+	Include []netip.Prefix `json:"include,omitempty"`
 	// UDPBypassPorts are the UDP ports never redirected; empty redirects every port.
 	// DefaultConfig sets them to 67, 68, 137, 138, 1900 and 5353, the DHCP, NetBIOS, SSDP and mDNS traffic of the local network.
-	UDPBypassPorts []int
+	UDPBypassPorts []int `json:"udp_bypass_ports,omitempty"`
 }
 
 // DefaultConfig returns the Config of the default capture: TCP only, through DefaultBackend, leaving the reserved ranges and the UDP ports of the local network alone.
@@ -94,7 +94,11 @@ func (c *Capture) Close() error {
 }
 
 // Clean removes the rules left over by a run of cfg.Backend that did not shut down cleanly.
-func Clean(cfg Config) error {
+// A ctx that ended already stops it before it starts; once started, it removes every rule it finds, as stopping midway would leave some behind.
+func Clean(ctx context.Context, cfg Config) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return engine.Clean(engine.Config(cfg))
 }
 
