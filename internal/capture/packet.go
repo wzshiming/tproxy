@@ -54,7 +54,7 @@ type Packet struct {
 
 	// flowCheck replaces defaultFlowCheck in a test.
 	flowCheck time.Duration
-	// placeFor replaces flowCheck as how long what Flow told stands, in a test whose Flow tells another flow for the same address, which no packet filter does.
+	// placeFor replaces flowCheck as how long what Flow told stands, in a test whose Flow tells another flow for the same address, which no packet filter does. A negative one asks Flow about every datagram: two readings of the clock can be the same, on Windows, so no positive one does.
 	placeFor time.Duration
 
 	// placed are the flows Flow told for the addresses datagrams came from, and when; Serve alone uses them.
@@ -200,7 +200,7 @@ func (p *Packet) place(from netip.AddrPort, placed placement) {
 
 // placedFor is how long what Flow told stands, see flow.
 func (p *Packet) placedFor() time.Duration {
-	if p.placeFor > 0 {
+	if p.placeFor != 0 {
 		return p.placeFor
 	}
 	return p.check()

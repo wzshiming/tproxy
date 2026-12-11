@@ -23,7 +23,7 @@ type PacketServer struct {
 	Flow         func(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error)
 	IdleTimeout  time.Duration
 	flowCheck    time.Duration
-	// placeFor is how long what Flow told stands: a Flow that tells the same client another destination every time needs it short.
+	// placeFor is how long what Flow told stands: a Flow that tells the same client another destination every time needs it negative, see Packet.placeFor.
 	placeFor time.Duration
 }
 
@@ -129,7 +129,7 @@ func TestPacketServer(t *testing.T) {
 	var mut sync.Mutex
 	next := 0
 	server := &PacketServer{
-		placeFor: time.Nanosecond,
+		placeFor: -1,
 		Flow: func(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error) {
 			mut.Lock()
 			defer mut.Unlock()
@@ -619,7 +619,7 @@ func TestPacketServerListen(t *testing.T) {
 	echo := startEcho(t, "echo:")
 
 	var to destinations
-	server := &PacketServer{Flow: to.flow, placeFor: time.Nanosecond}
+	server := &PacketServer{Flow: to.flow, placeFor: -1}
 	relay, listen := startListenServer(t, server)
 	client := newClient(t)
 
@@ -679,7 +679,7 @@ func TestPacketServerListenUnsolicited(t *testing.T) {
 	stranger := newClient(t)
 
 	var to destinations
-	server := &PacketServer{Flow: to.flow, placeFor: time.Nanosecond}
+	server := &PacketServer{Flow: to.flow, placeFor: -1}
 	relay, listen := startListenServer(t, server)
 	client := newClient(t)
 
@@ -759,7 +759,7 @@ func TestPacketServerListenLostFlow(t *testing.T) {
 	lateAddr := late.LocalAddr().(*net.UDPAddr)
 
 	var to destinations
-	server := &PacketServer{Flow: to.flow, flowCheck: 20 * time.Millisecond, placeFor: time.Nanosecond}
+	server := &PacketServer{Flow: to.flow, flowCheck: 20 * time.Millisecond, placeFor: -1}
 	relay, listen := startListenServer(t, server)
 	client := newClient(t)
 
