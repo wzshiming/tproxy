@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -38,12 +37,10 @@ type testLaunch struct {
 
 // testChild has runElevated launch, in place of a process behind a prompt, a child in this process that runs child with the connection to its parent and its flags,
 // and exits with what child returns; a child that fails to connect exits 2, as main does. It returns the launches.
-// The child connects over network, "unix" or "tcp".
-func testChild(t *testing.T, network string, child func(ctx context.Context, parent net.Conn, flags []string) error) <-chan testLaunch {
+func testChild(t *testing.T, child func(ctx context.Context, parent net.Conn, flags []string) error) <-chan testLaunch {
 	t.Helper()
-	prevLaunch, prevNetwork := launch, childNetwork
-	t.Cleanup(func() { launch, childNetwork = prevLaunch, prevNetwork })
-	childNetwork = network
+	prevLaunch := launch
+	t.Cleanup(func() { launch = prevLaunch })
 	launches := make(chan testLaunch, 4)
 	launch = func(ctx context.Context, exe string, args []string) (elevate.Proc, error) {
 		launches <- testLaunch{ctx, exe, args}
@@ -106,56 +103,41 @@ func untilParentCloses(_ context.Context, parent net.Conn, _ []string) error {
 	return nil
 }
 
-// testNetworks are the networks a child connects back over that the tests cover: both where a Unix socket is the platform's, and the loopback port alone elsewhere.
-var testNetworks = func() []string {
-	if childNetwork == "unix" {
-		return []string{"unix", "tcp"}
-	}
-	return []string{childNetwork}
-}()
-
-// testNetwork is the network of the platform, for the tests that do not depend on it.
-var testNetwork = childNetwork
-
 func TestRunElevatedLaunchesItselfWithTheFlagsAndCopiesWhatTheChildSaysUntilCtxEnds(t *testing.T) {
-	for _, network := range testNetworks {
-		t.Run(network, func(t *testing.T) {
-			gotFlags := make(chan []string, 1)
-			launches := testChild(t, network, func(ctx context.Context, parent net.Conn, flags []string) error {
-				gotFlags <- flags
-				return untilParentCloses(ctx, parent, flags)
-			})
-			flags := []string{"-udp", "-bypass", "", "-dns=192.0.2.1:53"}
-			cancel, out, result := testRunElevated(t, flags...)
-			testWaitFor(t, out, "the traffic is captured\n")
-			select {
-			case err := <-result:
-				t.Fatalf("runElevated returned %v while its child runs and its ctx lasts", err)
-			case <-time.After(50 * time.Millisecond):
-			}
-			cancel()
-			if err := testResult(t, result); err != nil {
-				t.Errorf("runElevated = %v once its ctx ended and its child stopped, want nil", err)
-			}
-			if got, want := out.String(), "the traffic is captured\nthe rules have been removed\n"; got != want {
-				t.Errorf("runElevated copied %q from its child, want %q: what it says after it was told to stop too", got, want)
-			}
-			l := <-launches
-			self, _ := os.Executable()
-			self, _ = filepath.EvalSymlinks(self)
-			if l.exe != self || len(l.args) < 2 || l.args[0] != elevatedCommand {
-				t.Errorf("launched %q %q, want this executable %q as %s", l.exe, l.args, self, elevatedCommand)
-			}
-			if got := <-gotFlags; !slices.Equal(got, flags) {
-				t.Errorf("the child was given the flags %q, want %q", got, flags)
-			}
-		})
+	gotFlags := make(chan []string, 1)
+	launches := testChild(t, func(ctx context.Context, parent net.Conn, flags []string) error {
+		gotFlags <- flags
+		return untilParentCloses(ctx, parent, flags)
+	})
+	flags := []string{"-udp", "-bypass", "", "-dns=192.0.2.1:53"}
+	cancel, out, result := testRunElevated(t, flags...)
+	testWaitFor(t, out, "the traffic is captured\n")
+	select {
+	case err := <-result:
+		t.Fatalf("runElevated returned %v while its child runs and its ctx lasts", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	if err := testResult(t, result); err != nil {
+		t.Errorf("runElevated = %v once its ctx ended and its child stopped, want nil", err)
+	}
+	if got, want := out.String(), "the traffic is captured\nthe rules have been removed\n"; got != want {
+		t.Errorf("runElevated copied %q from its child, want %q: what it says after it was told to stop too", got, want)
+	}
+	l := <-launches
+	self, _ := os.Executable()
+	self, _ = filepath.EvalSymlinks(self)
+	if l.exe != self || len(l.args) < 2 || l.args[0] != elevatedCommand {
+		t.Errorf("launched %q %q, want this executable %q as %s", l.exe, l.args, self, elevatedCommand)
+	}
+	if got := <-gotFlags; !slices.Equal(got, flags) {
+		t.Errorf("the child was given the flags %q, want %q", got, flags)
 	}
 }
 
 func TestRunElevatedLetsTheChildOutliveCtxToRemoveItsRules(t *testing.T) {
 	stopped := make(chan error, 1)
-	testChild(t, testNetwork, func(ctx context.Context, parent net.Conn, _ []string) error {
+	testChild(t, func(ctx context.Context, parent net.Conn, _ []string) error {
 		fmt.Fprintln(parent, "up")
 		io.Copy(io.Discard, parent)
 		// The launch's ctx must still be live while the child removes its rules: a launcher kills its child once it ends.
@@ -175,7 +157,7 @@ func TestRunElevatedLetsTheChildOutliveCtxToRemoveItsRules(t *testing.T) {
 }
 
 func TestRunElevatedReturnsOnceAChildThatFinishedExits(t *testing.T) {
-	testChild(t, testNetwork, func(_ context.Context, parent net.Conn, _ []string) error {
+	testChild(t, func(_ context.Context, parent net.Conn, _ []string) error {
 		fmt.Fprintln(parent, "the rules have been removed")
 		return nil
 	})
@@ -189,7 +171,7 @@ func TestRunElevatedReturnsOnceAChildThatFinishedExits(t *testing.T) {
 }
 
 func TestRunElevatedExitsWithTheCodeOfAChildThatSaidWhyItFailed(t *testing.T) {
-	testChild(t, testNetwork, func(_ context.Context, parent net.Conn, _ []string) error {
+	testChild(t, func(_ context.Context, parent net.Conn, _ []string) error {
 		fmt.Fprintln(parent, "tproxy: no such backend")
 		return &elevate.ExitError{Code: 1}
 	})
@@ -280,38 +262,8 @@ func TestRunElevatedEndsThePromptWhenCtxEndsBeforeTheChildConnects(t *testing.T)
 	}
 }
 
-func TestRunElevatedTakesOnlyTheConnectionThatPresentsTheToken(t *testing.T) {
-	release := make(chan struct{})
-	launches := testChild(t, "tcp", func(ctx context.Context, parent net.Conn, flags []string) error {
-		<-release
-		return untilParentCloses(ctx, parent, flags)
-	})
-	cancel, out, result := testRunElevated(t)
-	l := <-launches
-	// Another process of the machine reaches the port, but does not know the token.
-	intruder, err := net.Dial("tcp", l.args[1])
-	if err != nil {
-		t.Fatalf("dial the parent at %q: %v", l.args[1], err)
-	}
-	defer intruder.Close()
-	fmt.Fprintf(intruder, "%s\nthe intruder speaks\n", strings.Repeat("0", len(l.args[2])))
-	intruder.SetReadDeadline(time.Now().Add(10 * time.Second))
-	if _, err := bufio.NewReader(intruder).ReadByte(); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Errorf("a connection with a wrong token read %v, want it closed by the parent", err)
-	}
-	close(release)
-	testWaitFor(t, out, "the traffic is captured\n")
-	cancel()
-	if err := testResult(t, result); err != nil {
-		t.Errorf("runElevated = %v, want nil", err)
-	}
-	if got := out.String(); strings.Contains(got, "intruder") {
-		t.Errorf("runElevated copied %q, want nothing of a connection without the token", got)
-	}
-}
-
 func TestRunElevatedRefusesAControlCharacterInAnArgument(t *testing.T) {
-	launches := testChild(t, testNetwork, untilParentCloses)
+	launches := testChild(t, untilParentCloses)
 	_, _, result := testRunElevated(t, "-listen=127.0.0.1:1\n-clean")
 	if err := testResult(t, result); err == nil || !strings.Contains(err.Error(), "control character") {
 		t.Errorf("runElevated = %v for an argument holding a newline, want it refused", err)
@@ -327,7 +279,7 @@ func TestRunElevatedGivesUpOnAChildThatDoesNotStop(t *testing.T) {
 	childExitTimeout = 100 * time.Millisecond
 	hang := make(chan struct{})
 	t.Cleanup(func() { close(hang) })
-	testChild(t, testNetwork, func(_ context.Context, parent net.Conn, _ []string) error {
+	testChild(t, func(_ context.Context, parent net.Conn, _ []string) error {
 		fmt.Fprintln(parent, "up")
 		<-hang
 		return nil
@@ -340,27 +292,14 @@ func TestRunElevatedGivesUpOnAChildThatDoesNotStop(t *testing.T) {
 	}
 }
 
+// TestDialParentRefusesArgumentsThatAreNotWhereAParentListens checks that the child names its own usage for arguments connect.Dial refuses, which elevate's tests cover over both networks.
 func TestDialParentRefusesArgumentsThatAreNotWhereAParentListens(t *testing.T) {
-	prev := childNetwork
-	t.Cleanup(func() { childNetwork = prev })
-	for _, tc := range []struct {
-		network string
-		args    []string
-	}{
-		{"unix", nil},
-		{"unix", []string{"relative/s"}},
-		{"unix", []string{"-clean"}},
-		{"tcp", nil},
-		{"tcp", []string{"127.0.0.1:1"}},
-		{"tcp", []string{"192.0.2.1:1", "token"}},
-		{"tcp", []string{"localhost:1", "token"}},
-	} {
-		childNetwork = tc.network
-		if conn, _, err := dialParent(tc.args); err == nil || !strings.Contains(err.Error(), "usage: "+elevatedCommand) {
+	for _, args := range [][]string{nil, {"relative/s"}, {"-clean"}, {"192.0.2.1:1", "token"}} {
+		if conn, _, err := dialParent(args); err == nil || !strings.Contains(err.Error(), "usage: "+elevatedCommand) {
 			if conn != nil {
 				conn.Close()
 			}
-			t.Errorf("dialParent(%q) over %s = %v, want the usage of %s", tc.args, tc.network, err, elevatedCommand)
+			t.Errorf("dialParent(%q) = %v, want the usage of %s", args, err, elevatedCommand)
 		}
 	}
 }
