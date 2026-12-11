@@ -1,4 +1,4 @@
-// Package capture is the left side of the proxy: it turns the connections and the datagrams the packet filter redirected to a local listener and socket into the flows of package flow, and serves every one with a flow.Handler, the right side.
+// Package capture is the left side of the proxy: it turns the connections and the datagrams the packet filter redirected to a local listener and socket into the flows of package netflow, and serves every one with a netflow.Handler, the right side.
 package capture
 
 import (
@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wzshiming/tproxy/flow"
+	"github.com/wzshiming/netflow"
 )
 
 const (
@@ -28,7 +28,7 @@ var (
 
 // flows runs the handler on the flows of one capture, and waits for them.
 type flows struct {
-	handler flow.Handler
+	handler netflow.Handler
 	running sync.WaitGroup
 }
 
@@ -50,7 +50,7 @@ func (g *flows) serve(ctx context.Context, f *capturedFlow, answerTimeout time.D
 // wait returns once every flow has ended.
 func (g *flows) wait() { g.running.Wait() }
 
-// capturedFlow is a flow.Flow whose protocol supplies accept and reject, each called at most once.
+// capturedFlow is a netflow.Flow whose protocol supplies accept and reject, each called at most once.
 type capturedFlow struct {
 	network        string
 	target, client netip.AddrPort
@@ -62,7 +62,7 @@ type capturedFlow struct {
 	conn     net.Conn
 }
 
-var _ flow.Flow = (*capturedFlow)(nil)
+var _ netflow.Flow = (*capturedFlow)(nil)
 
 func (f *capturedFlow) Network() string        { return f.network }
 func (f *capturedFlow) Target() netip.AddrPort { return f.target }

@@ -9,65 +9,99 @@ import (
 	"github.com/wzshiming/tproxy"
 )
 
-// TestPrefixes checks that the first -bypass replaces the default list and the next ones add to it, an address standing for itself alone.
-func TestPrefixes(t *testing.T) {
-	list := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
-	fs := flag.NewFlagSet("tproxy", flag.ContinueOnError)
-	fs.Var(&prefixes{list: &list}, "bypass", "")
-	if err := fs.Parse([]string{"-bypass", "192.0.2.0/24", "-bypass", "198.51.100.7", "-bypass", "2001:db8::1"}); err != nil {
-		t.Fatal(err)
+func testPrefixes(s ...string) []netip.Prefix {
+	prefixes := make([]netip.Prefix, len(s))
+	for i, p := range s {
+		prefixes[i] = netip.MustParsePrefix(p)
 	}
-	want := []netip.Prefix{
-		netip.MustParsePrefix("192.0.2.0/24"),
-		netip.MustParsePrefix("198.51.100.7/32"),
-		netip.MustParsePrefix("2001:db8::1/128"),
+	return prefixes
+}
+
+func TestPrefixListDefaultsUntilAFlagSetsIt(t *testing.T) {
+	defaults := testPrefixes("127.0.0.0/8", "::1/128")
+	for _, tc := range []struct {
+		name   string
+		values []string
+		want   string
+	}{
+		{"unset keeps the defaults", nil, "127.0.0.0/8,::1/128"},
+		{"a value replaces them", []string{"10.0.0.0/8"}, "10.0.0.0/8"},
+		{"a second value adds to the first", []string{"192.0.2.0/24", "198.51.100.0/24"}, "192.0.2.0/24,198.51.100.0/24"},
+		{"an address stands for itself alone", []string{"198.51.100.7", "2001:db8::1"}, "198.51.100.7/32,2001:db8::1/128"},
+		{"default adds them to others", []string{"default", "10.0.0.0/8"}, "127.0.0.0/8,::1/128,10.0.0.0/8"},
+		{"a comma-separated list", []string{"10.0.0.0/8, fd00::/8,default"}, "10.0.0.0/8,fd00::/8,127.0.0.0/8,::1/128"},
+		{"an empty value alone leaves none", []string{""}, ""},
+		{"an empty value adds nothing", []string{"", "10.0.0.0/8"}, "10.0.0.0/8"},
+	} {
+		p := &prefixList{defaults: defaults}
+		fs := flag.NewFlagSet("tproxy", flag.ContinueOnError)
+		fs.Var(p, "bypass", "")
+		var args []string
+		for _, v := range tc.values {
+			args = append(args, "-bypass", v)
+		}
+		if err := fs.Parse(args); err != nil {
+			t.Fatalf("%s: parsing %q = %v", tc.name, args, err)
+		}
+		if got := p.String(); got != tc.want {
+			t.Errorf("%s: after %q the list is %q, want %q", tc.name, tc.values, got, tc.want)
+		}
 	}
-	if !slices.Equal(list, want) {
-		t.Fatalf("the list is %v, want %v", list, want)
-	}
-	if got := fs.Lookup("bypass").Value.String(); got != "192.0.2.0/24,198.51.100.7/32,2001:db8::1/128" {
-		t.Errorf("String() = %q", got)
-	}
-	for _, bad := range []string{"10.0.0.0/33", "example.com", ""} {
-		if err := (&prefixes{list: &list}).Set(bad); err == nil {
+	for _, bad := range []string{"10.0.0.0/33", "example.com", "10.0.0.0/8,example.com"} {
+		if err := (&prefixList{}).Set(bad); err == nil {
 			t.Errorf("Set(%q) took it", bad)
 		}
 	}
+	if !slices.Equal(defaults, testPrefixes("127.0.0.0/8", "::1/128")) {
+		t.Errorf("the defaults are %v after the flags, want them untouched", defaults)
+	}
 }
 
-// TestPorts checks that the first -udp-bypass-port replaces the default list and the next ones add to it, and that only a port from 1 to 65535 is taken.
-func TestPorts(t *testing.T) {
-	list := []int{5353}
-	fs := flag.NewFlagSet("tproxy", flag.ContinueOnError)
-	fs.Var(&ports{list: &list}, "udp-bypass-port", "")
-	if err := fs.Parse([]string{"-udp-bypass-port", "67", "-udp-bypass-port", "65535"}); err != nil {
-		t.Fatal(err)
+func TestPortListDefaultsUntilAFlagSetsIt(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		values []string
+		want   string
+	}{
+		{"unset keeps the defaults", nil, "67,5353"},
+		{"a value replaces them", []string{"4500"}, "4500"},
+		{"a second value adds to the first", []string{"67", "65535"}, "67,65535"},
+		{"default adds them to others", []string{"default,4500"}, "67,5353,4500"},
+		{"an empty value alone leaves none", []string{""}, ""},
+	} {
+		p := &portList{defaults: []int{67, 5353}}
+		for _, v := range tc.values {
+			if err := p.Set(v); err != nil {
+				t.Fatalf("%s: Set(%q) = %v", tc.name, v, err)
+			}
+		}
+		if got := p.String(); got != tc.want {
+			t.Errorf("%s: after Set %q the list is %q, want %q", tc.name, tc.values, got, tc.want)
+		}
 	}
-	if !slices.Equal(list, []int{67, 65535}) {
-		t.Fatalf("the list is %v, want [67 65535]", list)
-	}
-	if got := fs.Lookup("udp-bypass-port").Value.String(); got != "67,65535" {
-		t.Errorf("String() = %q", got)
-	}
-	for _, bad := range []string{"0", "65536", "-1", "dns"} {
-		if err := (&ports{list: &list}).Set(bad); err == nil {
+	for _, bad := range []string{"0", "65536", "-1", "dns", "67,0"} {
+		if err := (&portList{}).Set(bad); err == nil {
 			t.Errorf("Set(%q) took it", bad)
 		}
 	}
 	// The flag package asks a zero value for its default.
-	if (&ports{}).String() != "" || (&prefixes{}).String() != "" {
+	if (&portList{}).String() != "" || (&prefixList{}).String() != "" {
 		t.Error("a zero value has a list")
 	}
 }
 
-// TestReadyAddrs checks that the ready page leaves out an address that -bypass leaves to the system, as a connection to it never reaches the handler, and that the defaults bypass neither.
+// TestReadyAddrs checks that the ready page leaves out an address that -bypass leaves to the system, as a connection to it never reaches the handler, unless -include captures it all the same, and that the defaults bypass neither.
 func TestReadyAddrs(t *testing.T) {
-	if got := readyAddrs(tproxy.DefaultConfig().Bypass); !slices.Equal(got, defaultReadyAddrs) {
-		t.Errorf("readyAddrs of the default bypass = %v, want %v", got, defaultReadyAddrs)
+	if got := readyAddrs(tproxy.DefaultConfig()); !slices.Equal(got, defaultReadyAddrs) {
+		t.Errorf("readyAddrs of the default config = %v, want %v", got, defaultReadyAddrs)
 	}
-	got := readyAddrs([]netip.Prefix{netip.MustParsePrefix("192.0.0.0/24")})
-	if want := []netip.Addr{netip.MustParseAddr("2001:2::8")}; !slices.Equal(got, want) {
-		t.Errorf("readyAddrs = %v, want %v", got, want)
+	cfg := tproxy.Config{Bypass: testPrefixes("192.0.0.0/24")}
+	if got, want := readyAddrs(cfg), []netip.Addr{netip.MustParseAddr("2001:2::8")}; !slices.Equal(got, want) {
+		t.Errorf("readyAddrs with 192.0.0.0/24 bypassed = %v, want %v", got, want)
+	}
+	cfg.Include = testPrefixes("192.0.0.8/32")
+	if got := readyAddrs(cfg); !slices.Equal(got, defaultReadyAddrs) {
+		t.Errorf("readyAddrs with 192.0.0.8 included within the bypassed 192.0.0.0/24 = %v, want %v", got, defaultReadyAddrs)
 	}
 	for _, c := range []struct {
 		addr string
@@ -81,6 +115,16 @@ func TestReadyAddrs(t *testing.T) {
 	} {
 		if got := readyHost(netip.MustParseAddr(c.addr), c.port); got != c.want {
 			t.Errorf("readyHost(%s, %d) = %q, want %q", c.addr, c.port, got, c.want)
+		}
+	}
+}
+
+// TestDefaultBypassLeavesNAT64Captured checks that the traffic an IPv6-only network sends to the IPv4 Internet, through the NAT64 prefix, is captured by default.
+func TestDefaultBypassLeavesNAT64Captured(t *testing.T) {
+	nat64 := netip.MustParseAddr("64:ff9b::c000:201")
+	for _, p := range tproxy.DefaultConfig().Bypass {
+		if p.Contains(nat64) {
+			t.Errorf("the default bypass holds %v, which leaves %v, an IPv4 host behind NAT64, uncaptured", p, nat64)
 		}
 	}
 }

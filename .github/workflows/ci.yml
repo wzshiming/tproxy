@@ -49,12 +49,19 @@ jobs:
         shell: pwsh
         run: Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled False
       # The tests change the rules of the system, which are global, so the test binaries must not run in parallel.
+      # The run fails when an end-to-end test is skipped, so one the runner cannot run does not go unnoticed.
       - name: Test
         if: runner.os != 'Windows'
-        run: sudo go test ./... -p 1 -count=1 -race -v
+        shell: bash
+        run: |
+          sudo go test ./... -p 1 -count=1 -race -v | tee "$RUNNER_TEMP/test.log"
+          if grep -E -- '^--- SKIP: TestE2E' "$RUNNER_TEMP/test.log"; then echo "an end-to-end test was skipped"; exit 1; fi
       - name: Test (Windows)
         if: runner.os == 'Windows'
-        run: go test ./... -p 1 -count=1 -race -v
+        shell: bash
+        run: |
+          go test ./... -p 1 -count=1 -race -v | tee "$RUNNER_TEMP/test.log"
+          if grep -E -- '^--- SKIP: TestE2E' "$RUNNER_TEMP/test.log"; then echo "an end-to-end test was skipped"; exit 1; fi
 
   lint:
     runs-on: ubuntu-latest

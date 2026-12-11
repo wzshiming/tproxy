@@ -8,13 +8,13 @@ import (
 	"net"
 	"time"
 
-	"github.com/wzshiming/tproxy/flow"
+	"github.com/wzshiming/netflow"
 )
 
 // TCP turns the connections redirected to a listener into "tcp" flows.
 type TCP struct {
 	// Handler serves every flow.
-	Handler flow.Handler
+	Handler netflow.Handler
 
 	// OriginalDestination reports the address a redirected connection was meant to reach, the Redirector of the redirect package does it for the platform.
 	OriginalDestination func(conn *net.TCPConn) (net.Addr, error)

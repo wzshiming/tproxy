@@ -1,7 +1,7 @@
-// Package tproxy captures a machine's IPv4 and IPv6 traffic with the packet filter of the system, a redirect backend, and hands every connection and every UDP session to a flow.Handler as the flows of package flow, putting the system back the way it was when it stops.
+// Package tproxy captures a machine's IPv4 and IPv6 traffic with the packet filter of the system, a redirect backend, and hands every connection and every UDP session to a netflow.Handler as the flows of package github.com/wzshiming/netflow, putting the system back the way it was when it stops.
 //
 // Open installs the capture and Serve serves its flows.
-// A flow.Mux dispatches the flows by network and destination to the handlers of packages handler/tcp, handler/udp and handler/dns, or to handlers of the caller.
+// A netflow.ServeMux dispatches the flows by network and destination to the handlers of its packages handler/tcp, handler/udp and handler/dns, or to handlers of the caller.
 // The connections a handler opens have to stay out of the redirection: package bypass opens them.
 package tproxy
 
@@ -13,7 +13,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/wzshiming/tproxy/flow"
+	"github.com/wzshiming/netflow"
 	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/engine"
 	"github.com/wzshiming/tproxy/internal/redirect"
@@ -46,12 +46,15 @@ type Config struct {
 	// UDP captures the UDP traffic as well.
 	UDP bool
 	// DNS captures the DNS queries, the UDP datagrams to port 53, even when the rest of the UDP traffic is not; it is unused with UDP, which captures them anyway.
-	// They are served as "udp" flows to port 53, which a flow.Mux serves with the pattern ":53".
+	// They are served as "udp" flows to port 53, which a netflow.ServeMux serves with the pattern ":53".
 	// Where the backend cannot tell the server a query was sent to, on a Linux kernel without nf_conntrack_netlink, the target of its flow is 0.0.0.0:53, or [::]:53 for an IPv6 query, and the handler answers it from a server of its own.
 	DNS bool
 	// Bypass lists the destinations never redirected; empty redirects every destination.
 	// DefaultConfig sets it to the reserved ranges, such as 10.0.0.0/8, 127.0.0.0/8, 192.168.0.0/16, fc00::/7 and fe80::/10.
+	// The NAT64 prefix 64:ff9b::/96 is not among them: an IPv6-only network reaches the IPv4 Internet through it.
 	Bypass []netip.Prefix
+	// Include lists the destinations within Bypass that are redirected all the same; it adds nothing to what an empty Bypass redirects already.
+	Include []netip.Prefix
 	// UDPBypassPorts are the UDP ports never redirected; empty redirects every port.
 	// DefaultConfig sets them to 67, 68, 137, 138, 1900 and 5353, the DHCP, NetBIOS, SSDP and mDNS traffic of the local network.
 	UDPBypassPorts []int
@@ -117,6 +120,6 @@ type Options struct {
 // A nil handler refuses every flow: TCP with a reset, UDP by dropping its datagrams.
 // Before returning it waits for every ServeFlow to return. It returns ctx.Err() once ctx ends, and an error that wraps net.ErrClosed when c is closed under it.
 // A Capture is served once: a second Serve of it fails at once and leaves it alone.
-func Serve(ctx context.Context, c *Capture, handler flow.Handler, opts Options) error {
+func Serve(ctx context.Context, c *Capture, handler netflow.Handler, opts Options) error {
 	return engine.Serve(ctx, c.c, handler, engine.Options(opts))
 }

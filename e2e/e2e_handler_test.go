@@ -14,36 +14,53 @@ import (
 
 	"golang.org/x/net/dns/dnsmessage"
 
+	"github.com/wzshiming/netflow"
+	"github.com/wzshiming/netflow/flowlog"
+	"github.com/wzshiming/netflow/handler/dns"
+	"github.com/wzshiming/netflow/handler/tcp"
+	"github.com/wzshiming/netflow/handler/udp"
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/bypass"
-	"github.com/wzshiming/tproxy/flow"
-	"github.com/wzshiming/tproxy/flow/flowlog"
-	"github.com/wzshiming/tproxy/handler/dns"
-	"github.com/wzshiming/tproxy/handler/tcp"
-	"github.com/wzshiming/tproxy/handler/udp"
 )
 
-// testOptions are the options of a test: the left side, what tproxy captures, and the right side, where the flows go, which assemble turns into a flow.Handler the way the command does.
+// testOptions are the options of a test: the left side, what tproxy captures, and the right side, where the flows go, which assemble turns into a netflow.Handler the way the command does.
 type testOptions struct {
 	Backend        string
 	Listen         string
 	UDP            bool
 	Bypass         []netip.Prefix
+	Include        []netip.Prefix
 	UDPBypassPorts []int
 	Logger         *log.Logger
 
 	// Dialer dials every flow, nil dials directly through package bypass.
-	Dialer flow.Dialer
+	Dialer netflow.Dialer
 	// ListenConfig, when set, carries the datagrams of every UDP session through one socket. Without it and without Dialer they go through a socket of package bypass.
-	ListenConfig flow.ListenConfig
+	ListenConfig netflow.PacketListener
 	// DNS, when set, captures the DNS queries of the machine and answers them as a mirror of this server, asked over TCP through Dialer.
 	DNS string
 	// Verbose logs every flow.
 	Verbose bool
 }
 
-// assemble returns the handler of the options and the Config and Options of tproxy; stop ends what the handler serves in the background.
-func (o testOptions) assemble() (h flow.Handler, cfg tproxy.Config, opts tproxy.Options, stop func()) {
+// dialOf returns the function d dials with, nil for no Dialer, which leaves a handler to its default.
+func dialOf(d netflow.Dialer) netflow.DialFunc {
+	if d == nil {
+		return nil
+	}
+	return d.DialContext
+}
+
+// listenOf returns the function l listens with, nil for no PacketListener, which leaves a handler to its default.
+func listenOf(l netflow.PacketListener) netflow.ListenPacketFunc {
+	if l == nil {
+		return nil
+	}
+	return l.ListenPacket
+}
+
+// assemble returns the handler of the options and the Config and Options of tproxy.
+func (o testOptions) assemble() (h netflow.Handler, cfg tproxy.Config, opts tproxy.Options) {
 	dialer := o.Dialer
 	listen := o.ListenConfig
 	if dialer == nil {
@@ -52,17 +69,13 @@ func (o testOptions) assemble() (h flow.Handler, cfg tproxy.Config, opts tproxy.
 			listen = bypass.NewListenConfig()
 		}
 	}
-	m := flow.NewMux()
-	m.Handle("tcp", "", &tcp.Handler{Dialer: dialer})
-	m.Handle("udp", "", &udp.Handler{Dialer: dialer, ListenConfig: listen})
-	stop = func() {}
+	m := netflow.NewServeMux()
+	m.Handle("tcp", "", &tcp.Handler{DialContext: dialOf(dialer)})
+	m.Handle("udp", "", &udp.Handler{DialContext: dialOf(dialer), ListenPacket: listenOf(listen)})
 	if o.DNS != "" {
-		queries := flow.NewListener()
-		m.Handle("udp", ":53", queries)
-		m.Handle("tcp", ":53", queries)
-		mirror := &dns.Handler{Dialer: dialer, Upstreams: []string{o.DNS}}
-		go mirror.Serve(queries)
-		stop = func() { queries.Close() }
+		mirror := &dns.Handler{DialContext: dialOf(dialer), Upstreams: []string{o.DNS}}
+		m.Handle("udp", ":53", mirror)
+		m.Handle("tcp", ":53", mirror)
 	}
 	h = m
 	if o.Verbose {
@@ -74,21 +87,21 @@ func (o testOptions) assemble() (h flow.Handler, cfg tproxy.Config, opts tproxy.
 		UDP:            o.UDP,
 		DNS:            o.DNS != "",
 		Bypass:         withIPv6Bypass(o.Bypass),
+		Include:        o.Include,
 		UDPBypassPorts: o.UDPBypassPorts,
 	}
-	return h, cfg, tproxy.Options{Logger: o.Logger}, stop
+	return h, cfg, tproxy.Options{Logger: o.Logger}
 }
 
 // open is tproxy.Open with the options.
 func (o testOptions) open(ctx context.Context) (*tproxy.Capture, error) {
-	_, cfg, _, _ := o.assemble()
+	_, cfg, _ := o.assemble()
 	return tproxy.Open(ctx, cfg)
 }
 
 // serve is tproxy.Serve of c with the options.
 func (o testOptions) serve(ctx context.Context, c *tproxy.Capture) error {
-	h, _, opts, stop := o.assemble()
-	defer stop()
+	h, _, opts := o.assemble()
 	return tproxy.Serve(ctx, c, h, opts)
 }
 
