@@ -1,6 +1,10 @@
+github.com/wzshiming/elevate v0.0.0-20261211195859-0b133de18ff6 h1:Crw/6osDIDweW+DNTBHkZKxV3VVXnCBa1n+6WpLZ5Y8=
+github.com/wzshiming/elevate v0.0.0-20261211195859-0b133de18ff6/go.mod h1:iSn1wBBj9fcPbshQaEAOUiSpBvWKz3pxfwLTVX7VuA0=
+github.com/wzshiming/netflow v0.0.0-20261211201407-1bfd780a7f88 h1:XZg17KavYa856K5tnrxn65VTIi8Nad+lT5HsUKdjJxU=
+github.com/wzshiming/netflow v0.0.0-20261211201407-1bfd780a7f88/go.mod h1:HqsxtlRI11YMirDLDBSQIRjV0RZ9CSr6jtTIP1vTwQQ=
 github.com/wzshiming/windivert v0.0.0-20261209073724-555dcabf92a6 h1:M30iIL+FOddWMiddPII/inW3IDR9WC0i/hgWKNs1VsY=
 github.com/wzshiming/windivert v0.0.0-20261209073724-555dcabf92a6/go.mod h1:JMzxJ/GxP2ee/ERZ9YuYRzJw+txkNR7xMhLlL6RDS5Q=
 golang.org/x/net v0.63.0 h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0=
 golang.org/x/net v0.63.0/go.mod h1:15JLg3IX1bLjHK264EZQEbIpTiR/KVLuo9CTRWd0pig=
-golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
-golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
+golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=
+golang.org/x/sys v0.51.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=

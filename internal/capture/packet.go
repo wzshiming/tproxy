@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/wzshiming/tproxy/flow"
+	"github.com/wzshiming/netflow"
 )
 
 const (
@@ -35,7 +35,7 @@ const (
 // Packet turns the datagrams redirected to a socket into "udp" flows: a session for every socket of a client, which carries what it sends to any destination.
 type Packet struct {
 	// Handler serves every session.
-	Handler flow.Handler
+	Handler netflow.Handler
 
 	// Flow reports where a redirected datagram comes from and where it was meant to go, the Redirector of the redirect package does it for the platform. local is the address of the socket, remote the address the datagram was received from, client names the socket that sent it and dst is the address it was sent to.
 	Flow func(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error)

@@ -8,6 +8,7 @@ import (
 )
 
 // whitelist are the reserved networks, those ranges are not routable on the Internet. https://en.wikipedia.org/wiki/Reserved_IP_addresses
+// The NAT64 prefix 64:ff9b::/96 is not among them: an IPv6-only network reaches the IPv4 Internet through it, so its traffic is the machine's traffic to the Internet.
 var whitelist = []string{
 	"0.0.0.0/8",
 	"10.0.0.0/8",
@@ -27,7 +28,6 @@ var whitelist = []string{
 
 	"::/128",
 	"::1/128",
-	"64:ff9b::/96",
 	"100::/64",
 	"2001:db8::/32",
 	"fc00::/7",

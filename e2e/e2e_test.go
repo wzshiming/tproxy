@@ -777,6 +777,28 @@ func TestE2EManyBypassNetworks(t *testing.T) {
 	expectNoDestination(t, fwd.destinations, 0)
 }
 
+// TestE2EInclude bypasses every IPv4 address and includes the test destination: its connection is captured, as Include asks within Bypass, and its neighbor's is left alone.
+func TestE2EInclude(t *testing.T) {
+	requirePrivileges(t)
+
+	fwd := startForwarder(t)
+	runTProxy(t, testOptions{
+		Dialer:  fwd,
+		Bypass:  []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")},
+		Include: []netip.Prefix{netip.MustParsePrefix(testDestination + "/32")},
+	})
+
+	conn := dialDestination(t, testDestinationAddr)
+	roundTrip(t, conn, []byte("hello-included"))
+	expectDestination(t, fwd.destinations, testDestinationAddr)
+
+	if bypassed, err := net.DialTimeout("tcp", "1.2.3.5:8080", 2*time.Second); err == nil {
+		bypassed.Close()
+		t.Error("the connection to a bypassed address was answered")
+	}
+	expectNoDestination(t, fwd.destinations, 0)
+}
+
 // TestE2EServeClosed checks that Serve takes the rules down and returns an error that wraps net.ErrClosed when its Capture is closed under it.
 func TestE2EServeClosed(t *testing.T) {
 	requirePrivileges(t)

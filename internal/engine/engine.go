@@ -8,13 +8,15 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
-	"github.com/wzshiming/tproxy/flow"
+	"github.com/wzshiming/netflow"
+	"github.com/wzshiming/netflow/prefixes"
 	"github.com/wzshiming/tproxy/internal/capture"
 	"github.com/wzshiming/tproxy/internal/redirect"
 )
@@ -26,6 +28,7 @@ type Config struct {
 	UDP            bool
 	DNS            bool
 	Bypass         []netip.Prefix
+	Include        []netip.Prefix
 	UDPBypassPorts []int
 }
 
@@ -36,10 +39,20 @@ func (cfg Config) listenAddr() string {
 	return cfg.Listen
 }
 
-// bypassRoutes returns Bypass in the form of the redirect backends.
+// bypassRoutes returns Bypass less Include in the form of the redirect backends, Bypass itself without Include.
+// The backends refuse a prefix that is not valid, so one of either list is kept for them to.
 func (cfg Config) bypassRoutes() []string {
-	routes := make([]string, len(cfg.Bypass))
-	for i, p := range cfg.Bypass {
+	bypass := cfg.Bypass
+	if len(cfg.Include) != 0 {
+		bypass = prefixes.Difference(cfg.Bypass, cfg.Include)
+		for _, p := range slices.Concat(cfg.Bypass, cfg.Include) {
+			if !p.IsValid() {
+				bypass = append(bypass, p)
+			}
+		}
+	}
+	routes := make([]string, len(bypass))
+	for i, p := range bypass {
 		routes[i] = p.String()
 	}
 	return routes
@@ -235,12 +248,12 @@ func (o Options) logf(format string, args ...any) {
 // A nil handler refuses every flow: TCP with a reset, UDP by dropping its datagrams.
 // Before returning it waits for every ServeFlow to return. It returns ctx.Err() once ctx ends, and an error that wraps net.ErrClosed when c is closed under it.
 // A Capture is served once: a second Serve of it fails at once and leaves it alone.
-func Serve(ctx context.Context, c *Capture, handler flow.Handler, opts Options) error {
+func Serve(ctx context.Context, c *Capture, handler netflow.Handler, opts Options) error {
 	if !c.served.CompareAndSwap(false, true) {
 		return errors.New("tproxy: the Capture is served already")
 	}
 	if handler == nil {
-		handler = flow.RejectHandler()
+		handler = netflow.RejectHandler()
 	}
 
 	// The captures stop after the rules are gone, not when ctx ends: a connection redirected while Serve returns still has to find its listener.
@@ -284,7 +297,7 @@ func Serve(ctx context.Context, c *Capture, handler flow.Handler, opts Options) 
 }
 
 // serve starts the captures of the listener and sockets of f.
-func (f *familyCapture) serve(relays *relayGroup, handler flow.Handler, opts Options) {
+func (f *familyCapture) serve(relays *relayGroup, handler netflow.Handler, opts Options) {
 	// The captures of the IPv4 traffic keep the names they had before there was IPv6.
 	prefix := ""
 	if f.family == redirect.IPv6 {

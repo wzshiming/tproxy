@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wzshiming/tproxy/flow"
-	"github.com/wzshiming/tproxy/handler/tcp"
-	"github.com/wzshiming/tproxy/handler/udp"
+	"github.com/wzshiming/netflow"
+	"github.com/wzshiming/netflow/handler/tcp"
+	"github.com/wzshiming/netflow/handler/udp"
 	"github.com/wzshiming/tproxy/internal/redirect"
 )
 
@@ -50,12 +50,28 @@ func (f *fakeRules) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.Ad
 	return remote.AddrPort(), netip.MustParseAddrPort(fakePacketDestination), nil
 }
 
+// dialOf returns the function d dials with, nil for no Dialer, which leaves a handler to its default.
+func dialOf(d netflow.Dialer) netflow.DialFunc {
+	if d == nil {
+		return nil
+	}
+	return d.DialContext
+}
+
+// listenOf returns the function l listens with, nil for no PacketListener, which leaves a handler to its default.
+func listenOf(l netflow.PacketListener) netflow.ListenPacketFunc {
+	if l == nil {
+		return nil
+	}
+	return l.ListenPacket
+}
+
 // testHandler serves the flows of the tests the way the command does: the connections and the datagrams through dialer, and the datagrams through listen too when it is set. The DNS flows are echoed, and their targets sent to dns.
-func testHandler(dialer flow.Dialer, listen flow.ListenConfig, dns chan<- string) flow.Handler {
-	m := flow.NewMux()
-	m.Handle("tcp", "", &tcp.Handler{Dialer: dialer})
-	m.Handle("udp", "", &udp.Handler{Dialer: dialer, ListenConfig: listen})
-	m.Handle("udp", ":53", flow.HandlerFunc(func(ctx context.Context, f flow.Flow) {
+func testHandler(dialer netflow.Dialer, listen netflow.PacketListener, dns chan<- string) netflow.Handler {
+	m := netflow.NewServeMux()
+	m.Handle("tcp", "", &tcp.Handler{DialContext: dialOf(dialer)})
+	m.Handle("udp", "", &udp.Handler{DialContext: dialOf(dialer), ListenPacket: listenOf(listen)})
+	m.Handle("udp", ":53", netflow.HandlerFunc(func(ctx context.Context, f netflow.Flow) {
 		dns <- "dns " + f.Target().String()
 		conn, err := f.Accept()
 		if err != nil {
@@ -228,7 +244,7 @@ type served struct {
 	done    chan error
 }
 
-func startServe(t *testing.T, h flow.Handler, cfg Config, opts Options) *served {
+func startServe(t *testing.T, h netflow.Handler, cfg Config, opts Options) *served {
 	t.Helper()
 	c, err := open(context.Background(), cfg)
 	if err != nil {
@@ -421,6 +437,36 @@ func TestOpenBypass(t *testing.T) {
 	}
 	if c.Backend != "other" {
 		t.Fatalf("Backend = %q, want other", c.Backend)
+	}
+}
+
+// TestOpenInclude checks that the rules are created to bypass Bypass less Include, and that a prefix of either that is not valid still reaches the backend, which refuses it.
+func TestOpenInclude(t *testing.T) {
+	fake := useFakeMachine(t)
+	prefixes := func(s ...string) []netip.Prefix {
+		out := make([]netip.Prefix, len(s))
+		for i, p := range s {
+			out[i] = netip.MustParsePrefix(p)
+		}
+		return out
+	}
+	cfg := Config{Backend: "other", Bypass: prefixes("10.0.0.0/8", "fc00::/7", "192.0.2.0/24"), Include: prefixes("10.128.0.0/9", "fd00::/8", "198.51.100.0/24")}
+	c, err := open(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer c.Close()
+	if want := []string{"10.0.0.0/9", "192.0.2.0/24", "fc00::/8"}; !slices.Equal(fake.bypassRoutes, want) {
+		t.Fatalf("the rules were created to bypass %v, want %v: Bypass less Include", fake.bypassRoutes, want)
+	}
+
+	for _, cfg := range []Config{
+		{Bypass: []netip.Prefix{{}}, Include: prefixes("10.0.0.0/8")},
+		{Bypass: prefixes("10.0.0.0/8"), Include: []netip.Prefix{{}}},
+	} {
+		if routes := cfg.bypassRoutes(); !slices.Contains(routes, netip.Prefix{}.String()) {
+			t.Errorf("the bypass routes of Bypass %v and Include %v are %v, want the invalid prefix kept for the backend to refuse", cfg.Bypass, cfg.Include, routes)
+		}
 	}
 }
 

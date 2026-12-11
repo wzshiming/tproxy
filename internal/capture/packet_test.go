@@ -11,15 +11,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wzshiming/tproxy/flow"
-	"github.com/wzshiming/tproxy/handler/udp"
+	"github.com/wzshiming/netflow"
+	"github.com/wzshiming/netflow/handler/udp"
 )
 
 // PacketServer is a UDP capture served by the UDP handler, the way the command assembles them: the handler forwards the datagrams through Dialer, every destination over a connection of its own, or through one socket of ListenConfig for every session.
 type PacketServer struct {
 	Packet
-	Dialer       flow.Dialer
-	ListenConfig flow.ListenConfig
+	Dialer       netflow.Dialer
+	ListenConfig netflow.PacketListener
 	Flow         func(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error)
 	IdleTimeout  time.Duration
 	flowCheck    time.Duration
@@ -27,8 +27,24 @@ type PacketServer struct {
 	placeFor time.Duration
 }
 
+// dialOf returns the function d dials with, nil for no Dialer, which leaves a handler to its default.
+func dialOf(d netflow.Dialer) netflow.DialFunc {
+	if d == nil {
+		return nil
+	}
+	return d.DialContext
+}
+
+// listenOf returns the function l listens with, nil for no PacketListener, which leaves a handler to its default.
+func listenOf(l netflow.PacketListener) netflow.ListenPacketFunc {
+	if l == nil {
+		return nil
+	}
+	return l.ListenPacket
+}
+
 func (s *PacketServer) Serve(ctx context.Context, pc net.PacketConn) error {
-	s.Packet.Handler = &udp.Handler{Dialer: s.Dialer, ListenConfig: s.ListenConfig, Idle: s.IdleTimeout}
+	s.Packet.Handler = &udp.Handler{DialContext: dialOf(s.Dialer), ListenPacket: listenOf(s.ListenConfig), IdleTimeout: s.IdleTimeout}
 	s.Packet.Flow = s.Flow
 	s.Packet.flowCheck = s.flowCheck
 	s.Packet.placeFor = s.placeFor
@@ -47,7 +63,7 @@ func startPacketServer(t *testing.T, server *PacketServer) (*net.UDPConn, chan s
 	t.Cleanup(func() { conn.Close() })
 
 	dialed := make(chan string, 8)
-	server.Dialer = dialFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
+	server.Dialer = netflow.DialFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
 		if network != "udp" {
 			return nil, errors.New("unexpected network " + network)
 		}
@@ -325,12 +341,6 @@ func TestPacketServerWithoutOriginalDestination(t *testing.T) {
 	}
 }
 
-type dialFunc func(ctx context.Context, network, address string) (net.Conn, error)
-
-func (f dialFunc) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	return f(ctx, network, address)
-}
-
 // TestPacketServerSlowDial checks that a session whose connection takes its time to open does not hold up the datagrams of the other flows, and that the datagrams it received in the meantime are sent once it is open.
 func TestPacketServerSlowDial(t *testing.T) {
 	slow := startEcho(t, "slow:")
@@ -353,7 +363,7 @@ func TestPacketServerSlowDial(t *testing.T) {
 			return remote.AddrPort(), fast.AddrPort(), nil
 		},
 		// The handshake with an upstream proxy, it only ends when the test says so.
-		Dialer: dialFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
+		Dialer: netflow.DialFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
 			if address == slow.String() {
 				dialing <- struct{}{}
 				select {
@@ -424,7 +434,7 @@ func TestPacketServerEvicts(t *testing.T) {
 	server := &PacketServer{
 		Packet: Packet{MaxSessions: limit},
 		Flow:   flowTo(echo),
-		Dialer: dialFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
+		Dialer: netflow.DialFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
 			conn, err := net.Dial(network, address)
 			mut.Lock()
 			if first == nil {
@@ -530,7 +540,7 @@ func startListenServer(t *testing.T, server *PacketServer) (*net.UDPConn, *recor
 	listen := &recordingListen{}
 	server.ListenConfig = listen
 	// A relay with sockets of its own never dials.
-	server.Dialer = dialFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
+	server.Dialer = netflow.DialFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
 		return nil, errors.New("the relay dialled " + address)
 	})
 
@@ -886,7 +896,7 @@ func TestPacketServerListenFails(t *testing.T) {
 	tried := make(chan struct{}, 8)
 	server := &PacketServer{
 		Flow: flowTo(echo),
-		ListenConfig: listenFunc(func(ctx context.Context, network, address string) (net.PacketConn, error) {
+		ListenConfig: netflow.ListenPacketFunc(func(ctx context.Context, network, address string) (net.PacketConn, error) {
 			tried <- struct{}{}
 			if failed.Load() {
 				return nil, errors.New("no socket")
@@ -925,12 +935,6 @@ func TestPacketServerListenFails(t *testing.T) {
 	if got := roundTripPacket(t, client, relay, "kept"); got != "echo:kept" {
 		t.Fatalf("the answer is %q, want %q", got, "echo:kept")
 	}
-}
-
-type listenFunc func(ctx context.Context, network, address string) (net.PacketConn, error)
-
-func (f listenFunc) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
-	return f(ctx, network, address)
 }
 
 // TestPacketServerStream checks that a session is not over while its destination keeps sending, a client that only listens after its first datagram hears all of it.

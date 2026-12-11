@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wzshiming/tproxy/flow"
-	"github.com/wzshiming/tproxy/handler/tcp"
+	"github.com/wzshiming/netflow"
+	"github.com/wzshiming/netflow/handler/tcp"
 )
 
 // TestServerKeepsAccepting checks that a failing Accept does not end the server, the rules of the system keep sending the traffic to it.
@@ -44,7 +44,7 @@ func TestServerKeepsAccepting(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	proxy := &TCP{
-		Handler: &tcp.Handler{Dialer: &net.Dialer{}},
+		Handler: &tcp.Handler{},
 		OriginalDestination: func(*net.TCPConn) (net.Addr, error) {
 			return destination.Addr(), nil
 		},
@@ -78,7 +78,7 @@ func TestServerReportsClosedListener(t *testing.T) {
 		t.Fatalf("Listen: %v", err)
 	}
 	done := make(chan error, 1)
-	proxy := &TCP{Handler: flow.RejectHandler(), Logger: log.New(io.Discard, "", 0)}
+	proxy := &TCP{Handler: netflow.RejectHandler(), Logger: log.New(io.Discard, "", 0)}
 	go func() { done <- proxy.Serve(context.Background(), ln) }()
 
 	ln.Close()
@@ -131,7 +131,7 @@ func TestServerLooksThroughWrappers(t *testing.T) {
 	defer cancel()
 	clients := make(chan net.Addr, 1)
 	proxy := &TCP{
-		Handler: &tcp.Handler{Dialer: &net.Dialer{}},
+		Handler: &tcp.Handler{},
 		OriginalDestination: func(conn *net.TCPConn) (net.Addr, error) {
 			clients <- conn.RemoteAddr()
 			return destination.Addr(), nil
@@ -196,7 +196,7 @@ func TestServerRefusesOpaqueConnections(t *testing.T) {
 	}}
 
 	done := make(chan error, 1)
-	proxy := &TCP{Handler: flow.RejectHandler(), Logger: log.New(io.Discard, "", 0)}
+	proxy := &TCP{Handler: netflow.RejectHandler(), Logger: log.New(io.Discard, "", 0)}
 	go func() { done <- proxy.Serve(context.Background(), ln) }()
 
 	conn, err := net.DialTimeout("tcp", inner.Addr().String(), 5*time.Second)
@@ -323,7 +323,7 @@ func TestServerStopsWithContext(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	proxy := &TCP{Handler: flow.RejectHandler(), Logger: log.New(io.Discard, "", 0)}
+	proxy := &TCP{Handler: netflow.RejectHandler(), Logger: log.New(io.Discard, "", 0)}
 	go func() {
 		proxy.Serve(ctx, listener)
 		close(done)
@@ -358,7 +358,7 @@ func assertTransferred(t *testing.T, src net.Conn, dst net.Conn, message string)
 }
 
 // serveTCP serves a TCP capture of h on a listener of its own, whose connections are taken for connections to dst.
-func serveTCP(t *testing.T, h flow.Handler, dst net.Addr, answerTimeout time.Duration) net.Listener {
+func serveTCP(t *testing.T, h netflow.Handler, dst net.Addr, answerTimeout time.Duration) net.Listener {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -388,7 +388,7 @@ func TestTCPFlow(t *testing.T) {
 	dst := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 443}
 	type seen struct{ network, target, client string }
 	flows := make(chan seen, 1)
-	ln := serveTCP(t, flow.HandlerFunc(func(ctx context.Context, f flow.Flow) {
+	ln := serveTCP(t, netflow.HandlerFunc(func(ctx context.Context, f netflow.Flow) {
 		flows <- seen{f.Network(), f.Target().String(), f.Client().String()}
 		conn, err := f.Accept()
 		if err != nil {
@@ -421,14 +421,14 @@ func TestTCPFlow(t *testing.T) {
 
 // TestTCPReject checks that a rejected flow resets the client.
 func TestTCPReject(t *testing.T) {
-	ln := serveTCP(t, flow.RejectHandler(), &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 80}, 0)
+	ln := serveTCP(t, netflow.RejectHandler(), &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 80}, 0)
 	assertReset(t, ln)
 }
 
 // TestTCPAnswerTimeout checks that a flow the handler leaves unanswered is rejected, and the ctx of the handler ended.
 func TestTCPAnswerTimeout(t *testing.T) {
 	ended := make(chan struct{})
-	ln := serveTCP(t, flow.HandlerFunc(func(ctx context.Context, f flow.Flow) {
+	ln := serveTCP(t, netflow.HandlerFunc(func(ctx context.Context, f netflow.Flow) {
 		<-ctx.Done()
 		close(ended)
 		if _, err := f.Accept(); err == nil {
