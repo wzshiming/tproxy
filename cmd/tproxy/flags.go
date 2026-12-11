@@ -1,3 +1,5 @@
+// The flags of this file are those tun and tproxy share: the file is the same in both commands, and a change to it is made to both.
+
 package main
 
 import (
@@ -25,11 +27,6 @@ type list[T any] struct {
 // newPrefixList returns a list of CIDR prefixes and IP addresses, each for itself alone.
 func newPrefixList(defaults []netip.Prefix) *list[netip.Prefix] {
 	return &list[netip.Prefix]{defaults: slices.Clone(defaults), parse: parsePrefix}
-}
-
-// newPortList returns a list of ports.
-func newPortList(defaults []int) *list[int] {
-	return &list[int]{defaults: slices.Clone(defaults), parse: parsePort}
 }
 
 func (l *list[T]) String() string {
@@ -83,14 +80,6 @@ func parsePrefix(s string) (netip.Prefix, error) {
 		prefix = netip.PrefixFrom(addr, addr.BitLen())
 	}
 	return prefix, nil
-}
-
-func parsePort(s string) (int, error) {
-	n, err := strconv.ParseUint(s, 10, 16)
-	if err != nil || n == 0 {
-		return 0, fmt.Errorf("port %q is not a number from 1 to 65535", s)
-	}
-	return int(n), nil
 }
 
 // relayFlags defines on fs the flags of the handler c describes, -icmp-idle only with c.ICMP, and sets c's ReadyPort and ResetOnChange to their defaults.
