@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wzshiming/netflow/prefixes"
 	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
+	"github.com/wzshiming/tproxy/internal/reserved"
 )
 
 // checkRuleset asks pfctl to parse a ruleset without loading it, this needs neither root privileges nor changes to the running configuration.
@@ -29,7 +29,7 @@ func checkRuleset(t *testing.T, ruleset string, args ...string) {
 func TestAnchorRuleset(t *testing.T) {
 	pf := &Redirector{
 		f:           ipv4,
-		bypassCidrs: append(cidr.Strings(prefixes.Reserved()), "fd00::/8"),
+		bypassCidrs: append(cidr.Strings(reserved.Prefixes()), "fd00::/8"),
 		bypassPorts: []int{67, 68, 5353},
 		eni:         "en0",
 	}
@@ -161,7 +161,7 @@ func TestPacketFilterLifecycle(t *testing.T) {
 	t.Setenv("TPROXY_PFCTL_LOG", logPath)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	pf := &Redirector{f: ipv4, bypassCidrs: cidr.Strings(prefixes.Reserved()), eni: "en0"}
+	pf := &Redirector{f: ipv4, bypassCidrs: cidr.Strings(reserved.Prefixes()), eni: "en0"}
 	if err := pf.Redirect(spec.Ports{TCP: 1080, DNS: 1053}); err != nil {
 		t.Fatalf("first Redirect: %v", err)
 	}
@@ -287,7 +287,7 @@ func TestInsertAnchorsElsewhere(t *testing.T) {
 
 // TestInboundRuleset checks the rule that keeps track of the UDP flows other machines open: it is only there with the UDP traffic, and it creates a state without deciding anything.
 func TestInboundRuleset(t *testing.T) {
-	pf := &Redirector{f: ipv4, bypassCidrs: cidr.Strings(prefixes.Reserved()), eni: "en0"}
+	pf := &Redirector{f: ipv4, bypassCidrs: cidr.Strings(reserved.Prefixes()), eni: "en0"}
 	const rule = "pass in on $dev inet proto udp from any to ($dev) keep state"
 
 	for _, ports := range []spec.Ports{{TCP: 1080}, {TCP: 1080, DNS: 1053}} {
@@ -333,7 +333,7 @@ func countLine(lines []string, want string) int {
 // TestAnchorRulesetIPv6 checks the rules of the IPv6 traffic: the same as those of the IPv4 traffic, to ::1, with the IPv6 networks alone, and with the traffic of the proxy told apart by its port.
 func TestAnchorRulesetIPv6(t *testing.T) {
 	pf := &Redirector{
-		bypassCidrs: append(cidr.Strings(prefixes.Reserved()), "fd00::/8"),
+		bypassCidrs: append(cidr.Strings(reserved.Prefixes()), "fd00::/8"),
 		bypassPorts: []int{67, 68, 5353},
 		eni:         "en0",
 		f:           ipv6Family,

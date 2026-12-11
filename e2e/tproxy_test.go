@@ -893,13 +893,13 @@ func TestE2EClean(t *testing.T) {
 	requireRedirectionInstalled(t)
 
 	var cfg tproxy.Config
-	if err := tproxy.Clean(context.Background(), cfg); err != nil {
+	if err := tproxy.Clean(cfg); err != nil {
 		t.Fatalf("Clean: %v", err)
 	}
 	requireSystemRestored(t)
 
 	// Clean without leftovers is fine too, it is idempotent.
-	if err := tproxy.Clean(context.Background(), cfg); err != nil {
+	if err := tproxy.Clean(cfg); err != nil {
 		t.Fatalf("Clean without leftovers: %v", err)
 	}
 }

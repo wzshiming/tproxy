@@ -14,9 +14,9 @@ import (
 
 	"github.com/wzshiming/netflow"
 	"github.com/wzshiming/netflow/flowlog"
-	"github.com/wzshiming/netflow/prefixes"
 	"github.com/wzshiming/tproxy/internal/engine"
 	"github.com/wzshiming/tproxy/internal/redirect"
+	"github.com/wzshiming/tproxy/internal/reserved"
 )
 
 // ListenAddr is the address Open listens on when Config.Listen is empty, with a port the system picks: the loopback interface, and every address of the machine on Windows.
@@ -39,32 +39,32 @@ var ErrUnsupported = errors.ErrUnsupported
 // Only the IPv4 traffic is captured on a machine without IPv6, and where the backend cannot redirect the IPv6 traffic, as the iptables backend without ip6tables. Serve logs it.
 type Config struct {
 	// Backend is the redirect backend that captures the traffic, one of Backends; empty is DefaultBackend.
-	Backend string `json:"backend,omitempty"`
+	Backend string
 	// Listen is the address the listener and the UDP socket of the capture are opened on; empty is ListenAddr.
 	// The redirected traffic has to reach it: it is the host of ListenAddr with a port of the caller, or every address on Unix without UDP.
-	Listen string `json:"listen,omitempty"`
+	Listen string
 	// UDP captures the UDP traffic as well.
-	UDP bool `json:"udp,omitempty"`
+	UDP bool
 	// DNS captures the DNS queries, the UDP datagrams to port 53, even when the rest of the UDP traffic is not; it is unused with UDP, which captures them anyway.
 	// They are served as "udp" flows to port 53, which a netflow.ServeMux serves with the pattern ":53".
 	// Where the backend cannot tell the server a query was sent to, on a Linux kernel without nf_conntrack_netlink, the target of its flow is 0.0.0.0:53, or [::]:53 for an IPv6 query, and the handler answers it from a server of its own.
-	DNS bool `json:"dns,omitempty"`
+	DNS bool
 	// Bypass lists the destinations never redirected; empty redirects every destination.
-	// DefaultConfig sets it to the reserved ranges of prefixes.Reserved, such as 10.0.0.0/8, 127.0.0.0/8, 192.168.0.0/16, fc00::/7 and fe80::/10.
+	// DefaultConfig sets it to the blocks of addresses reserved by the IANA, such as 10.0.0.0/8, 127.0.0.0/8, 192.168.0.0/16, fc00::/7 and fe80::/10.
 	// The NAT64 prefix 64:ff9b::/96 is not among them: an IPv6-only network reaches the IPv4 Internet through it.
-	Bypass []netip.Prefix `json:"bypass,omitempty"`
+	Bypass []netip.Prefix
 	// Include lists the destinations within Bypass that are redirected all the same; it adds nothing to what an empty Bypass redirects already.
-	Include []netip.Prefix `json:"include,omitempty"`
+	Include []netip.Prefix
 	// UDPBypassPorts are the UDP ports never redirected; empty redirects every port.
 	// DefaultConfig sets them to 67, 68, 137, 138, 1900 and 5353, the DHCP, NetBIOS, SSDP and mDNS traffic of the local network.
-	UDPBypassPorts []int `json:"udp_bypass_ports,omitempty"`
+	UDPBypassPorts []int
 }
 
 // DefaultConfig returns the Config of the default capture: TCP only, through DefaultBackend, leaving the reserved ranges and the UDP ports of the local network alone.
 // Each call returns lists of its own, the caller is free to change them.
 func DefaultConfig() Config {
 	return Config{
-		Bypass:         prefixes.Reserved(),
+		Bypass:         reserved.Prefixes(),
 		UDPBypassPorts: slices.Clone(redirect.DefaultBypassPorts),
 	}
 }
@@ -94,11 +94,12 @@ func (c *Capture) Close() error {
 }
 
 // Clean removes the rules left over by a run of cfg.Backend that did not shut down cleanly.
-// A ctx that ended already stops it before it starts; once started, it removes every rule it finds, as stopping midway would leave some behind.
-func Clean(ctx context.Context, cfg Config) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+//
+// The rules are state of the packet filter, which the system keeps for the whole machine whatever becomes of the process that installed them:
+// a process killed before Close leaves every destination of cfg redirected to a listener that is gone, which breaks those connections until the rules are removed.
+// Clean, or the next Open, is the only way they go; a supervisor that restarts the process after a crash should call it first, as one would run cmd/tproxy -clean by hand.
+// It needs administrator privileges and does not prompt for them.
+func Clean(cfg Config) error {
 	return engine.Clean(engine.Config(cfg))
 }
 
@@ -106,10 +107,6 @@ func Clean(ctx context.Context, cfg Config) error {
 type Options struct {
 	// AnswerTimeout is how long a handler may leave a TCP flow neither accepted nor rejected before Serve rejects it and ends its ctx; 0 means 30s.
 	AnswerTimeout time.Duration
-	// KeepAliveIdle is how long the client of a captured TCP connection may stay silent before Serve sends it keepalive probes; 0 means 60s, a negative value leaves the system's.
-	KeepAliveIdle time.Duration
-	// KeepAliveInterval is the time between those probes, of which 9 in a row go unanswered before a Read blocked on the conn fails; 0 means 15s, a negative value leaves the system's.
-	KeepAliveInterval time.Duration
 	// MaxUDPSessions is how many UDP sessions, one for each socket of a client, may be live at once; one more ends the session whose last datagram is the oldest.
 	// 0 means 4096, a negative value no limit.
 	MaxUDPSessions int
