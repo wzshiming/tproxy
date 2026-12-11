@@ -1,0 +1,182 @@
+package divert
+
+import (
+	"encoding/binary"
+	"math/rand/v2"
+	"syscall"
+	"testing"
+)
+
+// fullChecksum is the checksum of a TCP or UDP header and its payload, the IP header of packet gives the pseudo header, computed from scratch as the stack checks it.
+func fullChecksum(packet []byte, ipv6 bool) uint16 {
+	proto, src, dst, header, ok := transport(packet, ipv6)
+	if !ok {
+		panic("not a TCP or UDP packet")
+	}
+	var sum uint32
+	add := func(b []byte) {
+		for i := 0; i+1 < len(b); i += 2 {
+			sum += uint32(binary.BigEndian.Uint16(b[i:]))
+		}
+		if len(b)%2 == 1 {
+			sum += uint32(b[len(b)-1]) << 8
+		}
+	}
+	add(src)
+	add(dst)
+	sum += uint32(proto) + uint32(len(header))
+	at := checksumOffset(proto)
+	saved := binary.BigEndian.Uint16(header[at:])
+	binary.BigEndian.PutUint16(header[at:], 0)
+	add(header)
+	binary.BigEndian.PutUint16(header[at:], saved)
+	for sum>>16 != 0 {
+		sum = sum&0xffff + sum>>16
+	}
+	return ^uint16(sum)
+}
+
+// randomPacket builds a TCP or UDP packet of the family with random addresses, ports and payload, of a valid checksum.
+func randomPacket(r *rand.Rand, proto uint8, ipv6 bool) []byte {
+	headerLen := 8
+	if proto == syscall.IPPROTO_TCP {
+		headerLen = 20
+	}
+	payload := r.IntN(64)
+	var packet []byte
+	if ipv6 {
+		packet = make([]byte, ipv6HeaderLen+headerLen+payload)
+		packet[0] = 6 << 4
+		binary.BigEndian.PutUint16(packet[4:6], uint16(headerLen+payload))
+		packet[6] = proto
+		for i := 8; i < 40; i++ {
+			packet[i] = byte(r.Uint32())
+		}
+	} else {
+		packet = make([]byte, 20+headerLen+payload)
+		packet[0] = 4<<4 | 5
+		binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
+		packet[9] = proto
+		for i := 12; i < 20; i++ {
+			packet[i] = byte(r.Uint32())
+		}
+	}
+	_, _, _, header, _ := transport(packet, ipv6)
+	for i := range header {
+		header[i] = byte(r.Uint32())
+	}
+	if proto == syscall.IPPROTO_TCP {
+		header[12] = 5 << 4
+	} else {
+		binary.BigEndian.PutUint16(header[4:6], uint16(len(header)))
+	}
+	binary.BigEndian.PutUint16(header[checksumOffset(proto):], fullChecksum(packet, ipv6))
+	return packet
+}
+
+// TestAdjustPorts checks that the checksum adjusted for a reflection, the addresses swapped and the ports rewritten, is the one computed from scratch.
+func TestAdjustPorts(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	for _, proto := range []uint8{syscall.IPPROTO_TCP, syscall.IPPROTO_UDP} {
+		for _, ipv6 := range []bool{false, true} {
+			for range 2000 {
+				packet := randomPacket(r, proto, ipv6)
+				_, src, dst, header, _ := transport(packet, ipv6)
+				var old [4]byte
+				copy(old[:], header[:4])
+				swapAddrs(src, dst)
+				binary.BigEndian.PutUint16(header[0:2], uint16(r.Uint32()))
+				binary.BigEndian.PutUint16(header[2:4], uint16(r.Uint32()))
+				adjustPorts(proto, header, old)
+
+				got := binary.BigEndian.Uint16(header[checksumOffset(proto):])
+				want := fullChecksum(packet, ipv6)
+				if proto == syscall.IPPROTO_UDP && want == 0 {
+					want = 0xffff
+				}
+				// 0 and 0xffff are the same sum, in one's complement.
+				if got != want && !(proto == syscall.IPPROTO_TCP && got^want == 0xffff && (got == 0 || want == 0)) {
+					t.Fatalf("proto %d, IPv6 %v: the adjusted checksum is %#04x, want %#04x\n% x", proto, ipv6, got, want, packet)
+				}
+			}
+		}
+	}
+}
+
+// swapAddrs swaps the addresses of a packet, as the reflection does.
+func swapAddrs(src, dst []byte) {
+	var tmp [16]byte
+	n := copy(tmp[:], dst)
+	copy(dst, src)
+	copy(src, tmp[:n])
+}
+
+// TestAdjustPortsWithoutUDPChecksum checks that an IPv4 datagram without a checksum is left without one.
+func TestAdjustPortsWithoutUDPChecksum(t *testing.T) {
+	header := make([]byte, 8)
+	binary.BigEndian.PutUint16(header[0:2], 1234)
+	binary.BigEndian.PutUint16(header[2:4], 53)
+	var old [4]byte
+	copy(old[:], header[:4])
+	binary.BigEndian.PutUint16(header[0:2], 4321)
+	adjustPorts(syscall.IPPROTO_UDP, header, old)
+	if got := binary.BigEndian.Uint16(header[6:8]); got != 0 {
+		t.Fatalf("the checksum is %#04x, want it left at 0", got)
+	}
+}
+
+// ipv4HeaderValid reports whether the checksum of the IPv4 header of packet is right: the header sums to all ones.
+func ipv4HeaderValid(packet []byte) bool {
+	var sum uint32
+	for i := 0; i < int(packet[0]&0x0f)*4; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(packet[i:]))
+	}
+	for sum>>16 != 0 {
+		sum = sum&0xffff + sum>>16
+	}
+	return sum == 0xffff
+}
+
+// TestSetIPv4Checksum checks the checksum of IPv4 headers with and without options, over one left at zero or another value.
+func TestSetIPv4Checksum(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 4))
+	for _, words := range []int{5, 6, 15} {
+		for range 500 {
+			packet := make([]byte, words*4+8)
+			for i := range packet {
+				packet[i] = byte(r.Uint32())
+			}
+			packet[0] = 4<<4 | byte(words)
+			if r.IntN(2) == 0 {
+				packet[10], packet[11] = 0, 0
+			}
+			setIPv4Checksum(packet)
+			if !ipv4HeaderValid(packet) {
+				t.Fatalf("the checksum of the header of %d words is not right:\n% x", words, packet)
+			}
+		}
+	}
+}
+
+func TestPacketLen(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 4))
+	v4 := randomPacket(r, syscall.IPPROTO_TCP, false)
+	v6 := randomPacket(r, syscall.IPPROTO_UDP, true)
+	batch := append(append([]byte(nil), v4...), v6...)
+	if got := packetLen(batch); got != len(v4) {
+		t.Fatalf("packetLen of an IPv4 packet followed by another = %d, want %d", got, len(v4))
+	}
+	if got := packetLen(batch[len(v4):]); got != len(v6) {
+		t.Fatalf("packetLen of an IPv6 packet = %d, want %d", got, len(v6))
+	}
+	for name, b := range map[string][]byte{
+		"empty":          nil,
+		"cut short":      v4[:len(v4)-1],
+		"short header":   v6[:20],
+		"another family": append([]byte{5 << 4}, v4[1:]...),
+	} {
+		if got := packetLen(b); got != 0 {
+			t.Errorf("packetLen(%s) = %d, want 0", name, got)
+		}
+	}
+}
