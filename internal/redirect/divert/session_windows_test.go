@@ -383,11 +383,20 @@ func TestRewriteIPv6(t *testing.T) {
 	expectPassed(t, session, udp6Packet(testRemote6, testLocal6, 61000, 51820), false)
 	expectPassed(t, session, udp6Packet(testLocal6, testRemote6, 51820, 61000), true)
 
-	// The loop of the IPv4 traffic does not look at the IPv6 traffic, and an IPv6 packet with an extension header is never looked at.
+	// The loop of the IPv4 traffic does not look at the IPv6 traffic.
 	expectPassed(t, &divertSession{snetPort: 1080}, tcp6Packet(testLocal6, testRemote6, 50003, 443, tcpSYN), true)
-	extension := tcp6Packet(testLocal6, testRemote6, 50004, 443, tcpSYN)
-	extension[6] = 0 // a hop-by-hop options header
-	expectPassed(t, session, extension, true)
+
+	// The options for the hops and the destination are kept, the ports behind them are rewritten.
+	options := extensionHeader(extensionHeader(nil, ipv6HopByHop, 0), ipv6DestinationOptions, 1)
+	expectReflected(t, session,
+		withExtensions(tcp6Packet(testLocal6, testRemote6, 50004, 443, tcpSYN), options),
+		withExtensions(tcp6Packet(testRemote6, testLocal6, 50004, 1080, tcpSYN), options))
+	expectReflected(t, session,
+		withExtensions(udp6Packet(testLocal6, testRemote6, 50006, 443), options),
+		withExtensions(udp6Packet(testRemote6, testLocal6, 50006, 1081), options))
+
+	// A routing header changes the destination the checksum covers, the packet is left alone.
+	expectPassed(t, session, withExtensions(tcp6Packet(testLocal6, testRemote6, 50007, 443, tcpSYN), extensionHeader(nil, 43, 0)), true)
 	expectPassed(t, session, tcp6Packet(testLocal6, testRemote6, 50005, 443, tcpSYN)[:44], true)
 }
 
@@ -438,6 +447,13 @@ func tcp6Packet(src, dst [16]byte, srcPort, dstPort uint16, flags uint8) []byte 
 	binary.BigEndian.PutUint16(packet[42:44], dstPort)
 	packet[53] = flags
 	return packet
+}
+
+// withExtensions puts the IPv6 extension headers of extensionHeader between the IPv6 header of packet and its TCP or UDP header.
+func withExtensions(packet, extensions []byte) []byte {
+	proto := packet[6]
+	b := append(append(bytes.Clone(packet[:ipv6HeaderLen]), extensions...), packet[ipv6HeaderLen:]...)
+	return chain(b[:ipv6HeaderLen+len(extensions)], proto)[:len(b)]
 }
 
 func udp6Packet(src, dst [16]byte, srcPort, dstPort uint16) []byte {
