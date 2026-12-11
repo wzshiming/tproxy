@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
 	"os"
 	"os/exec"
 	"strings"
@@ -59,19 +58,6 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
-}
-
-// testCaptureLog returns what the log package writes until the test ends, without its date and time.
-func testCaptureLog(t *testing.T) *syncBuffer {
-	logged := &syncBuffer{}
-	flags, out := log.Flags(), log.Writer()
-	log.SetFlags(0)
-	log.SetOutput(logged)
-	t.Cleanup(func() {
-		log.SetFlags(flags)
-		log.SetOutput(out)
-	})
-	return logged
 }
 
 // testRunMainTimeout bounds a child of testRunMain, which exits within flag parsing.
