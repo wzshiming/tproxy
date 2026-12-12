@@ -26,8 +26,8 @@ type family struct {
 	localHost netip.Addr
 	// flowSourceHosts and flowSourcePool are the translation that gives every UDP flow a source of its own on lo0: the addresses and how one is picked among them.
 	flowSourceHosts, flowSourcePool string
-	// proxy matches the traffic of the proxy.
-	proxy string
+	// proxy matches the traffic of the proxy, and proxyDNS the DNS queries among it.
+	proxy, proxyDNS string
 	// networks keeps the networks of the family.
 	networks func([]string) []string
 }
@@ -43,6 +43,7 @@ var (
 		flowSourcePool:  " random",
 		// The proxy marks its own traffic with a TOS value.
 		proxy:    fmt.Sprintf("from any to any tos 0x%02x", mark.TOS),
+		proxyDNS: fmt.Sprintf("from any to any port 53 tos 0x%02x", mark.TOS),
 		networks: cidr.IPv4Only,
 	}
 	// pf matches no TOS on the IPv6 traffic, the proxy sends it from a port of a reserved range instead. Every flow comes from ::1 with a port of its own, which pf picks, there is no other address on lo0 to give it.
@@ -54,6 +55,7 @@ var (
 		localHost:       netip.MustParseAddr(localHost6),
 		flowSourceHosts: localHost6,
 		proxy:           fmt.Sprintf("from any port %d:%d to any", mark.ReservedPortLow, mark.ReservedPortHigh),
+		proxyDNS:        fmt.Sprintf("from any port %d:%d to any port 53", mark.ReservedPortLow, mark.ReservedPortHigh),
 		networks:        cidr.IPv6Only,
 	}
 )
@@ -122,8 +124,9 @@ func (pf *Redirector) filterRules(buf *strings.Builder, f *family, ports spec.Po
 	// The traffic of the proxy has to leave the machine directly or it would be redirected to the proxy again.
 	fmt.Fprintf(buf, "pass out quick on $dev %s proto { tcp, udp } %s\n", f.af, f.proxy)
 	if ports.DNS != 0 {
-		// The DNS queries are sent to lo0 whatever server they are sent to, even one of the bypassed networks. A datagram is sent to lo0 without a state, the state of its flow is the one the nat rule creates there, bound to lo0, see the UDP rules below.
-		fmt.Fprintf(buf, "pass out quick on $dev route-to $lo %s proto udp from any to any port 53 no state\n", f.af)
+		// The DNS queries are sent to lo0 whatever server they are sent to, even one of the bypassed networks, and whatever interface they leave through: the server of a VPN is reached through an interface of its own, not that of the default route, such as the 100.100.100.100 of Tailscale through its utun. The queries the proxy sends on leave that way as well, they must not come back to it. A datagram is sent to lo0 without a state, the state of its flow is the one the nat rule creates there, bound to lo0, see the UDP rules below.
+		fmt.Fprintf(buf, "pass out quick on ! $lo %s proto udp %s\n", f.af, f.proxyDNS)
+		fmt.Fprintf(buf, "pass out quick on ! $lo route-to $lo %s proto udp from any to any port 53 no state\n", f.af)
 		fmt.Fprintf(buf, "pass out quick on $lo %s proto udp from any to any port 53 keep state (if-bound)\n", f.af)
 	}
 	fmt.Fprintf(buf, "pass out quick on $dev %s proto { tcp, udp } from any to <%s>\n", f.af, f.table)

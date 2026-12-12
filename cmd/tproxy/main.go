@@ -108,10 +108,10 @@ func parseFlags(args []string) settings {
 	flag.BoolVar(&s.clean, "clean", false, "remove the rules left over by an earlier run and exit")
 	relayFlags(flag.CommandLine, &s.relay)
 	dnsFlag := flag.Lookup("dns")
-	dnsFlag.Usage = strings.Replace(dnsFlag.Usage, " (default", "; given, the DNS queries are captured even without -udp (default", 1)
+	dnsFlag.Usage = strings.Replace(dnsFlag.Usage, " (default", "; given, the DNS queries are captured whatever server they are sent to, even one of -bypass and without -udp (default", 1)
 	for _, name := range []string{"dns-filter-ipv4", "dns-filter-ipv6"} {
 		f := flag.Lookup(name)
-		f.Usage += "; given, the DNS queries are captured even without -udp"
+		f.Usage += "; given, the DNS queries are captured whatever server they are sent to, even one of -bypass and without -udp"
 	}
 	// The flag set exits on an argument that is no flag of it, and on -h.
 	flag.CommandLine.Parse(args)

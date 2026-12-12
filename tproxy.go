@@ -45,8 +45,8 @@ type Config struct {
 	Listen string
 	// UDP captures the UDP traffic as well.
 	UDP bool
-	// DNS captures the DNS queries, the UDP datagrams to port 53, even when the rest of the UDP traffic is not; it is unused with UDP, which captures them anyway.
-	// Without UDP the queries are captured whatever server they are sent to, even one in Bypass, where the server of a local network or of the machine itself usually is; with UDP they are captured like the rest of the UDP traffic, Bypass applies to them.
+	// DNS captures the DNS queries, the UDP datagrams to port 53, whatever server they are sent to, even one in Bypass, where the server of a local network, of the machine itself or of a VPN, such as the 100.100.100.100 of Tailscale, usually is.
+	// It does so with UDP as well: the queries go to a socket of their own then, not with the rest of the UDP traffic, which leaves those to the servers of Bypass alone; without DNS, UDP captures them like the rest of its traffic, Bypass applies to them.
 	// They are served as "udp" flows to port 53, which a netflow.ServeMux serves with the pattern ":53".
 	// Where the backend cannot tell the server a query was sent to, on a Linux kernel without nf_conntrack_netlink, the target of its flow is 0.0.0.0:53, or [::]:53 for an IPv6 query, and the handler answers it from a server of its own.
 	DNS bool

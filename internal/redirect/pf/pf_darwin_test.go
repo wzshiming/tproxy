@@ -77,7 +77,9 @@ func TestAnchorRuleset(t *testing.T) {
 		"nat on $lo inet proto udp from any to any port 53 -> 127.64.0.0/10 port 45000:65535 random",
 		"no rdr on $lo inet proto udp from any port 40000:44999 to any port 53",
 		"rdr on $lo inet proto udp from any to any port 53 -> 127.0.0.1 port 1053",
-		"pass out quick on $dev route-to $lo inet proto udp from any to any port 53 no state",
+		// The server of a VPN, such as the 100.100.100.100 of Tailscale, is reached through an interface of its own, the queries are captured whatever interface they leave through, except those of the proxy.
+		"pass out quick on ! $lo inet proto udp from any to any port 53 tos 0x2e",
+		"pass out quick on ! $lo route-to $lo inet proto udp from any to any port 53 no state",
 		"pass out quick on $lo inet proto udp from any to any port 53 keep state (if-bound)",
 	} {
 		if !strings.Contains(withDNS, want) {
@@ -91,14 +93,18 @@ func TestAnchorRuleset(t *testing.T) {
 	if got := strings.Count(withDNS, "no rdr on $lo"); got != 2 {
 		t.Errorf("the DNS ruleset has %d translation exceptions, want 2:\n%s", got, withDNS)
 	}
-	if got := strings.Count(withDNS, "pass out quick on $dev"); got != 3 {
-		t.Errorf("the DNS ruleset has %d quick rules on the interface, want 3:\n%s", got, withDNS)
+	if got := strings.Count(withDNS, "pass out quick on $dev"); got != 2 {
+		t.Errorf("the DNS ruleset has %d quick rules on the interface, want 2:\n%s", got, withDNS)
+	}
+	if strings.Contains(withDNS, "on $dev route-to $lo inet proto udp from any to any port 53") {
+		t.Errorf("the DNS ruleset captures the queries on the interface of the default route alone:\n%s", withDNS)
 	}
 	// The DNS queries are captured whatever server they are sent to: their rules come before those that let the bypassed networks through, and after the one that lets the traffic of the proxy out.
 	for _, order := range [][2]string{
 		{"nat on $lo inet proto udp from any to any port 53", "no rdr on $lo inet proto { tcp, udp } from any to <TPROXY_BYPASS>"},
 		{"rdr on $lo inet proto udp from any to any port 53", "no rdr on $lo inet proto { tcp, udp } from any to <TPROXY_BYPASS>"},
 		{"tos 0x2e", "route-to $lo inet proto udp from any to any port 53"},
+		{"on ! $lo inet proto udp from any to any port 53 tos 0x2e", "route-to $lo inet proto udp from any to any port 53"},
 		{"route-to $lo inet proto udp from any to any port 53", "pass out quick on $dev inet proto { tcp, udp } from any to <TPROXY_BYPASS>"},
 	} {
 		if !(strings.Index(withDNS, order[0]) < strings.Index(withDNS, order[1])) {
@@ -370,7 +376,8 @@ func TestAnchorRulesetIPv6(t *testing.T) {
 		"nat on $lo inet6 proto udp from any to any port 53 -> ::1 port 45000:65535\n",
 		"no rdr on $lo inet6 proto udp from any port 40000:44999 to any port 53",
 		"no rdr on $lo inet6 proto { tcp, udp } from any to <TPROXY_BYPASS6>",
-		"pass out quick on $dev route-to $lo inet6 proto udp from any to any port 53 no state",
+		"pass out quick on ! $lo inet6 proto udp from any port 40000:44999 to any port 53",
+		"pass out quick on ! $lo route-to $lo inet6 proto udp from any to any port 53 no state",
 		"pass out quick on $lo inet6 proto udp from any to any port 53 keep state (if-bound)",
 		"rdr on $lo inet6 proto tcp from any to any port 1:65535 -> ::1 port 1080",
 		"rdr on $lo inet6 proto udp from any to any port 53 -> ::1 port 1053",

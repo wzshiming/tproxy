@@ -543,7 +543,7 @@ func (s *echoSocket) SetDeadline(t time.Time) error      { return nil }
 func (s *echoSocket) SetReadDeadline(t time.Time) error  { return nil }
 func (s *echoSocket) SetWriteDeadline(t time.Time) error { return nil }
 
-// TestServeListenConfig checks which way the datagrams go when the handler has a ListenConfig: through a socket of it for every client, while the connections keep going through the Dialer.
+// TestServeListenConfig checks which way the datagrams go when the handler has a ListenConfig: through a socket of it for every client, while the connections keep going through the Dialer, and the DNS queries through a capture of their own.
 func TestServeListenConfig(t *testing.T) {
 	fake := useFakeMachine(t)
 	dialer := startEchoDialer(t)
@@ -565,9 +565,12 @@ func TestServeListenConfig(t *testing.T) {
 
 	echoed(t, dialLoopback(t, "tcp", ports.TCP), "hello-stream")
 	dialer.expect(t, "tcp "+fakeDestination)
-	if ports.DNS != 0 {
-		t.Fatalf("a Capture of the datagrams opened a DNS capture as well: %+v", ports)
+	// The DNS queries have a capture of their own with the rest of the datagrams as well, the rules send to it the queries to every server, even one of the bypassed networks.
+	if ports.DNS == 0 || ports.DNS == ports.UDP {
+		t.Fatalf("a Capture of the datagrams and the DNS queries redirects to %+v, want a DNS relay of its own", ports)
 	}
+	echoed(t, dialLoopback(t, "udp", ports.DNS), "who-is-example")
+	dialer.expect(t, "dns "+fakeDNSTarget)
 
 	call.cancel()
 	if err := call.wait(t); !errors.Is(err, context.Canceled) {
