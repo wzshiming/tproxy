@@ -180,7 +180,8 @@ func (s *divertSession) rewrite(packet []byte, addr *windivert.Address, now time
 	}
 
 	localPort := s.localPort(proto, dstPort)
-	if localPort == 0 || s.bypassed(dst) {
+	// A DNS query is redirected whatever server it is sent to, see Redirector.filter.
+	if localPort == 0 || (s.bypassed(dst) && !s.isQuery(proto, dstPort)) {
 		return actionPass
 	}
 
@@ -228,13 +229,18 @@ func (s *divertSession) isAnswer(proto uint8, srcPort uint16) bool {
 	return false
 }
 
+// isQuery reports whether the packet is a DNS query the DNS relay takes.
+func (s *divertSession) isQuery(proto uint8, dstPort uint16) bool {
+	return proto == syscall.IPPROTO_UDP && dstPort == dnsPortNumber && s.dnsPort != 0
+}
+
 // localPort is the relay a packet of a client has to be reflected to, 0 when the protocol is not redirected.
 func (s *divertSession) localPort(proto uint8, dstPort uint16) uint16 {
 	switch proto {
 	case syscall.IPPROTO_TCP:
 		return s.snetPort
 	case syscall.IPPROTO_UDP:
-		if dstPort == dnsPortNumber && s.dnsPort != 0 {
+		if s.isQuery(proto, dstPort) {
 			return s.dnsPort
 		}
 		return s.udpPort

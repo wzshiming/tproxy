@@ -72,33 +72,31 @@ func (pf *Redirector) anchorRuleset(ports spec.Ports) string {
 	return buf.String()
 }
 
-// udpPorts returns the UDP ports that are redirected, empty when none is.
-func udpPorts(ports spec.Ports) string {
-	switch {
-	case ports.UDP != 0:
-		// The whole UDP range covers the DNS relay as well.
-		return "1:65535"
-	case ports.DNS != 0:
-		return "53"
-	}
-	return ""
-}
+// relayPorts are the source ports of the sockets of the proxy, the queries the DNS relay sends on to a server of the machine itself come from one of them and must reach it untouched.
+var relayPorts = fmt.Sprintf("%d:%d", mark.ReservedPortLow, mark.ReservedPortHigh)
 
 // translationRules writes the translation rules of a family.
 //
 // Every rule is bound to its family. Without it the route-to rules below would send the traffic of the other family to lo0 as well, where no rdr rule can pick it up.
 //
-// The first matching translation rule wins, so the exceptions come first. Traffic between local addresses reaches lo0 without ever passing through the physical interface, without these rules it would be redirected too.
+// The first matching translation rule wins, so the exceptions come first. Traffic between local addresses reaches lo0 without ever passing through the physical interface, without these rules it would be redirected too. The DNS queries come before them: they are captured whatever server they are sent to, the usual one is on the local network or on the machine itself, in the bypassed networks.
 func (pf *Redirector) translationRules(buf *strings.Builder, f *family, ports spec.Ports) {
 	bypassPorts := pf.bypassPortList()
-	udpPorts := udpPorts(ports)
-	if udpPorts != "" {
-		// A datagram gets a source of its own on its way to lo0, an address and a port no other flow has. pf knows a translated flow by the two ends the relay sees, the socket of the relay and the source of the datagram, and a socket that talks to two destinations would be one source for both: the rdr rule could not translate the second one, and its datagrams would be dropped. The answers find their way back through the same state.
+	// A datagram gets a source of its own on its way to lo0, an address and a port no other flow has. pf knows a translated flow by the two ends the relay sees, the socket of the relay and the source of the datagram, and a socket that talks to two destinations would be one source for both: the rdr rule could not translate the second one, and its datagrams would be dropped. The answers find their way back through the same state.
+	if ports.DNS != 0 {
+		fmt.Fprintf(buf, "no nat on $lo %s proto udp from any port %s to any port 53\n", f.af, relayPorts)
+		fmt.Fprintf(buf, "nat on $lo %s proto udp from any to any port 53 -> %s\n", f.af, f.flowSources)
+	}
+	if ports.UDP != 0 {
 		fmt.Fprintf(buf, "no nat on $lo %s proto udp from any to <%s>\n", f.af, f.table)
-		if ports.UDP != 0 && bypassPorts != "" {
+		if bypassPorts != "" {
 			fmt.Fprintf(buf, "no nat on $lo %s proto udp from any to any port %s\n", f.af, bypassPorts)
 		}
-		fmt.Fprintf(buf, "nat on $lo %s proto udp from any to any port %s -> %s\n", f.af, udpPorts, f.flowSources)
+		fmt.Fprintf(buf, "nat on $lo %s proto udp from any to any port 1:65535 -> %s\n", f.af, f.flowSources)
+	}
+	if ports.DNS != 0 {
+		fmt.Fprintf(buf, "no rdr on $lo %s proto udp from any port %s to any port 53\n", f.af, relayPorts)
+		fmt.Fprintf(buf, "rdr on $lo %s proto udp from any to any port 53 -> %s port %d\n", f.af, f.localHost, ports.DNS)
 	}
 	fmt.Fprintf(buf, "no rdr on $lo %s proto { tcp, udp } from any to <%s>\n", f.af, f.table)
 	if ports.UDP != 0 && bypassPorts != "" {
@@ -106,9 +104,6 @@ func (pf *Redirector) translationRules(buf *strings.Builder, f *family, ports sp
 	}
 	if ports.TCP != 0 {
 		fmt.Fprintf(buf, "rdr on $lo %s proto tcp from any to any port 1:65535 -> %s port %d\n", f.af, f.localHost, ports.TCP)
-	}
-	if ports.DNS != 0 {
-		fmt.Fprintf(buf, "rdr on $lo %s proto udp from any to any port 53 -> %s port %d\n", f.af, f.localHost, ports.DNS)
 	}
 	if ports.UDP != 0 {
 		fmt.Fprintf(buf, "rdr on $lo %s proto udp from any to any port 1:65535 -> %s port %d\n", f.af, f.localHost, ports.UDP)
@@ -118,10 +113,14 @@ func (pf *Redirector) translationRules(buf *strings.Builder, f *family, ports sp
 // filterRules writes the filter rules of a family.
 func (pf *Redirector) filterRules(buf *strings.Builder, f *family, ports spec.Ports) {
 	bypassPorts := pf.bypassPortList()
-	udpPorts := udpPorts(ports)
 
 	// The traffic of the proxy has to leave the machine directly or it would be redirected to the proxy again.
 	fmt.Fprintf(buf, "pass out quick on $dev %s proto { tcp, udp } %s\n", f.af, f.proxy)
+	if ports.DNS != 0 {
+		// The DNS queries are sent to lo0 whatever server they are sent to, even one of the bypassed networks. A datagram is sent to lo0 without a state, the state of its flow is the one the nat rule creates there, bound to lo0, see the UDP rules below.
+		fmt.Fprintf(buf, "pass out quick on $dev route-to $lo %s proto udp from any to any port 53 no state\n", f.af)
+		fmt.Fprintf(buf, "pass out quick on $lo %s proto udp from any to any port 53 keep state (if-bound)\n", f.af)
+	}
 	fmt.Fprintf(buf, "pass out quick on $dev %s proto { tcp, udp } from any to <%s>\n", f.af, f.table)
 	if ports.UDP != 0 && bypassPorts != "" {
 		// The bypassed ports carry the traffic the machine needs to find its way around the local network, it has to leave directly.
@@ -134,10 +133,10 @@ func (pf *Redirector) filterRules(buf *strings.Builder, f *family, ports spec.Po
 	if ports.TCP != 0 {
 		fmt.Fprintf(buf, "pass out on $dev route-to $lo %s proto tcp from any to any port 1:65535 flags S/SA keep state\n", f.af)
 	}
-	if udpPorts != "" {
+	if ports.UDP != 0 {
 		// A datagram is sent to lo0 without a state, the state of its flow is the one the nat rule creates there. Both would be known by the socket of the client and the destination, pf keeps only one of them. That state is bound to lo0: a state follows its flow on every interface otherwise, and the next datagram would be translated on its way out of $dev and never reach lo0.
-		fmt.Fprintf(buf, "pass out on $dev route-to $lo %s proto udp from any to any port %s no state\n", f.af, udpPorts)
-		fmt.Fprintf(buf, "pass out quick on $lo %s proto udp from any to ! <%s> port %s keep state (if-bound)\n", f.af, f.table, udpPorts)
+		fmt.Fprintf(buf, "pass out on $dev route-to $lo %s proto udp from any to any port 1:65535 no state\n", f.af)
+		fmt.Fprintf(buf, "pass out quick on $lo %s proto udp from any to ! <%s> port 1:65535 keep state (if-bound)\n", f.af, f.table)
 	}
 }
 

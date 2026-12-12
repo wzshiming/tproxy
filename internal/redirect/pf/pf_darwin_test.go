@@ -72,12 +72,13 @@ func TestAnchorRuleset(t *testing.T) {
 
 	withDNS := pf.anchorRuleset(spec.Ports{TCP: 1080, DNS: 1053})
 	for _, want := range []string{
-		// Every flow gets a source of its own on lo0, see anchorRuleset.
-		"no nat on $lo inet proto udp from any to <TPROXY_BYPASS>",
+		// Every flow gets a source of its own on lo0, see anchorRuleset. The queries of the DNS relay to a server of the machine itself keep theirs.
+		"no nat on $lo inet proto udp from any port 40000:44999 to any port 53",
 		"nat on $lo inet proto udp from any to any port 53 -> 127.64.0.0/10 random",
+		"no rdr on $lo inet proto udp from any port 40000:44999 to any port 53",
 		"rdr on $lo inet proto udp from any to any port 53 -> 127.0.0.1 port 1053",
-		"pass out on $dev route-to $lo inet proto udp from any to any port 53 no state",
-		"pass out quick on $lo inet proto udp from any to ! <TPROXY_BYPASS> port 53 keep state (if-bound)",
+		"pass out quick on $dev route-to $lo inet proto udp from any to any port 53 no state",
+		"pass out quick on $lo inet proto udp from any to any port 53 keep state (if-bound)",
 	} {
 		if !strings.Contains(withDNS, want) {
 			t.Errorf("the DNS ruleset is missing %q:\n%s", want, withDNS)
@@ -86,12 +87,26 @@ func TestAnchorRuleset(t *testing.T) {
 	if got := strings.Count(withDNS, "no nat on $lo"); got != 1 {
 		t.Errorf("the DNS ruleset has %d exceptions to the sources of the flows, want 1:\n%s", got, withDNS)
 	}
-	// The only exceptions are the bypassed networks and the marked traffic of the proxy, no single server is left out of the redirection.
-	if got := strings.Count(withDNS, "no rdr on $lo"); got != 1 {
-		t.Errorf("the DNS ruleset has %d translation exceptions, want 1:\n%s", got, withDNS)
+	// The only exceptions are the bypassed networks and the traffic of the proxy, no single server is left out of the redirection.
+	if got := strings.Count(withDNS, "no rdr on $lo"); got != 2 {
+		t.Errorf("the DNS ruleset has %d translation exceptions, want 2:\n%s", got, withDNS)
 	}
-	if got := strings.Count(withDNS, "pass out quick on $dev"); got != 2 {
-		t.Errorf("the DNS ruleset lets %d kinds of traffic out untouched, want 2:\n%s", got, withDNS)
+	if got := strings.Count(withDNS, "pass out quick on $dev"); got != 3 {
+		t.Errorf("the DNS ruleset has %d quick rules on the interface, want 3:\n%s", got, withDNS)
+	}
+	// The DNS queries are captured whatever server they are sent to: their rules come before those that let the bypassed networks through, and after the one that lets the traffic of the proxy out.
+	for _, order := range [][2]string{
+		{"nat on $lo inet proto udp from any to any port 53", "no rdr on $lo inet proto { tcp, udp } from any to <TPROXY_BYPASS>"},
+		{"rdr on $lo inet proto udp from any to any port 53", "no rdr on $lo inet proto { tcp, udp } from any to <TPROXY_BYPASS>"},
+		{"tos 0x2e", "route-to $lo inet proto udp from any to any port 53"},
+		{"route-to $lo inet proto udp from any to any port 53", "pass out quick on $dev inet proto { tcp, udp } from any to <TPROXY_BYPASS>"},
+	} {
+		if !(strings.Index(withDNS, order[0]) < strings.Index(withDNS, order[1])) {
+			t.Errorf("%q comes after %q:\n%s", order[0], order[1], withDNS)
+		}
+	}
+	if strings.Contains(withDNS, "1:65535 no state") || strings.Contains(withDNS, "<TPROXY_BYPASS> port") {
+		t.Errorf("the DNS ruleset redirects the rest of the UDP traffic:\n%s", withDNS)
 	}
 
 	withUDP := pf.anchorRuleset(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053})
@@ -112,21 +127,22 @@ func TestAnchorRuleset(t *testing.T) {
 	if strings.Contains(withUDP, "inet proto udp from any to any port 1:65535 keep state") {
 		t.Fatalf("the UDP ruleset keeps a state for the datagrams it sends to lo0:\n%s", withUDP)
 	}
-	if exceptionAt, natAt := strings.Index(withUDP, "no nat on $lo"), strings.Index(withUDP, "\nnat on $lo"); !(exceptionAt < natAt) {
+	if exceptionAt, natAt := strings.Index(withUDP, "no nat on $lo inet proto udp from any to <TPROXY_BYPASS>"), strings.Index(withUDP, "\nnat on $lo inet proto udp from any to any port 1:65535"); !(exceptionAt < natAt) {
 		t.Fatalf("the exceptions to the sources of the flows come too late:\n%s", withUDP)
 	}
-	// A translation rule is picked by the first match, the exceptions and the DNS relay have to come before the whole range.
-	bypassAt := strings.Index(withUDP, "no rdr on $lo inet proto udp")
+	// A translation rule is picked by the first match: the DNS relay comes first, whatever server a query is sent to, then the exceptions, and then the whole range.
 	dnsAt := strings.Index(withUDP, "rdr on $lo inet proto udp from any to any port 53")
+	bypassAt := strings.Index(withUDP, "no rdr on $lo inet proto { tcp, udp } from any to <TPROXY_BYPASS>")
+	portsAt := strings.Index(withUDP, "no rdr on $lo inet proto udp from any to any port {")
 	rangeAt := strings.Index(withUDP, "rdr on $lo inet proto udp from any to any port 1:65535")
-	if !(bypassAt < dnsAt && dnsAt < rangeAt) {
+	if !(dnsAt < bypassAt && bypassAt < portsAt && portsAt < rangeAt) {
 		t.Fatalf("the UDP translation rules are out of order:\n%s", withUDP)
 	}
-	if strings.Contains(withUDP, "route-to $lo inet proto udp from any to any port 53 ") {
-		t.Fatalf("the UDP ruleset routes DNS to lo0 twice:\n%s", withUDP)
+	if got := strings.Count(withUDP, "route-to $lo inet proto udp from any to any port 53 "); got != 1 {
+		t.Fatalf("the UDP ruleset routes DNS to lo0 %d times, want once:\n%s", got, withUDP)
 	}
-	if got := strings.Count(withUDP, "\nnat on $lo"); got != 1 {
-		t.Fatalf("the UDP ruleset gives the flows a source %d times, want once:\n%s", got, withUDP)
+	if got := strings.Count(withUDP, "\nnat on $lo"); got != 2 {
+		t.Fatalf("the UDP ruleset gives the flows a source %d times, want twice, for the DNS queries and the rest:\n%s", got, withUDP)
 	}
 
 	// Without a proxy for it the TCP traffic of the machine is left alone.
@@ -350,7 +366,12 @@ func TestAnchorRulesetIPv6(t *testing.T) {
 		"table <TPROXY_BYPASS6> { ",
 		"no nat on $lo inet6 proto udp from any to <TPROXY_BYPASS6>",
 		"nat on $lo inet6 proto udp from any to any port 1:65535 -> ::1\n",
+		"no nat on $lo inet6 proto udp from any port 40000:44999 to any port 53",
+		"nat on $lo inet6 proto udp from any to any port 53 -> ::1\n",
+		"no rdr on $lo inet6 proto udp from any port 40000:44999 to any port 53",
 		"no rdr on $lo inet6 proto { tcp, udp } from any to <TPROXY_BYPASS6>",
+		"pass out quick on $dev route-to $lo inet6 proto udp from any to any port 53 no state",
+		"pass out quick on $lo inet6 proto udp from any to any port 53 keep state (if-bound)",
 		"rdr on $lo inet6 proto tcp from any to any port 1:65535 -> ::1 port 1080",
 		"rdr on $lo inet6 proto udp from any to any port 53 -> ::1 port 1053",
 		"rdr on $lo inet6 proto udp from any to any port 1:65535 -> ::1 port 1081",
