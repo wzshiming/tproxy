@@ -1190,6 +1190,13 @@ func queryDNS(t *testing.T, query []byte) []byte {
 			t.Fatalf("failed to read the DNS answer: %v", err)
 		}
 	}
+	if runtime.GOOS == "darwin" {
+		local := conn.LocalAddr().String()
+		for _, args := range [][]string{{"-a", "tproxy", "-sn"}, {"-a", "tproxy", "-sr"}, {"-ss", "-v"}, {"-si"}} {
+			out, err := exec.Command("pfctl", args...).CombinedOutput()
+			t.Logf("DEBUG pfctl %v (client %s): %v\n%s", args, local, err, out)
+		}
+	}
 	t.Fatal("no answer to the DNS query")
 	return nil
 }
