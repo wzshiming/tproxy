@@ -77,7 +77,7 @@ type familyCapture struct {
 	ln     net.Listener
 	// pc is the socket of the UDP traffic, nil without Config.UDP.
 	pc net.PacketConn
-	// dns is the socket of the DNS queries, nil without Config.DNS or with Config.UDP.
+	// dns is the socket of the DNS queries, nil without Config.DNS. With Config.UDP as well it takes the queries pc would otherwise take, whatever server they are sent to.
 	dns   net.PacketConn
 	rules redirect.Redirector
 }
@@ -152,15 +152,16 @@ func (f *familyCapture) openSockets(ctx context.Context, cfg Config) (err error)
 	if err := redirect.CheckListenAddr(f.family, f.ln.Addr()); err != nil {
 		return fmt.Errorf("tproxy: %w", err)
 	}
-	switch {
-	case cfg.UDP:
+	if cfg.UDP {
 		if f.pc, err = lc.ListenPacket(ctx, "udp"+suffix, listen); err != nil {
 			return fmt.Errorf("tproxy: listen for UDP on %s: %w", listen, err)
 		}
 		if err := redirect.CheckPacketAddr(f.family, f.pc.LocalAddr()); err != nil {
 			return fmt.Errorf("tproxy: %w", err)
 		}
-	case cfg.DNS:
+	}
+	// The DNS queries get a socket of their own even with the rest of the UDP traffic: their rules come before those of the bypassed networks, where the server of the machine, of the local network or of a VPN such as the 100.100.100.100 of Tailscale usually is.
+	if cfg.DNS {
 		if f.dns, err = lc.ListenPacket(ctx, "udp"+suffix, dns); err != nil {
 			return fmt.Errorf("tproxy: listen for DNS on %s: %w", dns, err)
 		}

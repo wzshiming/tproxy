@@ -27,6 +27,7 @@ import (
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/bypass"
 	"github.com/wzshiming/tproxy/internal/redirect"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 const (
@@ -669,6 +670,28 @@ func TestE2EDNSToUpstreamServer(t *testing.T) {
 	}
 }
 
+// TestE2EDNSWithUDPToBypassedServer checks that the DNS queries are captured with the rest of the UDP traffic as well, whatever server they are sent to: the server of the machine, of its network or of a VPN, such as the 100.100.100.100 of Tailscale, is in the bypassed networks. The answer has to come from the handler, which refuses a query to a bypassed server, or answers it as the mirror where the backend cannot tell the server; a network may well answer the query itself.
+func TestE2EDNSWithUDPToBypassedServer(t *testing.T) {
+	requirePrivileges(t)
+
+	dnsAddr := startDNSUpstream(t)
+	runTProxy(t, testOptions{UDP: true, DNS: dnsAddr})
+
+	bypassed := netip.AddrPortFrom(netip.MustParseAddr(testDestination).Next(), 53).String()
+	query := dnsQuery(t, "bypassed.example.")
+	answer := queryDNSAt(t, bypassed, query)
+	if len(answer) < 4 || answer[0] != query[0] || answer[1] != query[1] || answer[2]&0x80 == 0 {
+		t.Fatalf("the answer of the query to %s is no answer to it: %x", bypassed, answer)
+	}
+	if refused := answer[3]&0x0f == byte(dnsmessage.RCodeRefused); !refused {
+		if addr, err := dnsAnswerOf(answer); err != nil || addr != testDNSAnswer {
+			t.Fatalf("the query to %s was not answered by the handler: %s, %v", bypassed, addr, err)
+		}
+	}
+	// The rest of the UDP traffic goes on through the capture of its own.
+	expectDNSAnswer(t, "captured.example.")
+}
+
 // TestE2EBypassSockets checks that the sockets of the bypass package are left alone by the redirection, a connection, a connected packet socket and an unconnected one. Nothing answers what they send to the test destination, what matters is that it never reaches the proxy. The packet sockets use the DNS port, the one UDP port every platform redirects.
 func TestE2EBypassSockets(t *testing.T) {
 	requirePrivileges(t)
@@ -1169,9 +1192,15 @@ func (f *forwarder) DialContext(ctx context.Context, network, address string) (n
 // queryDNS sends a UDP query to the redirected DNS destination and returns the answer. A datagram may be lost, the query is retried like a resolver would.
 func queryDNS(t *testing.T, query []byte) []byte {
 	t.Helper()
-	conn, err := net.Dial("udp", testDestinationDNS)
+	return queryDNSAt(t, testDestinationDNS, query)
+}
+
+// queryDNSAt is queryDNS with the query sent to server.
+func queryDNSAt(t *testing.T, server string, query []byte) []byte {
+	t.Helper()
+	conn, err := net.Dial("udp", server)
 	if err != nil {
-		t.Fatalf("failed to dial %s: %v", testDestinationDNS, err)
+		t.Fatalf("failed to dial %s: %v", server, err)
 	}
 	defer conn.Close()
 
