@@ -82,6 +82,11 @@ func TestFilter(t *testing.T) {
 	if strings.Contains(withDNS, "inbound") {
 		t.Fatalf("the filter should not capture anything that comes in without a UDP relay:\n%s", withDNS)
 	}
+	// The queries are captured whatever server they are sent to, even one of the networks that are never redirected otherwise.
+	query := "(udp and udp.DstPort == 53 and (udp.SrcPort < 40000 or udp.SrcPort > 44999))"
+	if !strings.Contains(withDNS, query) {
+		t.Fatalf("the filter leaves the queries to some servers alone, want %s:\n%s", query, withDNS)
+	}
 
 	withUDP := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, bypassRanges{v4: bypass})
 	for _, want := range []string{
@@ -95,9 +100,9 @@ func TestFilter(t *testing.T) {
 			t.Fatalf("the filter is missing %s:\n%s", want, withUDP)
 		}
 	}
-	// The whole UDP range covers the queries to port 53 as well.
-	if strings.Contains(withUDP, "udp.DstPort == 53") {
-		t.Fatalf("the filter still captures DNS on its own:\n%s", withUDP)
+	// The queries are captured on their own as well, the rest of the UDP traffic leaves the bypassed networks alone.
+	if !strings.Contains(withUDP, query) {
+		t.Fatalf("the filter leaves the queries to some servers alone, want %s:\n%s", query, withUDP)
 	}
 
 	// Without a proxy for it the TCP traffic of the machine is left alone.

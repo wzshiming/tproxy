@@ -675,7 +675,7 @@ func TestE2EBypassSockets(t *testing.T) {
 
 	fwd := startForwarder(t)
 	const dnsUpstream = "127.0.0.1:15353"
-	runTProxy(t, testOptions{Dialer: fwd, DNS: dnsUpstream})
+	runTProxy(t, testOptions{Dialer: fwd, DNS: dnsUpstream, Verbose: true})
 	ctx := context.Background()
 
 	dialer := &bypass.Dialer{Timeout: 3 * time.Second}
@@ -1188,6 +1188,13 @@ func queryDNS(t *testing.T, query []byte) []byte {
 		var netErr net.Error
 		if !errors.As(err, &netErr) || !netErr.Timeout() {
 			t.Fatalf("failed to read the DNS answer: %v", err)
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		local := conn.LocalAddr().String()
+		for _, args := range [][]string{{"-a", "tproxy", "-sn"}, {"-a", "tproxy", "-sr"}, {"-ss", "-v"}, {"-si"}} {
+			out, err := exec.Command("pfctl", args...).CombinedOutput()
+			t.Logf("DEBUG pfctl %v (client %s): %v\n%s", args, local, err, out)
 		}
 	}
 	t.Fatal("no answer to the DNS query")

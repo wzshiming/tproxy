@@ -36,10 +36,10 @@ func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 
 	iptables := readTestLog(t, iptablesLog)
 	for _, want := range []string{
-		"-t nat -A TPROXY_OUTPUT -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
-		"-t nat -A TPROXY_OUTPUT -m set --match-set TPROXY_BYPASS dst -j RETURN -m comment --comment tproxy",
 		"-t nat -A TPROXY_OUTPUT -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
 		"-t nat -A TPROXY_OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 1053 -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -m set --match-set TPROXY_BYPASS dst -j RETURN -m comment --comment tproxy",
 		"-t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
 		"-t nat -A OUTPUT -p tcp -j TPROXY_OUTPUT -m comment --comment tproxy",
 		"-t nat -A OUTPUT -p udp --dport 53 -j TPROXY_OUTPUT -m comment --comment tproxy",
@@ -53,10 +53,11 @@ func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 	if got := strings.Count(iptables, "-j RETURN"); got != 3 {
 		t.Errorf("the chain has %d exceptions, want 3:\n%s", got, iptables)
 	}
-	// The rules are evaluated in order, the exceptions come first.
-	if !(strings.Index(iptables, "--dst-type LOCAL") < strings.Index(iptables, "--match-set") &&
-		strings.Index(iptables, "--match-set") < strings.Index(iptables, "--mark 0x2e") &&
-		strings.Index(iptables, "--mark 0x2e") < strings.Index(iptables, "-j REDIRECT")) {
+	// The rules are evaluated in order: the traffic of the proxy is let through first, then the DNS queries are captured, whatever server they are sent to, and the exceptions of the addresses come before the rest.
+	if !(strings.Index(iptables, "--mark 0x2e") < strings.Index(iptables, "--dport 53 -j REDIRECT") &&
+		strings.Index(iptables, "--dport 53 -j REDIRECT") < strings.Index(iptables, "--dst-type LOCAL") &&
+		strings.Index(iptables, "--dst-type LOCAL") < strings.Index(iptables, "--match-set") &&
+		strings.Index(iptables, "--match-set") < strings.Index(iptables, "--syn -j REDIRECT")) {
 		t.Errorf("the rules are out of order:\n%s", iptables)
 	}
 
@@ -174,9 +175,9 @@ func TestIPTablesInstallsAtOnce(t *testing.T) {
 	}
 	want := []string{
 		"-w -t nat -N TPROXY_OUTPUT",
+		"-w -t nat -A TPROXY_OUTPUT -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
 		"-w -t nat -A TPROXY_OUTPUT -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
 		"-w -t nat -A TPROXY_OUTPUT -m set --match-set TPROXY_BYPASS dst -j RETURN -m comment --comment tproxy",
-		"-w -t nat -A TPROXY_OUTPUT -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
 		"-w -t nat -A TPROXY_OUTPUT -p udp --dport 5353 -j RETURN -m comment --comment tproxy",
 		"-w -t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
 		"-w -t nat -A TPROXY_OUTPUT -p udp -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
@@ -277,12 +278,12 @@ func TestIPTablesUDP(t *testing.T) {
 
 		iptables := readTestLog(t, iptablesLog)
 		order := []string{
+			"-t nat -A TPROXY_OUTPUT -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 1053 -m comment --comment tproxy",
 			"-t nat -A TPROXY_OUTPUT -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
 			"-t nat -A TPROXY_OUTPUT -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy",
-			"-t nat -A TPROXY_OUTPUT -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
 			"-t nat -A TPROXY_OUTPUT -p udp --dport 67 -j RETURN -m comment --comment tproxy",
 			"-t nat -A TPROXY_OUTPUT -p udp --dport 5353 -j RETURN -m comment --comment tproxy",
-			"-t nat -A TPROXY_OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 1053 -m comment --comment tproxy",
 			"-t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
 			"-t nat -A TPROXY_OUTPUT -p udp -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
 			"-t nat -A OUTPUT -p tcp -j TPROXY_OUTPUT -m comment --comment tproxy",
