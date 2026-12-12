@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
@@ -43,7 +44,7 @@ func (pf *Redirector) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.
 		return client, dst, fmt.Errorf("the datagram from %s is not of the family the rules redirect", remote)
 	}
 	// The rdr rules translate to the loopback address of the family whatever address the relay is bound to, the address of a wildcard socket would find no state.
-	relay := netip.AddrPortFrom(netip.MustParseAddr(pf.f.localHost), uint16(local.Port))
+	relay := netip.AddrPortFrom(pf.f.localHost, uint16(local.Port))
 
 	// The state of the rdr rule is known by the two ends the relay sees, and tells the destination that was translated away.
 	found := false
@@ -102,7 +103,7 @@ type natLookup struct {
 
 // natLook asks pf for the state of the flow from src to dst, as a packet of the given direction carries them once it is translated: _PF_OUT finds the state by the two ends a redirected flow has behind the translation and returns the destination it was translated away from, _PF_IN finds it by the source a nat rule gave the flow and returns the source it had before. variant only matters for UDP, it selects the state to look for.
 func natLook(direction, proto, variant uint8, src, dst netip.AddrPort) (natLookup, error) {
-	f, err := getDevFd()
+	f, err := pfDev()
 	if err != nil {
 		return natLookup{}, err
 	}
@@ -146,25 +147,29 @@ func addrPort(ip net.IP, port int) netip.AddrPort {
 	return netip.AddrPortFrom(addr.Unmap(), uint16(port))
 }
 
-// pfDev is the opened /dev/pf, it is shared by every lookup and stays open for the life of the process.
-var (
-	pfDev   *os.File
-	pfDevMu sync.Mutex
-)
-
-func getDevFd() (*os.File, error) {
-	const pfDevPath = "/dev/pf"
+// pfDev returns /dev/pf, which the first lookup opens; every lookup shares it and it stays open for the life of the process. A failure to open it is not kept, the next lookup tries again.
+func pfDev() (*os.File, error) {
+	if f := pfDevFile.Load(); f != nil {
+		return f, nil
+	}
 	pfDevMu.Lock()
 	defer pfDevMu.Unlock()
-	if pfDev == nil {
-		f, err := os.OpenFile(pfDevPath, os.O_RDWR, 0644)
-		if err != nil {
-			return nil, err
-		}
-		pfDev = f
+	if f := pfDevFile.Load(); f != nil {
+		return f, nil
 	}
-	return pfDev, nil
+	f, err := os.OpenFile("/dev/pf", os.O_RDWR, 0644)
+	if err != nil {
+		return nil, err
+	}
+	pfDevFile.Store(f)
+	return f, nil
 }
+
+var (
+	pfDevFile atomic.Pointer[os.File]
+	// pfDevMu keeps two first lookups from opening it twice.
+	pfDevMu sync.Mutex
+)
 
 // https://github.com/apple/darwin-xnu/blob/master/bsd/net/pfvar.h#L1773
 type pfioc_natlook struct {
