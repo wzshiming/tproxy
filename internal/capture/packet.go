@@ -45,7 +45,7 @@ type Packet struct {
 	// QueueLen is how many datagrams a session holds for its handler; a datagram arriving at a full queue is dropped. 0 means 128.
 	QueueLen int
 
-	// Logger reports the datagrams that could not be captured, it may be nil.
+	// Logger reports the datagrams that could not be captured; nil, a nil *log.Logger included, logs with log.Default, as in package flowlog.
 	Logger flowlog.Logger
 
 	// flowCheck replaces defaultFlowCheck in a test.
@@ -98,7 +98,7 @@ func (p *Packet) Serve(ctx context.Context, pc net.PacketConn) error {
 				return err
 			}
 			// Anything else passes, the datagrams of the machine keep being redirected to this socket, giving up would leave them unanswered.
-			if !retry(ctx, p.Logger, &delay, "read a datagram", err) {
+			if !retry(ctx, flowlog.OrDefault(p.Logger), &delay, "read a datagram", err) {
 				return nil
 			}
 			continue
@@ -118,7 +118,7 @@ func (p *Packet) Serve(ctx context.Context, pc net.PacketConn) error {
 func (p *Packet) receive(ctx context.Context, g *sync.WaitGroup, pc net.PacketConn, local, remote *net.UDPAddr, payload []byte) {
 	client, dst, known, err := p.flow(local, remote)
 	if err != nil {
-		logf(p.Logger, "%s: failed to get the original destination: %v", remote, err)
+		flowlog.OrDefault(p.Logger).Println(fmt.Sprintf("%s: failed to get the original destination: %v", remote, err))
 		return
 	}
 
@@ -127,7 +127,7 @@ func (p *Packet) receive(ctx context.Context, g *sync.WaitGroup, pc net.PacketCo
 		reply := udpReply{session: s, targets: ts, p: p, pc: pc, local: local}
 		conn := &capture.PacketConn{Session: s, Client: client, Target: dst, WriteFrom: reply.writeFrom}
 		f := capture.NewFlow("udp", dst, client, func() (net.Conn, error) { return conn, nil }, func() { s.Close() })
-		g.Go(func() { capture.Serve(ctx, p.Handler, f, 0, p.Logger) })
+		g.Go(func() { capture.Serve(ctx, p.Handler, f, 0, flowlog.OrDefault(p.Logger)) })
 		return ts
 	})
 	if !ok {

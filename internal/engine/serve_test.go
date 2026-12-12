@@ -759,7 +759,22 @@ func TestOptionsLogfTakesAnyLogger(t *testing.T) {
 	if len(lines) != 1 || lines[0] != "3 flows" {
 		t.Fatalf("a LoggerFunc got %q, want [\"3 flows\"]", lines)
 	}
-	// Neither a nil Logger nor a nil *log.Logger, which would panic if called, logs anything.
-	Options{}.logf("nothing")
-	Options{Logger: (*log.Logger)(nil)}.logf("nothing")
+}
+
+func TestOptionsLogfOfANilLoggerIsLogDefault(t *testing.T) {
+	var captured bytes.Buffer
+	defer func(w io.Writer, flags int) {
+		log.SetOutput(w)
+		log.SetFlags(flags)
+	}(log.Writer(), log.Flags())
+	log.SetOutput(&captured)
+	log.SetFlags(0)
+	// Neither a nil Logger nor a nil *log.Logger, which would panic if called, is called: log.Default logs in their place, as in package flowlog.
+	for _, logger := range []flowlog.Logger{nil, (*log.Logger)(nil)} {
+		captured.Reset()
+		Options{Logger: logger}.logf("%d flows", 3)
+		if got := captured.String(); got != "3 flows\n" {
+			t.Errorf("Options{Logger: %#v}.logf logged %q to log.Default, want \"3 flows\\n\"", logger, got)
+		}
+	}
 }

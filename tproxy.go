@@ -114,7 +114,7 @@ type Options struct {
 	MaxUDPSessions int
 	// SessionQueueLen is how many datagrams a UDP session holds for its handler; a datagram arriving at a full queue is dropped. 0 means 128.
 	SessionQueueLen int
-	// Logger reports what happens; a *log.Logger is one, and nil, a nil *log.Logger included, reports nothing.
+	// Logger reports what happens; a *log.Logger is one, and nil, a nil *log.Logger included, logs with log.Default, as in package flowlog.
 	Logger flowlog.Logger
 }
 

@@ -4,7 +4,6 @@ package capture
 import (
 	"context"
 	"fmt"
-	"log"
 	"time"
 
 	"github.com/wzshiming/netflow/flowlog"
@@ -21,19 +20,11 @@ const (
 // retry waits before a capture tries again after a failure that is not the end of its listener or socket, longer after every failure in a row. It reports false when ctx is done first.
 func retry(ctx context.Context, logger flowlog.Logger, delay *time.Duration, what string, err error) bool {
 	*delay = min(max(2**delay, 5*time.Millisecond), maxRetryDelay)
-	logf(logger, "failed to %s: %v, retrying in %s", what, err, *delay)
+	logger.Println(fmt.Sprintf("failed to %s: %v, retrying in %s", what, err, *delay))
 	select {
 	case <-time.After(*delay):
 		return true
 	case <-ctx.Done():
 		return false
 	}
-}
-
-// logf logs with logger, unless it is nil or a nil *log.Logger, whose methods would panic.
-func logf(logger flowlog.Logger, format string, args ...any) {
-	if l, ok := logger.(*log.Logger); logger == nil || ok && l == nil {
-		return
-	}
-	logger.Println(fmt.Sprintf(format, args...))
 }
