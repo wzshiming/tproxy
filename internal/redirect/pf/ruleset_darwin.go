@@ -3,6 +3,7 @@ package pf
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"slices"
 	"strconv"
@@ -22,7 +23,7 @@ type family struct {
 	// table holds the bypassed networks of the family.
 	table string
 	// localHost is the loopback address the relays listen on.
-	localHost string
+	localHost netip.Addr
 	// flowSourceHosts and flowSourcePool are the translation that gives every UDP flow a source of its own on lo0: the addresses and how one is picked among them.
 	flowSourceHosts, flowSourcePool string
 	// proxy matches the traffic of the proxy.
@@ -37,7 +38,7 @@ var (
 		anchor:          anchorName,
 		inboundAnchor:   inboundAnchorName,
 		table:           bypassTableName,
-		localHost:       localHost,
+		localHost:       netip.MustParseAddr(localHost),
 		flowSourceHosts: flowSources,
 		flowSourcePool:  " random",
 		// The proxy marks its own traffic with a TOS value.
@@ -50,7 +51,7 @@ var (
 		anchor:          anchorName6,
 		inboundAnchor:   inboundAnchorName6,
 		table:           bypassTableName6,
-		localHost:       localHost6,
+		localHost:       netip.MustParseAddr(localHost6),
 		flowSourceHosts: localHost6,
 		proxy:           fmt.Sprintf("from any port %d:%d to any", mark.ReservedPortLow, mark.ReservedPortHigh),
 		networks:        cidr.IPv6Only,
