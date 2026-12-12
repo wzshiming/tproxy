@@ -109,7 +109,7 @@ func parseFlags(args []string) settings {
 	relayFlags(flag.CommandLine, &s.relay)
 	dnsFlag := flag.Lookup("dns")
 	dnsFlag.Usage = strings.Replace(dnsFlag.Usage, " (default", "; given, the DNS queries are captured even without -udp (default", 1)
-	for _, name := range []string{"dns-filter-a", "dns-filter-aaaa"} {
+	for _, name := range []string{"dns-filter-ipv4", "dns-filter-ipv6"} {
 		f := flag.Lookup(name)
 		f.Usage += "; given, the DNS queries are captured even without -udp"
 	}
