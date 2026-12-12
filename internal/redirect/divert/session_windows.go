@@ -79,9 +79,10 @@ func (s *divertSession) serve() {
 			return
 		}
 
-		// The packets of a batch follow each other, where one ends its header tells.
+		// The packets of a batch follow each other, where one ends its header tells. Those that are sent on are moved up over the dropped ones as the batch is walked, a packet only ever moves to where packets before it were, and they go out together.
 		now := time.Now()
 		rest := packets[:min(int(recvLen), len(packets))]
+		sendLen, sendCount := 0, 0
 		for i := range min(int(addrLen/addressSize), len(addrs)) {
 			n := packetLen(rest)
 			if n == 0 {
@@ -89,10 +90,35 @@ func (s *divertSession) serve() {
 			}
 			packet := rest[:n]
 			rest = rest[n:]
-			if s.handlePacket(packet, &addrs[i], now) {
-				_, _ = s.handle.Send(packet, &addrs[i])
+			if !s.handlePacket(packet, &addrs[i], now) {
+				continue
 			}
+			copy(packets[sendLen:], packet)
+			addrs[sendCount] = addrs[i]
+			sendLen += n
+			sendCount++
 		}
+		s.send(packets[:sendLen], addrs[:sendCount])
+	}
+}
+
+// send injects the packets of a batch, which follow each other in packets, with their addresses: every send is a trip into the driver, as every receive is.
+//
+// A packet the driver refuses fails the whole batch, and the packets of the batch are sent again one by one then, so that it takes no other with it. Those the driver had injected before it arrive twice, which TCP takes for a retransmission and UDP allows for.
+func (s *divertSession) send(packets []byte, addrs []windivert.Address) {
+	if len(addrs) == 0 {
+		return
+	}
+	if s.handle.SendEx(packets, nil, 0, addrs, nil) == nil || len(addrs) == 1 {
+		return
+	}
+	for i := range addrs {
+		n := packetLen(packets)
+		if n == 0 {
+			return
+		}
+		_, _ = s.handle.Send(packets[:n], &addrs[i])
+		packets = packets[n:]
 	}
 }
 
