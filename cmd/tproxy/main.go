@@ -1,5 +1,5 @@
 // Command tproxy captures the system's traffic with its packet filter, forwards every flow directly and logs it, and puts the system back the way it was when it stops. Flags configure both sides: what is captured, with which redirect backend, and the handlers the flows are dispatched to by network and destination.
-// Without administrator privileges, which changing the rules of the system needs, it asks for them with the prompt of the system and runs itself with them, see tproxy.RunElevated.
+// Without administrator privileges, which changing the rules of the system needs, it asks for them with the prompt of the system and runs itself with them, see elevated.Run.
 // It serves a page saying ready over HTTP at port 80, or that of -ready-port, of the addresses of readyAddrs that are captured, by default http://192.0.0.8/ and http://[2001:2::8]/, which answers once the traffic is captured and the flows are served.
 package main
 
@@ -22,6 +22,7 @@ import (
 	"github.com/wzshiming/netflow/relay"
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/bypass"
+	"github.com/wzshiming/tproxy/elevated"
 )
 
 // newPortList returns a list of ports.
@@ -56,9 +57,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
-	if len(os.Args) > 1 && os.Args[1] == tproxy.ElevatedCommand {
-		// A child with administrator privileges, see tproxy.RunElevated: it says to its parent what it would say on its standard error.
-		code := tproxy.Elevated(ctx, os.Args[2:], func(ctx context.Context, args []string, out io.Writer) error {
+	if len(os.Args) > 1 && os.Args[1] == elevated.Command {
+		// A child with administrator privileges, see elevated.Run: it says to its parent what it would say on its standard error.
+		code := elevated.Child(ctx, os.Args[2:], func(ctx context.Context, args []string, out io.Writer) error {
 			stderr = out
 			log.SetOutput(out)
 			flag.CommandLine.SetOutput(out)
@@ -71,14 +72,14 @@ func main() {
 	args := os.Args[1:]
 	s := parseFlags(args)
 	var err error
-	if tproxy.IsElevated() {
+	if elevated.IsElevated() {
 		err = run(ctx, s)
 	} else {
-		err = tproxy.RunElevated(ctx, args, os.Stderr)
+		err = elevated.Run(ctx, args, os.Stderr)
 	}
 	if err != nil {
 		code := 1
-		if exit, ok := errors.AsType[*tproxy.ExitError](err); ok {
+		if exit, ok := errors.AsType[*elevated.ExitError](err); ok {
 			// The child said why already.
 			code = exit.Code
 		} else {

@@ -17,7 +17,8 @@ import (
 
 	"github.com/wzshiming/elevate"
 	"github.com/wzshiming/tproxy"
-	"github.com/wzshiming/tproxy/internal/elevated"
+	"github.com/wzshiming/tproxy/elevated"
+	ielevated "github.com/wzshiming/tproxy/internal/elevated"
 )
 
 // testRunMainEnv set to 1 makes the test binary run main instead of the tests.
@@ -32,7 +33,7 @@ const (
 func TestMain(m *testing.M) {
 	if os.Getenv(testRunMainEnv) == "1" {
 		// A main that got past its flags without administrator privileges must not prompt for them.
-		elevated.Launch = func(context.Context, string, []string) (elevate.Proc, error) {
+		ielevated.Launch = func(context.Context, string, []string) (elevate.Proc, error) {
 			return nil, errors.New("a test child does not ask for privileges")
 		}
 		flag.BoolFunc(testStopFlag[1:], "exits the test child before main gets past flag parsing", func(string) error {
@@ -227,12 +228,12 @@ func TestDefaultBypassLeavesNAT64Captured(t *testing.T) {
 	}
 }
 
-// TestMainAsTheChildReportsToItsParentAndExitsWithItsCode runs main for real as the child tproxy.RunElevated launches, in a process of the test binary:
-// what main refuses, here a flag, reaches the parent over the connection, and its exit code is tproxy.RunElevated's.
+// TestMainAsTheChildReportsToItsParentAndExitsWithItsCode runs main for real as the child elevated.Run launches, in a process of the test binary:
+// what main refuses, here a flag, reaches the parent over the connection, and its exit code is elevated.Run's.
 func TestMainAsTheChildReportsToItsParentAndExitsWithItsCode(t *testing.T) {
-	prev := elevated.Launch
-	t.Cleanup(func() { elevated.Launch = prev })
-	elevated.Launch = func(ctx context.Context, _ string, args []string) (elevate.Proc, error) {
+	prev := ielevated.Launch
+	t.Cleanup(func() { ielevated.Launch = prev })
+	ielevated.Launch = func(ctx context.Context, _ string, args []string) (elevate.Proc, error) {
 		cmd := exec.CommandContext(ctx, os.Args[0], args...)
 		cmd.Env = append(os.Environ(), testRunMainEnv+"=1")
 		if err := cmd.Start(); err != nil {
@@ -248,9 +249,9 @@ func TestMainAsTheChildReportsToItsParentAndExitsWithItsCode(t *testing.T) {
 		return proc, nil
 	}
 	out := &syncBuffer{}
-	err := tproxy.RunElevated(t.Context(), []string{"-ready-port=70000"}, out)
-	if exit, ok := errors.AsType[*tproxy.ExitError](err); !ok || exit.Code != 2 {
-		t.Errorf("tproxy.RunElevated = %v for a child main refusing -ready-port=70000, want *tproxy.ExitError (2)", err)
+	err := elevated.Run(t.Context(), []string{"-ready-port=70000"}, out)
+	if exit, ok := errors.AsType[*elevated.ExitError](err); !ok || exit.Code != 2 {
+		t.Errorf("elevated.Run = %v for a child main refusing -ready-port=70000, want *elevated.ExitError (2)", err)
 	}
 	if want := `invalid value "70000" for flag -ready-port`; !strings.HasPrefix(out.String(), want) {
 		t.Errorf("the parent was told %q, want it to begin with %q", out.String(), want)
@@ -258,9 +259,9 @@ func TestMainAsTheChildReportsToItsParentAndExitsWithItsCode(t *testing.T) {
 
 	// Past its flags, here at the flag that stops a test child, main as the child says to its parent what it would say on its standard error.
 	out = &syncBuffer{}
-	err = tproxy.RunElevated(t.Context(), []string{"-bypass=", testStopFlag}, out)
-	if exit, ok := errors.AsType[*tproxy.ExitError](err); !ok || exit.Code != testStopExitCode {
-		t.Errorf("tproxy.RunElevated = %v for a child main stopped after its flags, want *tproxy.ExitError (%d)", err, testStopExitCode)
+	err = elevated.Run(t.Context(), []string{"-bypass=", testStopFlag}, out)
+	if exit, ok := errors.AsType[*elevated.ExitError](err); !ok || exit.Code != testStopExitCode {
+		t.Errorf("elevated.Run = %v for a child main stopped after its flags, want *elevated.ExitError (%d)", err, testStopExitCode)
 	}
 	if want := "main parsed up to " + testStopFlag; !strings.Contains(out.String(), want) {
 		t.Errorf("the parent was told %q, want %q", out.String(), want)
