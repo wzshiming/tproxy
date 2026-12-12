@@ -59,7 +59,7 @@ func main() {
 
 	if len(os.Args) > 1 && os.Args[1] == elevated.Command {
 		// A child with administrator privileges, see elevated.Run: it says to its parent what it would say on its standard error.
-		code := elevated.Child(ctx, os.Args[2:], func(ctx context.Context, args []string, out io.Writer) error {
+		code := elevated.Helper(ctx, os.Args[2:], func(ctx context.Context, args []string, out io.Writer) error {
 			stderr = out
 			log.SetOutput(out)
 			flag.CommandLine.SetOutput(out)
@@ -70,18 +70,18 @@ func main() {
 	}
 
 	args := os.Args[1:]
+	// The flags are checked here, before any prompt; the child parses them again.
 	s := parseFlags(args)
-	var err error
-	if elevated.IsElevated() {
-		err = run(ctx, s)
-	} else {
-		err = elevated.Run(ctx, args, os.Stderr)
-	}
+	err := elevated.Run(ctx, args, os.Stderr, func(ctx context.Context, _ []string, _ io.Writer) error {
+		return run(ctx, s)
+	})
 	if err != nil {
 		code := 1
 		if exit, ok := errors.AsType[*elevated.ExitError](err); ok {
 			// The child said why already.
 			code = exit.Code
+		} else if errors.Is(err, elevated.ErrDenied) {
+			fmt.Fprintln(stderr, "tproxy: the privilege prompt was refused; accept it or run as root/administrator")
 		} else {
 			fmt.Fprintln(stderr, err)
 		}

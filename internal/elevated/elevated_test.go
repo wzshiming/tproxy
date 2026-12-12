@@ -72,7 +72,14 @@ func testRunElevated(t *testing.T, args ...string) (cancel context.CancelFunc, o
 	t.Cleanup(cancel)
 	out = &syncBuffer{}
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, args, out) }()
+	prev := IsElevated
+	t.Cleanup(func() { IsElevated = prev })
+	IsElevated = func() bool { return false }
+	local := func(context.Context, []string, io.Writer) error {
+		t.Error("Run ran its function in a process without administrator privileges")
+		return nil
+	}
+	go func() { done <- Run(ctx, args, out, local) }()
 	return cancel, out, done
 }
 
@@ -195,8 +202,8 @@ func TestRunElevatedSaysThePromptWasRefused(t *testing.T) {
 		return proc, nil
 	}
 	_, _, result := testRunElevated(t)
-	if err := testResult(t, result); err != ErrDenied || !errors.Is(err, elevate.ErrDenied) || !strings.Contains(err.Error(), "the privilege prompt was refused") {
-		t.Errorf("Run = %v after the prompt was refused, want ErrDenied, which is elevate.ErrDenied", err)
+	if err := testResult(t, result); err != elevate.ErrDenied {
+		t.Errorf("Run = %v after the prompt was refused, want elevate.ErrDenied", err)
 	}
 }
 
@@ -368,7 +375,7 @@ func testChildRun(t *testing.T, run func(ctx context.Context, args []string, out
 				proc.err = &elevate.ExitError{Code: 2}
 				return
 			}
-			if code := Child(context.WithoutCancel(ctx), args[1:], run); code != 0 {
+			if code := Helper(context.WithoutCancel(ctx), args[1:], run); code != 0 {
 				proc.err = &elevate.ExitError{Code: code}
 			}
 		}()
@@ -376,7 +383,7 @@ func testChildRun(t *testing.T, run func(ctx context.Context, args []string, out
 	}
 }
 
-func TestChildRunsWithTheArgumentsUntilTheParentStops(t *testing.T) {
+func TestHelperRunsWithTheArgumentsUntilTheParentStops(t *testing.T) {
 	gotArgs := make(chan []string, 1)
 	testChildRun(t, func(ctx context.Context, args []string, out io.Writer) error {
 		gotArgs <- args
@@ -400,7 +407,7 @@ func TestChildRunsWithTheArgumentsUntilTheParentStops(t *testing.T) {
 	}
 }
 
-func TestChildSaysWhyRunFailedAndExits1(t *testing.T) {
+func TestHelperSaysWhyRunFailedAndExits1(t *testing.T) {
 	testChildRun(t, func(context.Context, []string, io.Writer) error {
 		return errors.New("tproxy: no such backend")
 	})
@@ -414,7 +421,7 @@ func TestChildSaysWhyRunFailedAndExits1(t *testing.T) {
 	}
 }
 
-func TestChildExitsWithTheCodeOfAnExitErrorWithoutSayingIt(t *testing.T) {
+func TestHelperExitsWithTheCodeOfAnExitErrorWithoutSayingIt(t *testing.T) {
 	testChildRun(t, func(_ context.Context, _ []string, out io.Writer) error {
 		fmt.Fprintln(out, "usage")
 		return &ExitError{Code: 2}
@@ -429,9 +436,9 @@ func TestChildExitsWithTheCodeOfAnExitErrorWithoutSayingIt(t *testing.T) {
 	}
 }
 
-func TestChildExits2WhenItCannotConnectBack(t *testing.T) {
+func TestHelperExits2WhenItCannotConnectBack(t *testing.T) {
 	ran := false
-	if code := Child(t.Context(), []string{"-clean"}, func(context.Context, []string, io.Writer) error { ran = true; return nil }); code != 2 || ran {
-		t.Errorf("Child with no parent to connect to = %d, ran %v; want 2 without running", code, ran)
+	if code := Helper(t.Context(), []string{"-clean"}, func(context.Context, []string, io.Writer) error { ran = true; return nil }); code != 2 || ran {
+		t.Errorf("Helper with no parent to connect to = %d, ran %v; want 2 without running", code, ran)
 	}
 }

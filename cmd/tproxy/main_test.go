@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -32,7 +33,8 @@ const (
 
 func TestMain(m *testing.M) {
 	if os.Getenv(testRunMainEnv) == "1" {
-		// A main that got past its flags without administrator privileges must not prompt for them.
+		// A main that got past its flags must neither capture nor prompt for the privileges to.
+		ielevated.IsElevated = func() bool { return false }
 		ielevated.Launch = func(context.Context, string, []string) (elevate.Proc, error) {
 			return nil, errors.New("a test child does not ask for privileges")
 		}
@@ -231,8 +233,9 @@ func TestDefaultBypassLeavesNAT64Captured(t *testing.T) {
 // TestMainAsTheChildReportsToItsParentAndExitsWithItsCode runs main for real as the child elevated.Run launches, in a process of the test binary:
 // what main refuses, here a flag, reaches the parent over the connection, and its exit code is elevated.Run's.
 func TestMainAsTheChildReportsToItsParentAndExitsWithItsCode(t *testing.T) {
-	prev := ielevated.Launch
-	t.Cleanup(func() { ielevated.Launch = prev })
+	prev, prevElevated := ielevated.Launch, ielevated.IsElevated
+	t.Cleanup(func() { ielevated.Launch, ielevated.IsElevated = prev, prevElevated })
+	ielevated.IsElevated = func() bool { return false }
 	ielevated.Launch = func(ctx context.Context, _ string, args []string) (elevate.Proc, error) {
 		cmd := exec.CommandContext(ctx, os.Args[0], args...)
 		cmd.Env = append(os.Environ(), testRunMainEnv+"=1")
@@ -249,7 +252,11 @@ func TestMainAsTheChildReportsToItsParentAndExitsWithItsCode(t *testing.T) {
 		return proc, nil
 	}
 	out := &syncBuffer{}
-	err := elevated.Run(t.Context(), []string{"-ready-port=70000"}, out)
+	local := func(context.Context, []string, io.Writer) error {
+		t.Error("Run ran its function in a process without administrator privileges")
+		return nil
+	}
+	err := elevated.Run(t.Context(), []string{"-ready-port=70000"}, out, local)
 	if exit, ok := errors.AsType[*elevated.ExitError](err); !ok || exit.Code != 2 {
 		t.Errorf("elevated.Run = %v for a child main refusing -ready-port=70000, want *elevated.ExitError (2)", err)
 	}
@@ -259,7 +266,7 @@ func TestMainAsTheChildReportsToItsParentAndExitsWithItsCode(t *testing.T) {
 
 	// Past its flags, here at the flag that stops a test child, main as the child says to its parent what it would say on its standard error.
 	out = &syncBuffer{}
-	err = elevated.Run(t.Context(), []string{"-bypass=", testStopFlag}, out)
+	err = elevated.Run(t.Context(), []string{"-bypass=", testStopFlag}, out, local)
 	if exit, ok := errors.AsType[*elevated.ExitError](err); !ok || exit.Code != testStopExitCode {
 		t.Errorf("elevated.Run = %v for a child main stopped after its flags, want *elevated.ExitError (%d)", err, testStopExitCode)
 	}
