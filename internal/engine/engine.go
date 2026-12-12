@@ -260,7 +260,7 @@ func Serve(ctx context.Context, c *Capture, handler netflow.Handler, opts Option
 
 	// The captures stop after the rules are gone, not when ctx ends: a connection redirected while Serve returns still has to find its listener.
 	serveCtx, stopServing := context.WithCancel(context.WithoutCancel(ctx))
-	relays := &relayGroup{ctx: serveCtx, failed: make(chan error, 6)}
+	relays := &relayGroup{ctx: serveCtx, failed: make(chan error, 1)}
 	defer relays.wait()
 	defer stopServing()
 	defer func() {
@@ -336,7 +336,8 @@ func (f *familyCapture) serve(relays *relayGroup, handler netflow.Handler, opts 
 
 // relayGroup runs the captures of a call and reports the first one that stops on its own.
 type relayGroup struct {
-	ctx     context.Context
+	ctx context.Context
+	// failed holds the error of the first relay that stopped on its own, Serve only reads one: it has room for one, and a relay that finds it full drops its error.
 	failed  chan error
 	running sync.WaitGroup
 }
