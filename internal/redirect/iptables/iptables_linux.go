@@ -120,13 +120,25 @@ func (r *Redirector) installEach(ports spec.Ports) error {
 	if err := f.run("-t", "nat", "-N", chainName); err != nil {
 		return err
 	}
+	appendRules := func(rules [][]string) error {
+		for _, args := range rules {
+			if err := f.run(rule([]string{"-t", "nat", "-A", chainName}, args)...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := appendRules(headRules(ports)); err != nil {
+		return err
+	}
 	// The match of the addresses of the machine is not built into every kernel, the rule is left out when it is refused.
 	_ = f.run(rule([]string{"-t", "nat", "-A", chainName}, localRule)...)
 
-	for _, args := range r.rules(ports, false, r.bypassRules()) {
-		if err := f.run(rule([]string{"-t", "nat", "-A", chainName}, args)...); err != nil {
-			return err
-		}
+	if err := appendRules(r.bypassRules()); err != nil {
+		return err
+	}
+	if err := appendRules(r.tailRules(ports)); err != nil {
+		return err
 	}
 	for _, args := range jumpRules(ports) {
 		if err := f.run(rule([]string{"-t", "nat", "-A", "OUTPUT"}, args)...); err != nil {
@@ -139,23 +151,35 @@ func (r *Redirector) installEach(ports spec.Ports) error {
 // localRule lets what the machine sends to an address of its own through. A public address of its own is in none of the bypassed networks, and what the machine says to itself has no business on the other side of a proxy.
 var localRule = []string{"-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"}
 
-// rules returns the rules of the chain of this package, in the order they are evaluated in. The traffic that must reach its destination untouched comes first: the addresses of the machine itself when local is set, then the bypassed networks, whose rules are bypass, and then the rest.
+// rules returns the rules of the chain of this package, in the order they are evaluated in: headRules, then the traffic that must reach its destination untouched, the addresses of the machine itself when local is set and the bypassed networks, whose rules are bypass, and then tailRules.
 func (r *Redirector) rules(ports spec.Ports, local bool, bypass [][]string) [][]string {
-	var rules [][]string
+	rules := headRules(ports)
 	if local {
 		rules = append(rules, localRule)
 	}
 	rules = append(rules, bypass...)
-	// The proxy marks its own traffic, without this rule its outgoing connections would be redirected to the proxy again.
-	rules = append(rules, []string{"-m", "mark", "--mark", fmt.Sprintf("0x%x", mark.SocketMark), "-j", "RETURN"})
+	return append(rules, r.tailRules(ports)...)
+}
+
+// headRules are the rules that come before those that let the addresses of the machine and the bypassed networks through.
+func headRules(ports spec.Ports) [][]string {
+	// The proxy marks its own traffic, without this rule its outgoing connections would be redirected to the proxy again. It comes before the DNS rule: the queries the DNS relay sends on must leave directly.
+	rules := [][]string{{"-m", "mark", "--mark", fmt.Sprintf("0x%x", mark.SocketMark), "-j", "RETURN"}}
+	if ports.DNS != 0 {
+		// The DNS queries are captured whatever server they are sent to, the usual one is on the local network or on the machine itself, such as the stub resolver on 127.0.0.53, in the reserved ranges the bypass lets through.
+		rules = append(rules, []string{"-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.DNS)})
+	}
+	return rules
+}
+
+// tailRules are the rules that come after those that let the addresses of the machine and the bypassed networks through.
+func (r *Redirector) tailRules(ports spec.Ports) [][]string {
+	var rules [][]string
 	if ports.UDP != 0 {
 		// The bypassed ports carry the traffic the machine needs to find its way around the local network, it has to leave directly.
 		for _, port := range r.bypassPorts {
 			rules = append(rules, []string{"-p", "udp", "--dport", strconv.Itoa(port), "-j", "RETURN"})
 		}
-	}
-	if ports.DNS != 0 {
-		rules = append(rules, []string{"-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.DNS)})
 	}
 	if ports.TCP != 0 {
 		// Only the packet that opens a connection starts a redirection. The kernel keeps track of the connections for as long as a rule asks for it, on a machine without a firewall it starts with these rules, and takes the next packet of a connection that was open before for a new flow. Redirecting it would hand the proxy the middle of a connection, which it could only reset.
@@ -167,7 +191,7 @@ func (r *Redirector) rules(ports spec.Ports, local bool, bypass [][]string) [][]
 	return rules
 }
 
-// bypassRules returns the rules that let the bypassed networks of the family through, installed one after the other. They are a single rule when the networks fit into an ipset, it is already installed then and none is returned, and a rule for every network otherwise.
+// bypassRules returns the rules that let the bypassed networks of the family through, installed one after the other. They are a single rule when the networks fit into an ipset, it is already installed then, at the end of the chain, and none is returned, and a rule for every network otherwise.
 func (r *Redirector) bypassRules() [][]string {
 	f := r.f
 	if r.ipset {
