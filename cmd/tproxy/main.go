@@ -1,5 +1,5 @@
 // Command tproxy captures the system's traffic with its packet filter, forwards every flow directly and logs it, and puts the system back the way it was when it stops. Flags configure both sides: what is captured, with which redirect backend, and the handlers the flows are dispatched to by network and destination.
-// Without administrator privileges, which changing the rules of the system needs, it asks for them with the prompt of the system and runs itself with them, see runElevated.
+// Without administrator privileges, which changing the rules of the system needs, it asks for them with the prompt of the system and runs itself with them, see tproxy.RunElevated.
 // It serves a page saying ready over HTTP at port 80, or that of -ready-port, of the addresses of readyAddrs that are captured, by default http://192.0.0.8/ and http://[2001:2::8]/, which answers once the traffic is captured and the flows are served.
 package main
 
@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -53,51 +52,39 @@ type settings struct {
 var stderr io.Writer = os.Stderr
 
 func main() {
-	args := os.Args[1:]
-	// parent is the connection of a child with administrator privileges to the process that launched it, see runElevated.
-	var parent net.Conn
-	if len(args) > 0 && args[0] == elevatedCommand {
-		conn, rest, err := dialParent(args[1:])
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "tproxy:", err)
-			os.Exit(2)
-		}
-		parent, args, stderr = conn, rest, conn
-		log.SetOutput(conn)
-		flag.CommandLine.SetOutput(conn)
-	}
-	s := parseFlags(args)
-
 	// SIGHUP is sent when the terminal goes away; a process that died of it would leave its rules behind, redirecting every connection of the machine to a proxy that is gone.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
+	if len(os.Args) > 1 && os.Args[1] == tproxy.ElevatedCommand {
+		// A child with administrator privileges, see tproxy.RunElevated: it says to its parent what it would say on its standard error.
+		code := tproxy.Elevated(ctx, os.Args[2:], func(ctx context.Context, args []string, out io.Writer) error {
+			stderr = out
+			log.SetOutput(out)
+			flag.CommandLine.SetOutput(out)
+			return run(ctx, parseFlags(args))
+		})
+		stop()
+		os.Exit(code)
+	}
+
+	args := os.Args[1:]
+	s := parseFlags(args)
 	var err error
-	switch {
-	case parent != nil:
-		// The parent tells its child to stop by closing its side, as it also does by dying.
-		go func() {
-			io.Copy(io.Discard, parent)
-			stop()
-		}()
+	if tproxy.IsElevated() {
 		err = run(ctx, s)
-	case isElevated():
-		err = run(ctx, s)
-	default:
-		err = runElevated(ctx, args, os.Stderr)
+	} else {
+		err = tproxy.RunElevated(ctx, args, os.Stderr)
 	}
 	if err != nil {
 		code := 1
-		if exit, ok := errors.AsType[exitError](err); ok {
+		if exit, ok := errors.AsType[*tproxy.ExitError](err); ok {
 			// The child said why already.
-			code = int(exit)
+			code = exit.Code
 		} else {
 			fmt.Fprintln(stderr, err)
 		}
 		stop()
-		if parent != nil {
-			parent.Close()
-		}
 		os.Exit(code)
 	}
 }

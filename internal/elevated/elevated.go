@@ -1,4 +1,6 @@
-package main
+// Package elevated runs a program that captures with package tproxy in a child of its own with administrator privileges, which the user is prompted for,
+// and connects the child back to it: the child says there what it logs and why it fails, and stops once the program closes its side.
+package elevated
 
 import (
 	"context"
@@ -16,13 +18,15 @@ import (
 	"github.com/wzshiming/elevate/connect"
 )
 
-// elevatedCommand is the first argument of the child runElevated launches; the arguments of dialParent follow it, and then the flags.
-const elevatedCommand = "tproxy-elevated"
+// Command is the first argument of the child Run launches; the Args of the connect.Listener it is to connect to follow it, and then the arguments of Run.
+const Command = "tproxy-elevated"
 
 // The process-level seams that tests replace.
 var (
-	isElevated = elevate.IsElevated
-	launch     = func(ctx context.Context, exe string, args []string) (elevate.Proc, error) {
+	// IsElevated reports whether the process already has administrator privileges.
+	IsElevated = elevate.IsElevated
+	// Launch starts a child behind the system's administrator prompt.
+	Launch = func(ctx context.Context, exe string, args []string) (elevate.Proc, error) {
 		return elevate.Launch(ctx, exe, args)
 	}
 )
@@ -36,20 +40,30 @@ var (
 	childExitTimeout = 30 * time.Second
 )
 
-// errDenied reports that the user refused the prompt.
-var errDenied = errors.New("tproxy: the privilege prompt was refused; accept it or run as root/administrator")
+// ErrDenied is the error of Run when the user refused the prompt; it is elevate.ErrDenied for errors.Is.
+var ErrDenied error = deniedError{}
 
-// exitError is the exit code of a child that said itself why it failed.
-type exitError int
+type deniedError struct{}
 
-func (e exitError) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
+func (deniedError) Error() string {
+	return "tproxy: the privilege prompt was refused; accept it or run as root/administrator"
+}
 
-// runElevated runs the command with args in a child with administrator privileges, which the user is prompted for: changing the rules of the system needs them,
+func (deniedError) Is(target error) bool { return target == elevate.ErrDenied }
+
+// ExitError is the error of Run for a child that connected back and exited with Code: it said why already, over the connection.
+type ExitError struct {
+	Code int
+}
+
+func (e *ExitError) Error() string { return fmt.Sprintf("exit status %d", e.Code) }
+
+// Run runs this executable as Command with args in a child with administrator privileges, which the user is prompted for: changing the rules of the system needs them,
 // and so do the sockets that stay out of the redirection, so the whole command runs there rather than a helper of it.
 // The child connects back and writes there what it logs and why it fails, which is copied to out. It stops as a root tproxy does on a signal,
 // removing its rules, once ctx ends, which it learns by this side of the connection closing, as it also does when this process dies.
-// It returns nil once ctx ended, an exitError when the child failed and said why, and any other error with the reason.
-func runElevated(ctx context.Context, args []string, out io.Writer) error {
+// It returns nil once ctx ended or the child finished, an *ExitError when the child failed and said why, ErrDenied when the user refused the prompt, and any other error with the reason.
+func Run(ctx context.Context, args []string, out io.Writer) error {
 	for _, arg := range args {
 		// The launchers quote the arguments for a shell; one of these has no business in a flag.
 		if strings.ContainsFunc(arg, func(r rune) bool { return r < 0x20 }) {
@@ -74,7 +88,7 @@ func runElevated(ctx context.Context, args []string, out io.Writer) error {
 	defer lcancel()
 	stopCancel := context.AfterFunc(ctx, lcancel)
 	defer stopCancel()
-	proc, err := launch(lctx, exe, slices.Concat([]string{elevatedCommand}, ln.Args(), args))
+	proc, err := Launch(lctx, exe, slices.Concat([]string{Command}, ln.Args(), args))
 	if err != nil {
 		return fmt.Errorf("tproxy: changing the network rules needs administrator privileges, and asking for them failed: %w", err)
 	}
@@ -137,7 +151,7 @@ func runElevated(ctx context.Context, args []string, out io.Writer) error {
 		select {
 		case exitErr = <-exited:
 		case <-stopped.C:
-			return fmt.Errorf("tproxy: the tproxy with administrator privileges did not stop within %s; run with -clean to remove the rules it may leave", childExitTimeout)
+			return fmt.Errorf("tproxy: the tproxy with administrator privileges did not stop within %s; tproxy.Clean, or cmd/tproxy -clean, removes the rules it may leave", childExitTimeout)
 		}
 	}
 	// The launcher may exit before the child does, as one the signal that ended ctx reached too: the child is gone once it closed the connection, and what it said last is copied by then.
@@ -160,9 +174,9 @@ func childFailure(err error, said bool) error {
 	exit, exited := errors.AsType[*elevate.ExitError](err)
 	switch {
 	case errors.Is(err, elevate.ErrDenied):
-		return errDenied
+		return ErrDenied
 	case exited && said:
-		return exitError(exit.Code)
+		return &ExitError{Code: exit.Code}
 	case err == nil:
 		return errors.New("tproxy: the tproxy with administrator privileges exited before connecting back")
 	}
@@ -184,11 +198,39 @@ func acceptChild(ln *connect.Listener, found chan<- net.Conn, done <-chan struct
 	}
 }
 
+// Child runs the side of the child that Run launches: args are its arguments past Command. It connects back to the process that launched it,
+// runs run with what Run was given, a writer to that process in place of the standard error, and a ctx that also ends once that process closes its side or dies,
+// and returns the exit code: 0 when run returns nil, the Code of an *ExitError it returns, 1 for any other error, which it says to that process first, and 2 when it cannot connect back.
+func Child(ctx context.Context, args []string, run func(ctx context.Context, args []string, out io.Writer) error) int {
+	parent, rest, err := dialParent(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tproxy:", err)
+		return 2
+	}
+	defer parent.Close()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// The parent tells its child to stop by closing its side, as it also does by dying.
+	go func() {
+		io.Copy(io.Discard, parent)
+		cancel()
+	}()
+	err = run(ctx, rest, parent)
+	if err == nil {
+		return 0
+	}
+	if exit, ok := errors.AsType[*ExitError](err); ok {
+		return exit.Code
+	}
+	fmt.Fprintln(parent, err)
+	return 1
+}
+
 // dialParent connects the child to the process that launched it, at where the first of args say, the Args of its connect.Listener, and returns the rest of them, the flags.
 func dialParent(args []string) (conn net.Conn, flags []string, err error) {
 	conn, flags, err = connect.Dial(context.Background(), args)
 	if errors.Is(err, connect.ErrUsage) {
-		return nil, nil, errors.New("usage: " + elevatedCommand + " <where the tproxy that runs it listens> [flags]")
+		return nil, nil, errors.New("usage: " + Command + " <where the tproxy that runs it listens> [flags]")
 	}
 	return conn, flags, err
 }
