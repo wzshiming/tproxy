@@ -82,8 +82,8 @@ func (o testOptions) assemble() (h netflow.Handler, cfg tproxy.Config, opts tpro
 		UDPBypassPorts: o.UDPBypassPorts,
 	}
 	if o.DNS != "" {
-		mirror := &dns.Handler{DialContext: dialOf(dialer), Upstreams: []string{o.DNS}}
-		m.Handle("udp", ":53", passBypassedQueries(mirror, cfg.Bypass, cfg.Include))
+		mirror := &dns.Handler{DialContext: dialOf(dialer), Upstreams: []string{o.DNS}, Middleware: []dns.Middleware{passBypassedQueries(cfg.Bypass, cfg.Include)}}
+		m.Handle("udp", ":53", mirror)
 		m.Handle("tcp", ":53", mirror)
 	}
 	h = m
@@ -93,20 +93,46 @@ func (o testOptions) assemble() (h netflow.Handler, cfg tproxy.Config, opts tpro
 	return h, cfg, tproxy.Options{Logger: o.Logger}
 }
 
-// passBypassedQueries serves the DNS queries to the servers of the bypassed networks directly, and the rest with mirror. The queries are captured whatever server they are sent to, those of the machine itself as well, to the servers it is configured with, while a test only sends its own to the test destination: the ones it did not send go where they were meant to go, and never reach the Dialer of the test. A query whose server the backend could not tell is the mirror's.
-func passBypassedQueries(mirror netflow.Handler, bypassed, include []netip.Prefix) netflow.Handler {
-	direct := &udp.Handler{DialContext: bypass.NewDialer().DialContext, ListenPacket: bypass.NewListenConfig().ListenPacket}
+// passBypassedQueries asks the servers of the bypassed networks directly, and leaves the queries to the rest to the mirror. The queries are captured whatever server they are sent to, those of the machine itself as well, to the servers it is configured with, while a test only sends its own to the test destination: the ones it did not send go where they were meant to go, and never reach the Dialer of the test. A query whose server the backend could not tell is the mirror's.
+func passBypassedQueries(bypassed, include []netip.Prefix) dns.Middleware {
 	contains := func(prefixes []netip.Prefix, addr netip.Addr) bool {
 		return slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(addr) })
 	}
-	return netflow.HandlerFunc(func(ctx context.Context, f netflow.Flow) {
-		addr := f.Target().Addr().Unmap()
-		if !addr.IsUnspecified() && contains(bypassed, addr) && !contains(include, addr) {
-			direct.ServeFlow(ctx, f)
-			return
-		}
-		mirror.ServeFlow(ctx, f)
-	})
+	return func(next dns.Resolver) dns.Resolver {
+		return dns.ResolverFunc(func(ctx context.Context, q *dns.Query) ([]byte, error) {
+			server, err := netip.ParseAddrPort(q.Server)
+			if err != nil {
+				return next.Resolve(ctx, q)
+			}
+			addr := server.Addr().Unmap()
+			if addr.IsUnspecified() || !contains(bypassed, addr) || contains(include, addr) {
+				return next.Resolve(ctx, q)
+			}
+			return askDirectly(ctx, q.Server, q.Message)
+		})
+	}
+}
+
+// askDirectly sends a DNS query to server over UDP through a socket of package bypass and returns its reply.
+func askDirectly(ctx context.Context, server string, query []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	conn, err := bypass.NewDialer().DialContext(ctx, "udp", server)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	deadline, _ := ctx.Deadline()
+	conn.SetDeadline(deadline)
+	if _, err := conn.Write(query); err != nil {
+		return nil, err
+	}
+	reply := make([]byte, 65535)
+	n, err := conn.Read(reply)
+	if err != nil {
+		return nil, err
+	}
+	return reply[:n], nil
 }
 
 // open is tproxy.Open with the options.
