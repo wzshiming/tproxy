@@ -109,6 +109,10 @@ func parseFlags(args []string) settings {
 	relayFlags(flag.CommandLine, &s.relay)
 	dnsFlag := flag.Lookup("dns")
 	dnsFlag.Usage = strings.Replace(dnsFlag.Usage, " (default", "; given, the DNS queries are captured even without -udp (default", 1)
+	for _, name := range []string{"dns-filter-ipv4", "dns-filter-ipv6"} {
+		f := flag.Lookup(name)
+		f.Usage += "; given, the DNS queries are captured even without -udp"
+	}
 	// The flag set exits on an argument that is no flag of it, and on -h.
 	flag.CommandLine.Parse(args)
 	if flag.NArg() != 0 {
@@ -119,7 +123,7 @@ func parseFlags(args []string) settings {
 	cfg.Bypass = bypassed.get()
 	cfg.Include = included.get()
 	cfg.UDPBypassPorts = udpBypassPorts.get()
-	cfg.DNS = len(s.relay.DNS) != 0
+	cfg.DNS = len(s.relay.DNS) != 0 || s.relay.DNSFilterA || s.relay.DNSFilterAAAA
 	s.relay.ReadyAddrs = readyAddrs(*cfg)
 	s.serve.Logger = log.Default()
 	return s
