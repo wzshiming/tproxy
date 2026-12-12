@@ -24,7 +24,7 @@ type TCP struct {
 	// AnswerTimeout is how long the handler may leave a flow neither accepted nor rejected before it is rejected and its ctx ended; 0 means 30s.
 	AnswerTimeout time.Duration
 
-	// Logger reports the connections that could not be captured, it may be nil.
+	// Logger reports the connections that could not be captured and those left unanswered; nil, a nil *log.Logger included, logs with log.Default, as in package flowlog.
 	Logger flowlog.Logger
 }
 
@@ -50,7 +50,7 @@ func (p *TCP) Serve(ctx context.Context, ln net.Listener) error {
 				return err
 			}
 			// Anything else passes, the process running out of file descriptors for one. The traffic of the machine keeps being redirected to this listener, giving up would cut it off.
-			if !retry(ctx, p.Logger, &delay, "accept", err) {
+			if !retry(ctx, flowlog.OrDefault(p.Logger), &delay, "accept", err) {
 				return nil
 			}
 			continue
@@ -71,7 +71,7 @@ func (p *TCP) Serve(ctx context.Context, ln net.Listener) error {
 func (p *TCP) capture(ctx context.Context, g *sync.WaitGroup, conn net.Conn, tcpConn *net.TCPConn) {
 	dst, err := p.OriginalDestination(tcpConn)
 	if err != nil {
-		logf(p.Logger, "%s: failed to get the original destination: %v", conn.RemoteAddr(), err)
+		flowlog.OrDefault(p.Logger).Println(fmt.Sprintf("%s: failed to get the original destination: %v", conn.RemoteAddr(), err))
 		conn.Close()
 		return
 	}
@@ -82,7 +82,7 @@ func (p *TCP) capture(ctx context.Context, g *sync.WaitGroup, conn net.Conn, tcp
 			_ = tcpConn.SetLinger(0)
 			conn.Close()
 		})
-	g.Go(func() { capture.Serve(ctx, p.Handler, f, p.answerTimeout(), p.Logger) })
+	g.Go(func() { capture.Serve(ctx, p.Handler, f, p.answerTimeout(), flowlog.OrDefault(p.Logger)) })
 }
 
 func (p *TCP) answerTimeout() time.Duration {

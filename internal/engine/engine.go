@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"net/netip"
 	"slices"
@@ -239,11 +238,9 @@ type Options struct {
 	Logger          flowlog.Logger
 }
 
+// logf logs with o.Logger, or with log.Default if it is nil or a nil *log.Logger, as package flowlog does.
 func (o Options) logf(format string, args ...any) {
-	if l, ok := o.Logger.(*log.Logger); o.Logger == nil || ok && l == nil {
-		return
-	}
-	o.Logger.Println(fmt.Sprintf(format, args...))
+	flowlog.OrDefault(o.Logger).Println(fmt.Sprintf(format, args...))
 }
 
 // Serve hands each TCP connection and UDP session c captures to handler until ctx ends or a capture of c stops, as when c is closed under it, and always closes c, removing its rules.
@@ -257,6 +254,7 @@ func Serve(ctx context.Context, c *Capture, handler netflow.Handler, opts Option
 	if handler == nil {
 		handler = netflow.RejectHandler()
 	}
+	opts.Logger = flowlog.OrDefault(opts.Logger)
 
 	// The captures stop after the rules are gone, not when ctx ends: a connection redirected while Serve returns still has to find its listener.
 	serveCtx, stopServing := context.WithCancel(context.WithoutCancel(ctx))
