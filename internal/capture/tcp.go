@@ -11,6 +11,7 @@ import (
 	"github.com/wzshiming/netflow"
 	"github.com/wzshiming/netflow/capture"
 	"github.com/wzshiming/netflow/flowlog"
+	"github.com/wzshiming/tproxy/internal/logf"
 )
 
 // TCP turns the connections redirected to a listener into "tcp" flows.
@@ -71,7 +72,7 @@ func (p *TCP) Serve(ctx context.Context, ln net.Listener) error {
 func (p *TCP) capture(ctx context.Context, g *sync.WaitGroup, conn net.Conn, tcpConn *net.TCPConn) {
 	dst, err := p.OriginalDestination(tcpConn)
 	if err != nil {
-		logf(p.Logger, "%s: failed to get the original destination: %v", conn.RemoteAddr(), err)
+		logf.Printf(p.Logger, "%s: failed to get the original destination: %v", conn.RemoteAddr(), err)
 		conn.Close()
 		return
 	}

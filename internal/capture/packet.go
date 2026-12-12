@@ -12,6 +12,7 @@ import (
 	"github.com/wzshiming/netflow"
 	"github.com/wzshiming/netflow/capture"
 	"github.com/wzshiming/netflow/flowlog"
+	"github.com/wzshiming/tproxy/internal/logf"
 )
 
 const (
@@ -118,7 +119,7 @@ func (p *Packet) Serve(ctx context.Context, pc net.PacketConn) error {
 func (p *Packet) receive(ctx context.Context, g *sync.WaitGroup, pc net.PacketConn, local, remote *net.UDPAddr, payload []byte) {
 	client, dst, known, err := p.flow(local, remote)
 	if err != nil {
-		logf(p.Logger, "%s: failed to get the original destination: %v", remote, err)
+		logf.Printf(p.Logger, "%s: failed to get the original destination: %v", remote, err)
 		return
 	}
 
