@@ -98,12 +98,14 @@ func (s *divertSession) serve() {
 
 // handlePacket rewrites a captured packet and reports whether it is to be sent on.
 func (s *divertSession) handlePacket(packet []byte, addr *windivert.Address, now time.Time) bool {
-	proto, _, _, header, ok := transport(packet, s.ipv6)
-	var ports [4]byte
-	if ok {
-		copy(ports[:], header[:4])
+	// The packet is parsed once, for the rewrite and for its checksums.
+	proto, src, dst, header, ok := transport(packet, s.ipv6)
+	if !ok {
+		return true
 	}
-	switch s.rewrite(packet, addr, now) {
+	var ports [4]byte
+	copy(ports[:], header[:4])
+	switch s.rewriteTransport(proto, src, dst, header, addr, now) {
 	case actionDrop:
 		return false
 	case actionReflect:
@@ -112,7 +114,7 @@ func (s *divertSession) handlePacket(packet []byte, addr *windivert.Address, now
 		if proto == syscall.IPPROTO_UDP {
 			valid = addr.UDPChecksum()
 		}
-		if !ok || !valid {
+		if !valid {
 			if err := windivert.HelperCalcChecksums(packet, addr, 0); err != nil {
 				return false
 			}
@@ -145,7 +147,11 @@ func (s *divertSession) rewrite(packet []byte, addr *windivert.Address, now time
 	if !ok {
 		return actionPass
 	}
+	return s.rewriteTransport(proto, src, dst, header, addr, now)
+}
 
+// rewriteTransport is rewrite of a packet transport parsed already: its protocol, its addresses and its TCP or UDP header, which are rewritten in place.
+func (s *divertSession) rewriteTransport(proto uint8, src, dst, header []byte, addr *windivert.Address, now time.Time) action {
 	srcPort := binary.BigEndian.Uint16(header[0:2])
 	dstPort := binary.BigEndian.Uint16(header[2:4])
 
