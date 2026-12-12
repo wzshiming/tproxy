@@ -493,6 +493,57 @@ func TestPacketServerReportsClosedConn(t *testing.T) {
 	}
 }
 
+// TestPacketServesOneSocketAtATime checks that a Packet refuses a second socket while it serves one, the sessions of the two would get mixed up, and serves another once the first is done.
+func TestPacketServesOneSocketAtATime(t *testing.T) {
+	listen := func() net.PacketConn {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("ListenPacket: %v", err)
+		}
+		t.Cleanup(func() { pc.Close() })
+		return pc
+	}
+	p := &Packet{Flow: func(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error) {
+		return client, dst, errors.New("no flow")
+	}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- p.Serve(ctx, listen()) }()
+	for deadline := time.Now().Add(2 * time.Second); !p.serving.Load(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("Serve did not start")
+		}
+	}
+
+	second := listen()
+	if err := p.Serve(context.Background(), second); err == nil {
+		t.Fatal("a second Serve of a Packet that is serving succeeded")
+	}
+	// The socket of the refused Serve is left open.
+	if err := second.SetDeadline(time.Time{}); err != nil {
+		t.Fatalf("the socket of the refused Serve was closed: %v", err)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("the first Serve returned %v, want nil", err)
+	}
+
+	// Once it is done, the Packet serves another socket.
+	ctx, cancel = context.WithCancel(context.Background())
+	go func() { done <- p.Serve(ctx, second) }()
+	for deadline := time.Now().Add(2 * time.Second); !p.serving.Load(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the Serve of another socket did not start")
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("the Serve of another socket returned %v, want nil", err)
+	}
+}
+
 // recordingListen opens the sockets a relay forwards through and keeps them, a test tells from them how many there were.
 type recordingListen struct {
 	mut   sync.Mutex

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wzshiming/netflow"
@@ -60,6 +61,9 @@ type Packet struct {
 
 	// sessions are the live sessions by client, each with what it knows of its destinations.
 	sessions capture.Sessions[netip.AddrPort, *targets]
+
+	// serving is set while Serve runs: the state above is the one of a single Serve.
+	serving atomic.Bool
 }
 
 // Serve captures the datagrams received on pc until the context is done, it returns nil then, and the error that closed pc otherwise. It returns once the handler is done with every session, and ctx ends theirs.
@@ -67,7 +71,13 @@ type Packet struct {
 // The conn a session's Accept returns is a net.PacketConn: ReadFrom returns every datagram the client sends, with the destination it sent it to, and WriteTo sends a datagram to the client from one of those destinations. The packet filter only knows how to carry back what comes from an address the client sent to, WriteTo fails for any other. Read and Write are the view of the conn connected to the destination of the first datagram.
 //
 // The socket has to be a UDP socket, or a wrapper of one that reports the addresses of the socket it wraps. The flow of a datagram is looked up with them, a socket with addresses of another kind ends Serve with an error.
+//
+// A Packet serves one socket at a time, it keeps the sessions of the socket: a Serve while another one runs fails at once and leaves both sockets alone. It may serve another socket once Serve has returned.
 func (p *Packet) Serve(ctx context.Context, pc net.PacketConn) error {
+	if !p.serving.CompareAndSwap(false, true) {
+		return errors.New("the UDP capture serves another socket already")
+	}
+	defer p.serving.Store(false)
 	stop := context.AfterFunc(ctx, func() { pc.Close() })
 	defer stop()
 	var g sync.WaitGroup
