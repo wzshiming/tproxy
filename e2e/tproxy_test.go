@@ -675,7 +675,7 @@ func TestE2EBypassSockets(t *testing.T) {
 
 	fwd := startForwarder(t)
 	const dnsUpstream = "127.0.0.1:15353"
-	runTProxy(t, testOptions{Dialer: fwd, DNS: dnsUpstream})
+	runTProxy(t, testOptions{Dialer: fwd, DNS: dnsUpstream, Verbose: true})
 	ctx := context.Background()
 
 	dialer := &bypass.Dialer{Timeout: 3 * time.Second}

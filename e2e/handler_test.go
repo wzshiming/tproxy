@@ -82,7 +82,7 @@ func (o testOptions) assemble() (h netflow.Handler, cfg tproxy.Config, opts tpro
 		UDPBypassPorts: o.UDPBypassPorts,
 	}
 	if o.DNS != "" {
-		mirror := &dns.Handler{DialContext: dialOf(dialer), Upstreams: []string{o.DNS}, Middleware: []dns.Middleware{refuseBypassedQueries(cfg.Bypass, cfg.Include)}}
+		mirror := &dns.Handler{DialContext: dialOf(dialer), Upstreams: []string{o.DNS}, Middleware: []dns.Middleware{refuseBypassedQueries(cfg.Bypass, cfg.Include, o.Logger)}}
 		m.Handle("udp", ":53", mirror)
 		m.Handle("tcp", ":53", mirror)
 	}
@@ -94,13 +94,17 @@ func (o testOptions) assemble() (h netflow.Handler, cfg tproxy.Config, opts tpro
 }
 
 // refuseBypassedQueries refuses the queries to the servers of the bypassed networks at once, and leaves the rest to the mirror. The queries are captured whatever server they are sent to, those of the machine itself as well, to the servers it is configured with, while a test only sends its own to the test destination: the ones it did not send never reach the Dialer of the test, nor keep the handler busy. A query whose server the backend could not tell is the mirror's.
-func refuseBypassedQueries(bypassed, include []netip.Prefix) dns.Middleware {
+func refuseBypassedQueries(bypassed, include []netip.Prefix, logger *log.Logger) dns.Middleware {
 	contains := func(prefixes []netip.Prefix, addr netip.Addr) bool {
 		return slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(addr) })
 	}
 	return func(next dns.Resolver) dns.Resolver {
 		return dns.ResolverFunc(func(ctx context.Context, q *dns.Query) ([]byte, error) {
 			server, err := netip.ParseAddrPort(q.Server)
+			if logger != nil {
+				question, _ := q.Question()
+				logger.Printf("DEBUG query from %v to %s: %v", netflow.ClientAddr(ctx), q.Server, question.Name)
+			}
 			if err != nil {
 				return next.Resolve(ctx, q)
 			}
