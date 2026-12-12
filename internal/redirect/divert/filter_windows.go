@@ -30,12 +30,14 @@ func (w *Redirector) filter(ports spec.Ports, bypass bypassRanges) string {
 		)
 	}
 	if ports.DNS != 0 {
-		outbound = append(outbound, fmt.Sprintf("(udp and udp.SrcPort == %d)", ports.DNS))
+		outbound = append(outbound,
+			fmt.Sprintf("(udp and udp.SrcPort == %d)", ports.DNS),
+			// The queries are captured whatever server they are sent to, the usual one is on the local network, in the networks that are never redirected otherwise. The relay sends them on from a port of the reserved range.
+			fmt.Sprintf("(udp and udp.DstPort == %d and %s)", dnsPortNumber, notReservedPort("udp", "Src")),
+		)
 	}
 	var inbound string
-	switch {
-	case ports.UDP != 0:
-		// The whole UDP range covers the queries of the DNS relay as well.
+	if ports.UDP != 0 {
 		outbound = append(outbound,
 			fmt.Sprintf("(udp and udp.SrcPort == %d)", ports.UDP),
 			fmt.Sprintf("(udp and %s and %s and %s)",
@@ -44,11 +46,6 @@ func (w *Redirector) filter(ports spec.Ports, bypass bypassRanges) string {
 		// A datagram tells nothing about who started the conversation it belongs to. The ones another machine sends are looked at as well, so what this machine answers is not taken for the flow of a client. The sockets of the proxy are left out, what they receive is the traffic of the relay and there is a lot of it.
 		inbound = fmt.Sprintf("(udp and %s and %s)",
 			notReservedPort("udp", "Dst"), notBypassed("Src"))
-	case ports.DNS != 0:
-		outbound = append(outbound,
-			fmt.Sprintf("(udp and udp.DstPort == %d and %s and %s)",
-				dnsPortNumber, notReservedPort("udp", "Src"), notBypassed("Dst")),
-		)
 	}
 
 	directions := "(outbound and (" + strings.Join(outbound, " or ") + "))"
