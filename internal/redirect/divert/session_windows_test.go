@@ -291,6 +291,30 @@ func TestRewriteBypass(t *testing.T) {
 	}
 }
 
+// TestRewriteBypassDNS checks that a DNS query is redirected even to a server of the networks the loop leaves alone itself, and the rest of the traffic to that server is not.
+func TestRewriteBypassDNS(t *testing.T) {
+	defer redirected.reset()
+
+	bypass, err := cidr.Merge([]string{"93.184.216.0/24"})
+	if err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	session := &divertSession{snetPort: 1080, udpPort: 1081, dnsPort: 1053, bypass: bypassRanges{v4: bypass}}
+
+	expectReflected(t, session,
+		udpPacket(testLocal, testRemote, 50000, 53),
+		udpPacket(testRemote, testLocal, 50000, 1053))
+	expectReflected(t, session,
+		udpPacket(testLocal, testRemote, 1053, 50000),
+		udpPacket(testRemote, testLocal, 53, 50000))
+	expectPassed(t, session, udpPacket(testLocal, testRemote, 50001, 443), true)
+	expectPassed(t, session, tcpPacket(testLocal, testRemote, 50002, 53, tcpSYN), true)
+
+	// Without a DNS relay port 53 is left alone like the rest.
+	withoutDNS := &divertSession{snetPort: 1080, udpPort: 1081, bypass: bypassRanges{v4: bypass}}
+	expectPassed(t, withoutDNS, udpPacket(testLocal, testRemote, 50003, 53), true)
+}
+
 func TestRewritePassesMalformedAndUnsupportedPackets(t *testing.T) {
 	session := &divertSession{snetPort: 1080, dnsPort: 1053}
 	tcp := tcpPacket([4]byte{1, 2, 3, 4}, [4]byte{5, 6, 7, 8}, 1234, 80, tcpSYN)
