@@ -72,15 +72,6 @@ func (o testOptions) assemble() (h netflow.Handler, cfg tproxy.Config, opts tpro
 	m := netflow.NewServeMux()
 	m.Handle("tcp", "", &tcp.Handler{DialContext: dialOf(dialer)})
 	m.Handle("udp", "", &udp.Handler{DialContext: dialOf(dialer), ListenPacket: listenOf(listen)})
-	if o.DNS != "" {
-		mirror := &dns.Handler{DialContext: dialOf(dialer), Upstreams: []string{o.DNS}}
-		m.Handle("udp", ":53", mirror)
-		m.Handle("tcp", ":53", mirror)
-	}
-	h = m
-	if o.Verbose {
-		h = flowlog.Handler(m, o.Logger)
-	}
 	cfg = tproxy.Config{
 		Backend:        o.Backend,
 		Listen:         o.Listen,
@@ -90,7 +81,32 @@ func (o testOptions) assemble() (h netflow.Handler, cfg tproxy.Config, opts tpro
 		Include:        o.Include,
 		UDPBypassPorts: o.UDPBypassPorts,
 	}
+	if o.DNS != "" {
+		mirror := &dns.Handler{DialContext: dialOf(dialer), Upstreams: []string{o.DNS}}
+		m.Handle("udp", ":53", passBypassedQueries(mirror, cfg.Bypass, cfg.Include))
+		m.Handle("tcp", ":53", mirror)
+	}
+	h = m
+	if o.Verbose {
+		h = flowlog.Handler(m, o.Logger)
+	}
 	return h, cfg, tproxy.Options{Logger: o.Logger}
+}
+
+// passBypassedQueries serves the DNS queries to the servers of the bypassed networks directly, and the rest with mirror. The queries are captured whatever server they are sent to, those of the machine itself as well, to the servers it is configured with, while a test only sends its own to the test destination: the ones it did not send go where they were meant to go, and never reach the Dialer of the test. A query whose server the backend could not tell is the mirror's.
+func passBypassedQueries(mirror netflow.Handler, bypassed, include []netip.Prefix) netflow.Handler {
+	direct := &udp.Handler{DialContext: bypass.NewDialer().DialContext, ListenPacket: bypass.NewListenConfig().ListenPacket}
+	contains := func(prefixes []netip.Prefix, addr netip.Addr) bool {
+		return slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(addr) })
+	}
+	return netflow.HandlerFunc(func(ctx context.Context, f netflow.Flow) {
+		addr := f.Target().Addr().Unmap()
+		if !addr.IsUnspecified() && contains(bypassed, addr) && !contains(include, addr) {
+			direct.ServeFlow(ctx, f)
+			return
+		}
+		mirror.ServeFlow(ctx, f)
+	})
 }
 
 // open is tproxy.Open with the options.
