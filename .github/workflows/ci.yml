@@ -83,3 +83,25 @@ jobs:
             echo "::endgroup::"
           done
           exit $status
+
+  vuln:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+      # The binaries are scanned, the source mode cannot type-check the standard library of this Go yet. What a binary calls is what a vulnerability reaches, and most of the code is built for one system alone: the binary of every system is scanned.
+      - name: Govulncheck
+        run: |
+          status=0
+          for goos in linux darwin windows; do
+            echo "::group::$goos"
+            CGO_ENABLED=0 GOOS=$goos go build -o "$RUNNER_TEMP/tproxy-$goos" ./cmd/tproxy
+            govulncheck -mode=binary "$RUNNER_TEMP/tproxy-$goos" || status=1
+            echo "::endgroup::"
+          done
+          exit $status
