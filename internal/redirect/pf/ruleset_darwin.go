@@ -61,30 +61,41 @@ var families = []*family{ipv4, ipv6Family}
 
 // anchorRuleset returns the rules of the anchor of the family.
 //
-// pf evaluates the translation rules and the quick filter rules in their order, the first one that matches decides, so every rule of rules becomes rules of both kinds in the order of rules. A rule of the destinations of rules matches them with a table of its own, which the rules of the same destinations share, and the addresses of the machine with self.
+// pf evaluates the translation rules and the quick filter rules in their order, the first one that matches decides, so every rule of rules becomes rules of both kinds in the order of rules. A rule of the destinations of rules matches them with a table of its own, which the rules of the same destinations share, and the addresses of the machine with self. A rule of sources matches them with a table as well, which it shares with the rules of the same networks, destinations or sources.
 func (pf *Redirector) anchorRuleset(rules spec.Rules) string {
 	buf := &strings.Builder{}
 	f := pf.f
 	tables := map[string]string{}
+	table := func(networks []netip.Prefix) string {
+		list := make([]string, 0, len(networks))
+		for _, p := range networks {
+			list = append(list, p.String())
+		}
+		key := strings.Join(list, " ")
+		name, ok := tables[key]
+		if !ok {
+			name = f.tablePrefix + strconv.Itoa(len(tables))
+			tables[key] = name
+			fmt.Fprintf(buf, "table <%s> { %s }\n", name, key)
+		}
+		return "<" + name + ">"
+	}
 	dsts := make([][]string, len(rules))
+	srcs := make([]string, len(rules))
 	for i, r := range rules {
+		srcs[i] = "any"
+		if !r.AnySource() {
+			srcs[i] = table(r.Sources)
+		}
+		if len(r.SourcePorts) != 0 {
+			srcs[i] += " port " + ports(r.SourcePorts)
+		}
 		if r.AnyDestination() {
 			dsts[i] = []string{"any"}
 			continue
 		}
 		if len(r.Destinations) != 0 {
-			list := make([]string, 0, len(r.Destinations))
-			for _, p := range r.Destinations {
-				list = append(list, p.String())
-			}
-			key := strings.Join(list, " ")
-			name, ok := tables[key]
-			if !ok {
-				name = f.tablePrefix + strconv.Itoa(len(tables))
-				tables[key] = name
-				fmt.Fprintf(buf, "table <%s> { %s }\n", name, key)
-			}
-			dsts[i] = append(dsts[i], "<"+name+">")
+			dsts[i] = append(dsts[i], table(r.Destinations))
 		}
 		if r.Local {
 			dsts[i] = append(dsts[i], "self")
@@ -92,12 +103,46 @@ func (pf *Redirector) anchorRuleset(rules spec.Rules) string {
 	}
 	fmt.Fprintf(buf, "lo = %q\n", loopbackDev)
 
+	s := ruleset{f: f, m: pf.mark, rules: rules, dsts: dsts, srcs: srcs, translatedFrom: translatedFrom(rules)}
 	// Translation rules have to be declared before any filter rule.
-	translationRules(buf, f, pf.mark, rules, dsts)
-	filterRules(buf, f, pf.mark, rules, dsts)
+	s.translationRules(buf)
+	s.filterRules(buf)
 	return buf.String()
 }
 
+// ruleset are the rules of an anchor of the family f, the traffic of the proxy told apart by m, in pf syntax: dsts are the destinations of every rule, the rule matches what one of them does, and srcs its sources, with their ports.
+type ruleset struct {
+	f     *family
+	m     mark.Mark
+	rules spec.Rules
+	dsts  [][]string
+	srcs  []string
+	// translatedFrom is the first UDP rule that matches the sources, len(rules) when none does, see translatedFrom.
+	translatedFrom int
+}
+
+// translatedFrom returns the index of the first UDP rule of rules that matches the traffic by its source, len(rules) when none does.
+//
+// The nat rule gives a datagram the source of its flow on its way out of lo0, see translationRules, and the rules that come after it see that source, not the one of the client: the rdr rules and the filter rules of lo0. So the rules of the sources decide by the nat rules alone. A datagram that reaches lo0 with the source of a flow was sent there by a rule that redirects it, and one with a source of its own by a rule that lets it through, or by none: from the first UDP rule of sources on, the rdr rules and the filter rules of lo0 that redirect match the datagrams of the sources of the flows alone, and those that let them through are left out of the rdr rules, and come last among the filter rules of lo0, after every rule that redirects.
+// No interface has a source of the flows of IPv4. The source of the flows of IPv6 is ::1, and a datagram the machine sends from ::1 with one of queryPorts to an address of its own, that these rules let through, would be redirected.
+func translatedFrom(rules spec.Rules) int {
+	for i, r := range rules {
+		if r.Network == spec.UDP && r.HasSource() {
+			return i
+		}
+	}
+	return len(rules)
+}
+
+// translated reports whether the source of the datagrams the rule i matches is the source of their flows on lo0, see translatedFrom.
+func (s ruleset) translated(i int) bool {
+	return s.rules[i].Network == spec.UDP && i >= s.translatedFrom
+}
+
+// flowSources are the sources the datagrams of the flows have on lo0, those that the nat rule gives them.
+func (s ruleset) flowSources() string {
+	return s.f.flowSourceHosts + " port " + queryPorts(s.m)
+}
 // relayPorts are the source ports of the sockets of the proxy, the reserved ports of m, what the relays send on to a server of the machine itself comes from one of them and must reach it untouched.
 func relayPorts(m mark.Mark) string {
 	ports := m.OrDefault().Ports
@@ -109,65 +154,90 @@ func queryPorts(m mark.Mark) string {
 	return fmt.Sprintf("%d:65535", m.OrDefault().Ports.Last+1)
 }
 
-// translationRules writes the translation rules of a family, dsts are the destinations of every rule in pf syntax, the rule matches what one of them does.
+// translationRules writes the translation rules of the family.
 //
 // Every rule is bound to its family. Without it the route-to rules below would send the traffic of the other family to lo0 as well, where no rdr rule can pick it up. What the relays send on to a server of the machine itself keeps its source and its destination.
-func translationRules(buf *strings.Builder, f *family, m mark.Mark, rules spec.Rules, dsts [][]string) {
+func (s ruleset) translationRules(buf *strings.Builder) {
+	f, m := s.f, s.m
 	// A datagram gets a source of its own on its way to lo0, an address and a port no other flow has. pf knows a translated flow by the two ends the relay sees, the socket of the relay and the source of the datagram, and a socket that talks to two destinations would be one source for both: the rdr rule could not translate the second one, and its datagrams would be dropped. The answers find their way back through the same state.
-	if rules.Redirects(spec.UDP) {
-		for i, r := range rules {
+	if s.rules.Redirects(spec.UDP) {
+		for i, r := range s.rules {
 			if r.Network != spec.UDP {
 				continue
 			}
 			ports := portList(r)
-			for _, dst := range dsts[i] {
+			for _, dst := range s.dsts[i] {
 				if r.To == 0 {
-					fmt.Fprintf(buf, "no nat on $lo %s proto udp from any to %s port %s\n", f.af, dst, ports)
+					fmt.Fprintf(buf, "no nat on $lo %s proto udp from %s to %s port %s\n", f.af, s.srcs[i], dst, ports)
 					continue
 				}
 				fmt.Fprintf(buf, "no nat on $lo %s proto udp from any port %s to %s port %s\n", f.af, relayPorts(m), dst, ports)
-				fmt.Fprintf(buf, "nat on $lo %s proto udp from any to %s port %s -> %s port %s%s\n", f.af, dst, ports, f.flowSourceHosts, queryPorts(m), f.flowSourcePool)
+				fmt.Fprintf(buf, "nat on $lo %s proto udp from %s to %s port %s -> %s port %s%s\n", f.af, s.srcs[i], dst, ports, f.flowSourceHosts, queryPorts(m), f.flowSourcePool)
 			}
 		}
 	}
-	for i, r := range rules {
+	for i, r := range s.rules {
 		ports := portList(r)
-		for _, dst := range dsts[i] {
+		src := s.srcs[i]
+		if s.translated(i) {
 			if r.To == 0 {
-				fmt.Fprintf(buf, "no rdr on $lo %s proto %s from any to %s port %s\n", f.af, r.Network, dst, ports)
+				// The datagram was not given the source of a flow, nothing redirects it.
+				continue
+			}
+			src = s.flowSources()
+		}
+		for _, dst := range s.dsts[i] {
+			if r.To == 0 {
+				fmt.Fprintf(buf, "no rdr on $lo %s proto %s from %s to %s port %s\n", f.af, r.Network, src, dst, ports)
 				continue
 			}
 			fmt.Fprintf(buf, "no rdr on $lo %s proto %s from any port %s to %s port %s\n", f.af, r.Network, relayPorts(m), dst, ports)
-			fmt.Fprintf(buf, "rdr on $lo %s proto %s from any to %s port %s -> %s port %d\n", f.af, r.Network, dst, ports, f.localHost, r.To)
+			fmt.Fprintf(buf, "rdr on $lo %s proto %s from %s to %s port %s -> %s port %d\n", f.af, r.Network, src, dst, ports, f.localHost, r.To)
 		}
 	}
 }
 
-// filterRules writes the filter rules of a family. Every rule is quick, the first one that matches decides, in the order of translationRules.
+// filterRules writes the filter rules of the family. Every rule is quick, the first one that matches decides, in the order of translationRules.
 //
 // The traffic is redirected whatever interface it leaves through: the server of a VPN is reached through an interface of its own, not that of the default route, such as the DNS server 100.100.100.100 of Tailscale through its utun. The traffic between the addresses of the machine reaches lo0 without ever leaving through another interface, the rdr rules pick it up there unless a rule lets it through.
-func filterRules(buf *strings.Builder, f *family, m mark.Mark, rules spec.Rules, dsts [][]string) {
+func (s ruleset) filterRules(buf *strings.Builder) {
+	f := s.f
 	// The traffic of the proxy has to leave the machine directly or it would be redirected to the proxy again.
-	fmt.Fprintf(buf, "pass out quick on ! $lo %s proto { tcp, udp } %s\n", f.af, f.proxy(m))
-	for i, r := range rules {
+	fmt.Fprintf(buf, "pass out quick on ! $lo %s proto { tcp, udp } %s\n", f.af, f.proxy(s.m))
+	// passed are the rules of lo0 that let the datagrams of the rules of sources through, they come after every rule that redirects, see translatedFrom.
+	var passed []string
+	for i, r := range s.rules {
 		ports := portList(r)
-		for _, dst := range dsts[i] {
+		src := s.srcs[i]
+		for _, dst := range s.dsts[i] {
 			switch {
 			case r.To == 0:
-				fmt.Fprintf(buf, "pass out quick on ! $lo %s proto %s from any to %s port %s\n", f.af, r.Network, dst, ports)
+				fmt.Fprintf(buf, "pass out quick on ! $lo %s proto %s from %s to %s port %s\n", f.af, r.Network, src, dst, ports)
 				if r.Network == spec.UDP {
 					// A datagram the rule lets through on lo0 gets no state there, see the UDP rules below.
-					fmt.Fprintf(buf, "pass out quick on $lo %s proto udp from any to %s port %s no state\n", f.af, dst, ports)
+					rule := fmt.Sprintf("pass out quick on $lo %s proto udp from %s to %s port %s no state\n", f.af, src, dst, ports)
+					if s.translated(i) {
+						passed = append(passed, rule)
+					} else {
+						buf.WriteString(rule)
+					}
 				}
 			case r.Network == spec.TCP:
 				// Only the packet that opens a connection starts a redirection, the rest of the connection follows the state it creates. What the machine answers to a connection another machine opened, and the packets of a connection that is older than these rules, match no state and leave the way they are, sending them to the proxy would cut the connection off.
-				fmt.Fprintf(buf, "pass out quick on ! $lo route-to $lo %s proto tcp from any to %s port %s flags S/SA keep state\n", f.af, dst, ports)
+				fmt.Fprintf(buf, "pass out quick on ! $lo route-to $lo %s proto tcp from %s to %s port %s flags S/SA keep state\n", f.af, src, dst, ports)
 			default:
 				// A datagram is sent to lo0 without a state, the state of its flow is the one the nat rule creates there. Both would be known by the socket of the client and the destination, pf keeps only one of them. That state is bound to lo0: a state follows its flow on every interface otherwise, and the next datagram would be translated on its way out and never reach lo0.
-				fmt.Fprintf(buf, "pass out quick on ! $lo route-to $lo %s proto udp from any to %s port %s no state\n", f.af, dst, ports)
-				fmt.Fprintf(buf, "pass out quick on $lo %s proto udp from any to %s port %s keep state (if-bound)\n", f.af, dst, ports)
+				fmt.Fprintf(buf, "pass out quick on ! $lo route-to $lo %s proto udp from %s to %s port %s no state\n", f.af, src, dst, ports)
+				lo := src
+				if s.translated(i) {
+					lo = s.flowSources()
+				}
+				fmt.Fprintf(buf, "pass out quick on $lo %s proto udp from %s to %s port %s keep state (if-bound)\n", f.af, lo, dst, ports)
 			}
 		}
+	}
+	for _, rule := range passed {
+		buf.WriteString(rule)
 	}
 }
 
@@ -190,8 +260,13 @@ func portList(r spec.Rule) string {
 	if len(r.Ports) == 0 {
 		return "1:65535"
 	}
-	ports := make([]string, 0, len(r.Ports))
-	for _, p := range r.Ports {
+	return ports(r.Ports)
+}
+
+// ports formats ranges, which are not empty, as a pf port list.
+func ports(ranges []spec.PortRange) string {
+	ports := make([]string, 0, len(ranges))
+	for _, p := range ranges {
 		port := strconv.Itoa(int(p.First))
 		if p.Last != p.First {
 			port += ":" + strconv.Itoa(int(p.Last))
