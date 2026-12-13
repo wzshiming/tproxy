@@ -24,7 +24,7 @@ func Backends() []string {
 	return redirect.Backends()
 }
 
-// DefaultBackend is the redirect backend of the platform, the one an empty Config.Backend selects: "pf" on macOS, "iptables" on Linux and "windivert" on Windows.
+// DefaultBackend is the redirect backend of the platform, the one an empty Config.Backend selects: "pf" on macOS, "iptables" on Linux and "windivert" on Windows. Linux has "nftables" as well, which installs the rules with nft in a table of their own.
 const DefaultBackend = redirect.DefaultBackend
 
 // Config describes the capture to open.

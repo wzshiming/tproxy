@@ -8,9 +8,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/wzshiming/tproxy/internal/mark"
+	"github.com/wzshiming/tproxy/internal/redirect/netfilter"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
@@ -28,10 +28,18 @@ type Redirector struct {
 	// mark is the mark of the traffic of the proxy, which the rules let out.
 	mark mark.Mark
 
-	// flows tells where the datagrams that were redirected to the UDP relay were meant to go, it is opened with the first rules that redirect them.
-	flows atomic.Pointer[conntrack]
-	// stale are the local ports the datagrams of the machine were redirected to by rules that are gone, the kernel may still send the flows that were opened then to them.
-	stale map[int]struct{}
+	// flows tells where the datagrams that were redirected to the UDP relay were meant to go.
+	flows *netfilter.Flows
+}
+
+// openKernel opens the connection tracking of the kernel, a test puts a kernel of its own behind it.
+var openKernel = netfilter.OpenKernel
+
+// newRedirector returns the redirector of the traffic of the family f, ipset tells whether the ipset command is installed.
+func newRedirector(f *family, ipset bool, m mark.Mark) *Redirector {
+	return &Redirector{ipset: ipset, f: f, mark: m, flows: netfilter.NewFlows(f.relayHost, func() (netfilter.Kernel, error) {
+		return openKernel()
+	})}
 }
 
 // New returns the redirector of the traffic of a family, it needs iptables for the IPv4 traffic and ip6tables for the IPv6 traffic, and uses ipset when installed. Without ip6tables the error wraps errors.ErrUnsupported.
@@ -47,7 +55,7 @@ func New(family spec.Family, m mark.Mark) (*Redirector, error) {
 		return nil, fmt.Errorf("%s is required to redirect the %s traffic: %w", f.command, family, err)
 	}
 	_, err := exec.LookPath("ipset")
-	return &Redirector{ipset: err == nil, f: f, mark: m}, nil
+	return newRedirector(f, err == nil, m), nil
 }
 
 // Redirect installs the rules that send the traffic of the machine to the proxy.
@@ -57,7 +65,7 @@ func (r *Redirector) Redirect(rules spec.Rules) error {
 
 	if udp := rules.Ports(spec.UDP); len(udp) != 0 {
 		// Nothing is changed when the datagrams could not be forwarded. A relay of the datagrams of a rule of a single port knows where they were sent but for the address: it reads the address from the connection tracking where it can, and answers on its own where it cannot.
-		if err := r.trackFlows(udp[0]); err != nil && !singlePorts(rules.Of(spec.UDP)) {
+		if err := r.flows.Track(udp[0]); err != nil && !singlePorts(rules.Of(spec.UDP)) {
 			return err
 		}
 	}
@@ -70,7 +78,7 @@ func (r *Redirector) Redirect(rules spec.Rules) error {
 	}
 
 	// A flow that was redirected to a relay that is gone goes by the new rules from its next datagram on, the flows of a relay that stays go on.
-	r.forgetFlows(rules.Ports(spec.UDP)...)
+	r.flows.Forget(rules.Ports(spec.UDP)...)
 	return nil
 }
 
@@ -183,15 +191,13 @@ func (r *Redirector) Close() error {
 	err := r.cleanup()
 	if err == nil {
 		// Nothing listens where the kernel still sends the flows that were redirected, they leave directly from their next datagram on.
-		r.forgetFlows()
+		r.flows.Forget()
 	}
-	if flows := r.flows.Swap(nil); flows != nil {
-		flows.Close()
-	}
+	r.flows.Close()
 	return err
 }
 
-// cleanup removes the rules of the family on a best effort basis, most of them are not there when nothing was installed, and then checks that none of them is left. The ports the rules sent the datagrams of the machine to are kept in stale.
+// cleanup removes the rules of the family on a best effort basis, most of them are not there when nothing was installed, and then checks that none of them is left. The ports the rules sent the datagrams of the machine to are told to the flows as stale.
 //
 // The versions before kept their rules in legacyChainName and their networks in legacySetName: what one of them left behind, when it did not shut down cleanly, is removed as well. Their chain is only taken for theirs when its rules carry the comment of this package, a chain of the system by that name stays.
 func (r *Redirector) cleanup() error {
@@ -206,12 +212,7 @@ func (r *Redirector) cleanup() error {
 		if err != nil {
 			continue
 		}
-		for _, port := range packetPorts(listed) {
-			if r.stale == nil {
-				r.stale = map[int]struct{}{}
-			}
-			r.stale[port] = struct{}{}
-		}
+		r.flows.Stale(packetPorts(listed)...)
 	}
 
 	// A jump carries the comment of this package, one to the chain of a version before is removed whoever owns the chain.

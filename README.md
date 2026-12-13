@@ -8,6 +8,7 @@ Captures a machine's IPv4 and IPv6 traffic with the system packet filter for you
 | --- | --- | --- |
 | macOS | `pf` | rules live in the `tproxy` anchor, and follow the interface of the default route when the machine moves to another network |
 | Linux | `iptables` | UDP needs the `nf_conntrack_netlink` module; uses `ipset` when installed; IPv6 needs `ip6tables` |
+| Linux | `nftables` | select it with `-backend nftables`; needs `nft`, rules live in the `tproxy_nat` table of the `ip` and `ip6` families; UDP needs the `nf_conntrack_netlink` module |
 | Windows | `windivert` | [WinDivert](https://reqrypt.org/windivert.html) is embedded in the binary; the firewall has to let `tproxy.exe` accept incoming connections |
 
 ## License

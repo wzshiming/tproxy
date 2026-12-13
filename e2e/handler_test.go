@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -26,6 +27,7 @@ import (
 
 // testOptions are the options of a test: the left side, what tproxy captures, and the right side, where the flows go, which assemble turns into a netflow.Handler the way the command does.
 type testOptions struct {
+	// Backend is the redirect backend, empty is testBackend.
 	Backend string
 	Listen  string
 	// Rules are the rules of the capture. They come after the rule that captures the DNS queries with DNS, and the one that lets every IPv6 address but testDestination6 through: the IPv6 traffic of the machine has to keep flowing while a test runs. Without them, every address but testDestination and those of the machine are let through, and the TCP traffic to it is captured, with UDP its UDP traffic as well.
@@ -76,7 +78,7 @@ func (o testOptions) assemble() (h netflow.Handler, cfg tproxy.Config, opts tpro
 	m.Handle("udp", "", &udp.Handler{DialContext: dialOf(dialer), ListenPacket: listenOf(listen)})
 	rules := o.rules()
 	cfg = tproxy.Config{
-		Backend: o.Backend,
+		Backend: cmp.Or(o.Backend, testBackend),
 		Listen:  o.Listen,
 		Rules:   rules,
 		Sets:    o.Sets,

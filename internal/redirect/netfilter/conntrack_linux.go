@@ -1,4 +1,4 @@
-package iptables
+package netfilter
 
 import (
 	"encoding/binary"
@@ -46,10 +46,22 @@ const (
 // host is the byte order of the netlink headers, the addresses and the ports inside the attributes are in network order.
 var host = binary.NativeEndian
 
-// flowTuple is one direction of a flow the kernel tracks.
-type flowTuple struct {
-	proto    uint8
-	src, dst netip.AddrPort
+// Tuple is one direction of a flow the kernel tracks: its protocol, syscall.IPPROTO_UDP or syscall.IPPROTO_TCP, its source and its destination.
+type Tuple struct {
+	Proto    uint8
+	Src, Dst netip.AddrPort
+}
+
+// Kernel is the connection tracking of the kernel, see conntrack.
+type Kernel interface {
+	// Original returns the flow as it was before the kernel translated it, reply is the flow as its destination answers it: for a redirected datagram, from the socket it was delivered to, to the address it was received from. A flow the kernel does not know fails with syscall.ENOENT.
+	Original(reply Tuple) (Tuple, error)
+	// Forget makes the kernel forget a flow, reply is the flow as its destination answers it. The next packet of the flow starts a new one, which is translated by the rules that are installed then.
+	Forget(reply Tuple) error
+	// Flows calls yield for every flow of the address family af, syscall.AF_INET or syscall.AF_INET6, the kernel tracks, with both of its directions.
+	Flows(af uint8, yield func(orig, reply Tuple)) error
+	// Close closes the connection to the kernel, what is asked after that fails.
+	Close() error
 }
 
 // conntrack asks the connection tracking of the kernel for the flows it tracks, over a netlink socket. A REDIRECT rule rewrites the destination of a datagram and the kernel remembers the one it had, this is the only way to read it back: unlike a connection, a datagram comes out of a socket that receives from everyone, there is no socket option to ask.
@@ -60,9 +72,6 @@ type conntrack struct {
 	seq uint32
 	buf []byte
 }
-
-// openFlows is openConntrack, a test puts a kernel of its own behind it.
-var openFlows = openConntrack
 
 // openConntrack opens the netlink socket, in the network namespace of the caller.
 func openConntrack() (*conntrack, error) {
@@ -96,9 +105,9 @@ func (c *conntrack) Close() error {
 	return syscall.Close(fd)
 }
 
-// original returns the flow as it was before the kernel translated it, reply is the flow as its destination answers it: for a redirected datagram, from the socket it was delivered to, to the address it was received from. A flow the kernel does not know fails with syscall.ENOENT.
-func (c *conntrack) original(reply flowTuple) (flowTuple, error) {
-	var orig flowTuple
+// Original returns the flow as it was before the kernel translated it, reply is the flow as its destination answers it: for a redirected datagram, from the socket it was delivered to, to the address it was received from. A flow the kernel does not know fails with syscall.ENOENT.
+func (c *conntrack) Original(reply Tuple) (Tuple, error) {
+	var orig Tuple
 	found := false
 	err := c.request(conntrackGet, syscall.NLM_F_REQUEST, addrFamily(reply), tupleAttr(ctaTupleReply, reply), func(payload []byte) {
 		if tuple, ok := parseTuple(parseAttrs(payload)[ctaTupleOrig]); ok {
@@ -106,22 +115,22 @@ func (c *conntrack) original(reply flowTuple) (flowTuple, error) {
 		}
 	})
 	if err != nil {
-		return flowTuple{}, err
+		return Tuple{}, err
 	}
 	if !found {
-		return flowTuple{}, errors.New("the kernel answered without the flow")
+		return Tuple{}, errors.New("the kernel answered without the flow")
 	}
 	return orig, nil
 }
 
-// forget makes the kernel forget a flow, reply is the flow as its destination answers it. The next packet of the flow starts a new one, which is translated by the rules that are installed then.
-func (c *conntrack) forget(reply flowTuple) error {
+// Forget makes the kernel forget a flow, reply is the flow as its destination answers it. The next packet of the flow starts a new one, which is translated by the rules that are installed then.
+func (c *conntrack) Forget(reply Tuple) error {
 	// The request always carries a flow, without one it would empty the table of the kernel.
 	return c.request(conntrackDelete, syscall.NLM_F_REQUEST|syscall.NLM_F_ACK, addrFamily(reply), tupleAttr(ctaTupleReply, reply), nil)
 }
 
-// flows calls yield for every flow of the address family af, syscall.AF_INET or syscall.AF_INET6, the kernel tracks, with both of its directions.
-func (c *conntrack) flows(af uint8, yield func(orig, reply flowTuple)) error {
+// Flows calls yield for every flow of the address family af, syscall.AF_INET or syscall.AF_INET6, the kernel tracks, with both of its directions.
+func (c *conntrack) Flows(af uint8, yield func(orig, reply Tuple)) error {
 	return c.request(conntrackGet, syscall.NLM_F_REQUEST|syscall.NLM_F_DUMP, af, nil, func(payload []byte) {
 		attrs := parseAttrs(payload)
 		orig, ok := parseTuple(attrs[ctaTupleOrig])
@@ -218,29 +227,29 @@ func (c *conntrack) request(message, flags uint16, af uint8, attrs []byte, yield
 }
 
 // addrFamily returns the address family of a flow, the one its source has.
-func addrFamily(tuple flowTuple) uint8 {
-	if tuple.src.Addr().Is4() {
+func addrFamily(tuple Tuple) uint8 {
+	if tuple.Src.Addr().Is4() {
 		return syscall.AF_INET
 	}
 	return syscall.AF_INET6
 }
 
 // tupleAttr encodes one direction of a flow as the attribute typ, an IPv4 flow with IPv4 addresses and any other with IPv6 addresses.
-func tupleAttr(typ uint16, tuple flowTuple) []byte {
+func tupleAttr(typ uint16, tuple Tuple) []byte {
 	var ip []byte
 	if addrFamily(tuple) == syscall.AF_INET {
-		src, dst := tuple.src.Addr().As4(), tuple.dst.Addr().As4()
+		src, dst := tuple.Src.Addr().As4(), tuple.Dst.Addr().As4()
 		ip = nestedAttr(ctaTupleIP, attr(ctaIPv4Src, src[:]), attr(ctaIPv4Dst, dst[:]))
 	} else {
-		src, dst := tuple.src.Addr().As16(), tuple.dst.Addr().As16()
+		src, dst := tuple.Src.Addr().As16(), tuple.Dst.Addr().As16()
 		ip = nestedAttr(ctaTupleIP, attr(ctaIPv6Src, src[:]), attr(ctaIPv6Dst, dst[:]))
 	}
 	return nestedAttr(typ,
 		ip,
 		nestedAttr(ctaTupleProto,
-			attr(ctaProtoNum, []byte{tuple.proto}),
-			attr(ctaProtoSrcPort, binary.BigEndian.AppendUint16(nil, tuple.src.Port())),
-			attr(ctaProtoDstPort, binary.BigEndian.AppendUint16(nil, tuple.dst.Port())),
+			attr(ctaProtoNum, []byte{tuple.Proto}),
+			attr(ctaProtoSrcPort, binary.BigEndian.AppendUint16(nil, tuple.Src.Port())),
+			attr(ctaProtoDstPort, binary.BigEndian.AppendUint16(nil, tuple.Dst.Port())),
 		),
 	)
 }
@@ -279,7 +288,7 @@ func parseAttrs(data []byte) map[uint16][]byte {
 }
 
 // parseTuple decodes one direction of an IPv4 or IPv6 flow with ports, anything else is not ok.
-func parseTuple(data []byte) (flowTuple, bool) {
+func parseTuple(data []byte) (Tuple, bool) {
 	attrs := parseAttrs(data)
 	ip := parseAttrs(attrs[ctaTupleIP])
 	proto := parseAttrs(attrs[ctaTupleProto])
@@ -291,13 +300,13 @@ func parseTuple(data []byte) (flowTuple, bool) {
 	}
 	num, srcPort, dstPort := proto[ctaProtoNum], proto[ctaProtoSrcPort], proto[ctaProtoDstPort]
 	if len(src) != size || len(dst) != size || len(num) != 1 || len(srcPort) != 2 || len(dstPort) != 2 {
-		return flowTuple{}, false
+		return Tuple{}, false
 	}
 	srcAddr, _ := netip.AddrFromSlice(src)
 	dstAddr, _ := netip.AddrFromSlice(dst)
-	return flowTuple{
-		proto: num[0],
-		src:   netip.AddrPortFrom(srcAddr, binary.BigEndian.Uint16(srcPort)),
-		dst:   netip.AddrPortFrom(dstAddr, binary.BigEndian.Uint16(dstPort)),
+	return Tuple{
+		Proto: num[0],
+		Src:   netip.AddrPortFrom(srcAddr, binary.BigEndian.Uint16(srcPort)),
+		Dst:   netip.AddrPortFrom(dstAddr, binary.BigEndian.Uint16(dstPort)),
 	}, true
 }
