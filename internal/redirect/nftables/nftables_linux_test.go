@@ -79,6 +79,22 @@ func TestChainRules(t *testing.T) {
 	if got := matchRules(ipv6, ipv6Rule, true); !slices.Equal(got, []string{"ip6 daddr fd00::/8 tcp dport 443 return"}) {
 		t.Errorf("matchRules of an IPv6 rule = %q", got)
 	}
+
+	sources := spec.Rule{Network: spec.UDP, Sources: []netip.Prefix{netip.MustParsePrefix("192.168.0.0/16"), netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("10.1.0.0/16")}, SourcePorts: []spec.PortRange{{First: 5000, Last: 5999}, {First: 68, Last: 68}}, Ports: []spec.PortRange{{First: 67, Last: 67}}, Destinations: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}, Local: true}
+	if got, want := matchRules(ipv4, sources, true), []string{
+		"ip saddr { 10.0.0.0/8, 192.168.0.0/16 } ip daddr 192.0.2.0/24 udp sport { 68, 5000-5999 } udp dport 67 return",
+		"ip saddr { 10.0.0.0/8, 192.168.0.0/16 } " + localMatch + " udp sport { 68, 5000-5999 } udp dport 67 return",
+	}; !slices.Equal(got, want) {
+		t.Errorf("matchRules of a rule of sources =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	sourcePort := spec.Rule{Network: spec.TCP, SourcePorts: []spec.PortRange{{First: 22, Last: 22}}, To: 1080}
+	if got := matchRules(ipv6, sourcePort, true); !slices.Equal(got, []string{"tcp sport 22 " + synMatch + " redirect to :1080"}) {
+		t.Errorf("matchRules of a rule of a source port = %q", got)
+	}
+	sourceOnly := spec.Rule{Network: spec.TCP, Sources: []netip.Prefix{netip.MustParsePrefix("fd00::/8")}}
+	if got := matchRules(ipv6, sourceOnly, true); !slices.Equal(got, []string{"ip6 saddr fd00::/8 meta l4proto tcp return"}) {
+		t.Errorf("matchRules of a rule of a source = %q", got)
+	}
 }
 
 func TestPortRanges(t *testing.T) {

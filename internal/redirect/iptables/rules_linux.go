@@ -28,7 +28,7 @@ type family struct {
 	restoreCommand string
 	// addrFamily is the address family of the connection tracking, syscall.AF_INET or syscall.AF_INET6.
 	addrFamily uint8
-	// setPrefix starts the names of the ipsets of the destinations of the rules of the family, a number follows it, and setFamily is the family of the sets. legacySetNames are the sets of the networks the versions before bypassed.
+	// setPrefix starts the names of the ipsets of the destinations and the sources of the rules of the family, a number follows it, and setFamily is the family of the sets. legacySetNames are the sets of the networks the versions before bypassed.
 	setPrefix, setFamily string
 	legacySetNames       []string
 	// relayHost is where a REDIRECT rule sends what the machine itself sends, the loopback address of the family.
@@ -100,8 +100,39 @@ func destinationMatches(r spec.Rule, set string, local bool) [][]string {
 	return matches
 }
 
-// matchRules returns the iptables rules of a rule: one for every range of its ports and every match of dsts, which jump to its target. A rule that redirects TCP only starts the redirection of a connection with the packet that opens it.
-func matchRules(r spec.Rule, dsts [][]string) [][]string {
+// sourceMatches returns the matches of the sources of a rule, the rule matches what one of them does: none for a rule of every source, the set of its sources when set names one and a match for every source otherwise.
+func sourceMatches(r spec.Rule, set string) [][]string {
+	if r.AnySource() {
+		return [][]string{nil}
+	}
+	if set != "" {
+		return [][]string{{"-m", "set", "--match-set", set, "src"}}
+	}
+	matches := make([][]string, 0, len(r.Sources))
+	for _, p := range r.Sources {
+		matches = append(matches, []string{"-s", p.String()})
+	}
+	return matches
+}
+
+// portMatches returns the matches of ports, flag being --dport or --sport: one for every range, none for every port.
+func portMatches(flag string, ranges []spec.PortRange) [][]string {
+	if len(ranges) == 0 {
+		return [][]string{nil}
+	}
+	matches := make([][]string, 0, len(ranges))
+	for _, p := range ranges {
+		port := strconv.Itoa(int(p.First))
+		if p.Last != p.First {
+			port += ":" + strconv.Itoa(int(p.Last))
+		}
+		matches = append(matches, []string{flag, port})
+	}
+	return matches
+}
+
+// matchRules returns the iptables rules of a rule: one for every match of srcs, every match of dsts, every range of its source ports and every range of its ports, which jump to its target. A rule that redirects TCP only starts the redirection of a connection with the packet that opens it.
+func matchRules(r spec.Rule, dsts, srcs [][]string) [][]string {
 	target := []string{"-j", "RETURN"}
 	if r.To != 0 {
 		target = []string{"-j", "REDIRECT", "--to-ports", strconv.Itoa(r.To)}
@@ -110,21 +141,15 @@ func matchRules(r spec.Rule, dsts [][]string) [][]string {
 			target = append([]string{"--syn"}, target...)
 		}
 	}
-	ports := [][]string{nil}
-	if len(r.Ports) != 0 {
-		ports = nil
-		for _, p := range r.Ports {
-			port := strconv.Itoa(int(p.First))
-			if p.Last != p.First {
-				port += ":" + strconv.Itoa(int(p.Last))
-			}
-			ports = append(ports, []string{"--dport", port})
-		}
-	}
+	ports, srcPorts := portMatches("--dport", r.Ports), portMatches("--sport", r.SourcePorts)
 	var rules [][]string
-	for _, dst := range dsts {
-		for _, port := range ports {
-			rules = append(rules, slices.Concat([]string{"-p", r.Network}, dst, port, target))
+	for _, src := range srcs {
+		for _, dst := range dsts {
+			for _, srcPort := range srcPorts {
+				for _, port := range ports {
+					rules = append(rules, slices.Concat([]string{"-p", r.Network}, src, dst, srcPort, port, target))
+				}
+			}
 		}
 	}
 	return rules
@@ -135,33 +160,40 @@ func markRule(m mark.Mark) []string {
 	return []string{"-m", "mark", "--mark", fmt.Sprintf("0x%x", m.OrDefault().Value), "-j", "RETURN"}
 }
 
-// chainRules returns the rules of the chain of this package, in the order they are evaluated in: markRule of m, then those of every rule. sets names the ipsets of the destinations of the rules, by the index of the rule, a rule without one has a match for every destination; local leaves the matches of the addresses of the machine out when it is not set.
-func chainRules(m mark.Mark, rules spec.Rules, sets map[int]string, local bool) [][]string {
+// chainRules returns the rules of the chain of this package, in the order they are evaluated in: markRule of m, then those of every rule. sets names the ipsets of the destinations and of the sources of the rules, by the index of the rule, a rule without one has a match for every destination or source; local leaves the matches of the addresses of the machine out when it is not set.
+func chainRules(m mark.Mark, rules spec.Rules, sets ruleSets, local bool) [][]string {
 	chain := [][]string{markRule(m)}
 	for i, r := range rules {
-		chain = append(chain, matchRules(r, destinationMatches(r, sets[i], local))...)
+		chain = append(chain, matchRules(r, destinationMatches(r, sets.dst[i], local), sourceMatches(r, sets.src[i]))...)
 	}
 	return chain
 }
 
-// planSets returns the names of the ipsets of the destinations of the rules of the family f, by the index of the rule, and the destinations of each set: a rule of more than one destination gets one, the rules of the same destinations share it.
-func planSets(f *family, rules spec.Rules) (names map[int]string, sets map[string][]netip.Prefix) {
-	names, sets = map[int]string{}, map[string][]netip.Prefix{}
-	for i, r := range rules {
-		if len(r.Destinations) < 2 {
-			continue
-		}
-		name := ""
-		for n, dsts := range sets {
-			if slices.Equal(dsts, r.Destinations) {
-				name = n
+// ruleSets name the ipsets of the destinations and of the sources of the rules, by the index of the rule. The zero ruleSets names none.
+type ruleSets struct {
+	dst, src map[int]string
+}
+
+// planSets returns the names of the ipsets of the destinations and of the sources of the rules of the family f, and the networks of each set: a rule of more than one destination gets one, and one of more than one source, the rules of the same networks share it.
+func planSets(f *family, rules spec.Rules) (names ruleSets, sets map[string][]netip.Prefix) {
+	names, sets = ruleSets{dst: map[int]string{}, src: map[int]string{}}, map[string][]netip.Prefix{}
+	name := func(networks []netip.Prefix) string {
+		for n, set := range sets {
+			if slices.Equal(set, networks) {
+				return n
 			}
 		}
-		if name == "" {
-			name = f.setPrefix + strconv.Itoa(len(sets))
-			sets[name] = r.Destinations
+		n := f.setPrefix + strconv.Itoa(len(sets))
+		sets[n] = networks
+		return n
+	}
+	for i, r := range rules {
+		if len(r.Destinations) >= 2 {
+			names.dst[i] = name(r.Destinations)
 		}
-		names[i] = name
+		if len(r.Sources) >= 2 {
+			names.src[i] = name(r.Sources)
+		}
 	}
 	return names, sets
 }

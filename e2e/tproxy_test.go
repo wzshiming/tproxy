@@ -851,6 +851,101 @@ func TestE2ECaptureDestination(t *testing.T) {
 	expectNoDestination(t, fwd.destinations, 0)
 }
 
+// TestE2ESources captures the connections to the test destination by their sources: the rules let those from a source port through, and capture those from the address of the machine the connections come from alone.
+func TestE2ESources(t *testing.T) {
+	requirePrivileges(t)
+
+	src := sourceTo(t, testDestination)
+	port := freePort(t)
+	fwd := startForwarder(t)
+	stop := runTProxy(t, testOptions{Dialer: fwd, Rules: parseRules(
+		"pass:tcp<"+strconv.Itoa(port),
+		"tcp@"+testDestination+"<"+src.String(),
+	)})
+	requireRedirectionInstalled(t)
+
+	conn := dialDestination(t, testDestinationAddr)
+	roundTrip(t, conn, []byte("hello-source"))
+	expectDestination(t, fwd.destinations, testDestinationAddr)
+
+	// Nothing answers the destination itself, the connection from the port the rules let through fails or never opens.
+	dialer := net.Dialer{Timeout: time.Second, LocalAddr: &net.TCPAddr{Port: port}}
+	if conn, err := dialer.Dial("tcp", testDestinationAddr); err == nil {
+		conn.Close()
+		t.Error("the connection from a source port the rules let through was answered")
+	}
+	expectNoDestination(t, fwd.destinations, 300*time.Millisecond)
+	stop()
+
+	// The connections from another source are left alone.
+	other := netip.AddrFrom4([4]byte{192, 0, 2, 99})
+	if src == other {
+		other = other.Next()
+	}
+	runTProxy(t, testOptions{Dialer: fwd, Rules: parseRules("tcp@" + testDestination + "<" + other.String())})
+	requireRedirectionInstalled(t)
+	if conn, err := net.DialTimeout("tcp", testDestinationAddr, time.Second); err == nil {
+		conn.Close()
+		t.Error("the connection from a source no rule captures was answered")
+	}
+	expectNoDestination(t, fwd.destinations, 300*time.Millisecond)
+}
+
+// TestE2EUDPSources captures the datagrams to the test destination by their sources, as TestE2ESources does the connections.
+func TestE2EUDPSources(t *testing.T) {
+	requirePrivileges(t)
+	requireUDPSupport(t)
+
+	src := sourceTo(t, testDestination)
+	port := freePort(t)
+	fwd := startForwarder(t)
+	runTProxy(t, testOptions{Dialer: fwd, Rules: parseRules(
+		"pass:udp<"+strconv.Itoa(port),
+		"udp@"+testDestination+"<"+src.String()+",1-"+strconv.Itoa(port-1)+","+strconv.Itoa(port+1)+"-65535",
+		// The tests wait for the TCP traffic to be redirected.
+		"tcp@"+testDestination,
+	)})
+	requireRedirectionInstalled(t)
+
+	if answer := roundTripUDP(t, testDestinationUDP, []byte("hello-udp-source")); !bytes.Equal(answer, []byte("hello-udp-source")) {
+		t.Fatalf("the answer is %q, want the echoed datagram", answer)
+	}
+	expectDestination(t, fwd.destinations, testDestinationUDP)
+
+	conn, err := net.DialUDP("udp", &net.UDPAddr{Port: port}, net.UDPAddrFromAddrPort(netip.MustParseAddrPort(testDestinationUDP)))
+	if err != nil {
+		t.Fatalf("failed to dial %s from port %d: %v", testDestinationUDP, port, err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("hello-passed-source")); err != nil {
+		t.Fatalf("failed to send the datagram: %v", err)
+	}
+	expectNoDestination(t, fwd.destinations, 2*time.Second)
+}
+
+// sourceTo returns the address of the machine its traffic to host comes from, the one the system picks for its route.
+func sourceTo(t *testing.T, host string) netip.Addr {
+	t.Helper()
+	// Connecting a UDP socket sends nothing, it only picks the route.
+	conn, err := net.Dial("udp", net.JoinHostPort(host, "9"))
+	if err != nil {
+		t.Skipf("no route to %s: %v", host, err)
+	}
+	defer conn.Close()
+	return conn.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap()
+}
+
+// freePort returns a TCP port no socket of the machine is bound to right now.
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
 // TestE2EUpdate checks that the rules of a Capture that is served change in place: the UDP traffic is captured once a rule captures it, the destination a set does not hold any more is let through, and a connection that was captured before goes on.
 func TestE2EUpdate(t *testing.T) {
 	requirePrivileges(t)
