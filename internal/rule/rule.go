@@ -179,7 +179,7 @@ func (r Rule) AnySource() bool {
 // Reserved is the set every Sets has: the blocks of addresses reserved by the IANA, such as 10.0.0.0/8, 127.0.0.0/8, 192.168.0.0/16, fc00::/7 and fe80::/10.
 const Reserved = "reserved"
 
-// Sets are named sets of networks, which the rules match the destinations of by their names, as "tcp@lan" does the set lan, and the sources, as "tcp<lan" does.
+// Sets are named sets of networks, which the rules match the destinations of by their names, as "tcp->lan" does the set lan, and the sources, as "tcp<-lan" does.
 //
 // A name is made of letters, digits, "-" and "_", and starts with a letter: a word with a dot is a domain. Reserved is a set of every Sets, which no Sets can name again, and "local" is the word of Rule.Local.
 type Sets map[string][]netip.Prefix
@@ -459,7 +459,7 @@ func everyAddr(networks []netip.Prefix) bool {
 
 // defaults are the default rules in the form Parse reads: they let the traffic to the blocks of addresses reserved by the IANA and to the machine itself through, then the UDP traffic a machine needs to find its way around the local network: 67 and 68 of DHCP, 137 and 138 of NetBIOS, 1900 of SSDP and 5353 of mDNS, which has no business on the other side of a proxy; and capture every other TCP connection.
 var defaults = []string{
-	"pass@reserved,local",
+	"pass->reserved,local",
 	"pass:udp:67-68,137-138,1900,5353",
 	"tcp",
 }
@@ -506,7 +506,7 @@ func (r Rule) String() string {
 		dsts = append(dsts, "local")
 	}
 	if len(dsts) != 0 {
-		s += "@" + strings.Join(dsts, ",")
+		s += "->" + strings.Join(dsts, ",")
 	}
 	var srcs []string
 	for _, p := range r.Sources {
@@ -517,7 +517,7 @@ func (r Rule) String() string {
 		srcs = append(srcs, p.String())
 	}
 	if len(srcs) != 0 {
-		s += "<" + strings.Join(srcs, ",")
+		s += "<-" + strings.Join(srcs, ",")
 	}
 	if r.Name != "" {
 		s += "#" + r.Name
@@ -525,7 +525,7 @@ func (r Rule) String() string {
 	return s
 }
 
-// Parse reads a Rule from its text: the fields of the rule joined by ":", in this order, every one optional, followed by "@" and the destinations of the rule, if it has any, by "<" and its sources, if it has any, and by "#" and the Name of a capture rule, if it has one.
+// Parse reads a Rule from its text: the fields of the rule joined by ":", in this order, every one optional, followed by "->" and the destinations of the rule, if it has any, by "<-" and its sources, if it has any, and by "#" and the Name of a capture rule, if it has one.
 //
 //   - "pass" for a rule that lets the traffic through, or "capture" for one that captures it, the default;
 //   - the network, "tcp" or "udp", both without it;
@@ -537,7 +537,7 @@ func (r Rule) String() string {
 //
 // The sources are separated by ",", each a network, an address or the name of a set, as a destination is, or a source port or range of source ports such as "5000-5999". The rule matches the traffic from one of its source networks, every source without them, and from one of its source ports, every port without them.
 //
-// For example "tcp" captures every TCP connection, "udp:53" the DNS queries to every server, "pass:udp:67,68" lets the DHCP traffic through, "pass@reserved,local" the traffic to the reserved addresses and to the machine itself, "tcp:443@192.0.2.0/24" captures the HTTPS connections to 192.0.2.0/24, "tcp@10.0.0.0/8#office" the connections to 10.0.0.0/8, which the handler tells by the name office, "tcp<192.168.1.0/24" the connections from the addresses of the machine in 192.168.1.0/24, and "pass:udp<5000-5999" lets the datagrams sent from the ports 5000 to 5999 through.
+// For example "tcp" captures every TCP connection, "udp:53" the DNS queries to every server, "pass:udp:67,68" lets the DHCP traffic through, "pass->reserved,local" the traffic to the reserved addresses and to the machine itself, "tcp:443->192.0.2.0/24" captures the HTTPS connections to 192.0.2.0/24, "tcp->10.0.0.0/8#office" the connections to 10.0.0.0/8, which the handler tells by the name office, "tcp<-192.168.1.0/24" the connections from the addresses of the machine in 192.168.1.0/24, and "pass:udp<-5000-5999" lets the datagrams sent from the ports 5000 to 5999 through.
 func Parse(s string) (Rule, error) {
 	var r Rule
 	text, name, hasName := strings.Cut(s, "#")
@@ -545,16 +545,19 @@ func Parse(s string) (Rule, error) {
 		return Rule{}, fmt.Errorf("rule %q: the name after \"#\" is empty", s)
 	}
 	r.Name = name
-	text, srcs, hasSrcs := strings.Cut(text, "<")
+	text, srcs, hasSrcs := strings.Cut(text, "<-")
 	if hasSrcs {
-		if strings.Contains(srcs, "@") {
-			return Rule{}, fmt.Errorf("rule %q: the destinations after \"@\" come before the sources after \"<\"", s)
+		if strings.Contains(srcs, "->") {
+			return Rule{}, fmt.Errorf("rule %q: the destinations after \"->\" come before the sources after \"<-\"", s)
 		}
 		if err := r.parseSources(srcs); err != nil {
 			return Rule{}, fmt.Errorf("rule %q: %w", s, err)
 		}
 	}
-	text, dsts, hasDsts := strings.Cut(text, "@")
+	text, dsts, hasDsts := strings.Cut(text, "->")
+	if i := strings.IndexAny(text, "@<>"); i >= 0 {
+		return Rule{}, fmt.Errorf("rule %q: unexpected %q, the destinations follow \"->\" and the sources \"<-\"", s, text[i:i+1])
+	}
 	var fields []string
 	if text != "" {
 		fields = strings.Split(text, ":")
@@ -614,13 +617,13 @@ func Parse(s string) (Rule, error) {
 	return r, nil
 }
 
-// parseSources reads the sources of r, those after "<", see Parse.
+// parseSources reads the sources of r, those after "<-", see Parse.
 func (r *Rule) parseSources(srcs string) error {
 	var ports []string
 	for _, item := range strings.Split(srcs, ",") {
 		switch item = strings.TrimSpace(item); {
 		case item == "":
-			return errors.New("a source after \"<\" is empty, leave the sources out for every source")
+			return errors.New("a source after \"<-\" is empty, leave the sources out for every source")
 		case item == "local":
 			return errors.New("\"local\" is no source, the traffic of the machine comes from its own addresses: name the networks of those it is from")
 		case checkSetName(item) == nil:

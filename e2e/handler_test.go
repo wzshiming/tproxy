@@ -334,5 +334,5 @@ func passOutside(network string, more ...netip.Prefix) string {
 	for _, p := range append(outside(netip.MustParsePrefix(network)), more...) {
 		dsts = append(dsts, p.String())
 	}
-	return "pass@" + strings.Join(dsts, ",")
+	return "pass->" + strings.Join(dsts, ",")
 }

@@ -903,7 +903,7 @@ func TestRuleName(t *testing.T) {
 	t.Cleanup(func() { isLocal = old })
 
 	f := &familyCapture{family: redirect.IPv4}
-	f.setNamed(rule.Of(parse("udp:53<172.16.0.0/12,5353#mdns-dns", "udp:53@198.51.100.0/24#vpn-dns", "udp:53#dns", "pass@10.0.0.0/8", "tcp:8080@local#self", "tcp@192.0.2.0/24#office", "tcp<172.16.0.0/12#wifi", "tcp<6000-6999#game", "tcp"), redirect.IPv4))
+	f.setNamed(rule.Of(parse("udp:53<-172.16.0.0/12,5353#mdns-dns", "udp:53->198.51.100.0/24#vpn-dns", "udp:53#dns", "pass->10.0.0.0/8", "tcp:8080->local#self", "tcp->192.0.2.0/24#office", "tcp<-172.16.0.0/12#wifi", "tcp<-6000-6999#game", "tcp"), redirect.IPv4))
 	for _, test := range []struct {
 		network, target, want string
 		client                string
@@ -954,7 +954,7 @@ func (s sourcer) FlowSource(network string, client, target netip.AddrPort) (neti
 
 // TestRuleNameSource checks that the rules of sources are matched with the source of a flow the backend tells, which its client is not where the backend does not keep it, and match no flow whose source the backend does not know.
 func TestRuleNameSource(t *testing.T) {
-	r, err := rule.Parse("tcp<192.168.1.0/24#lan")
+	r, err := rule.Parse("tcp<-192.168.1.0/24#lan")
 	if err != nil {
 		t.Fatal(err)
 	}

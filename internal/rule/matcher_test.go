@@ -9,14 +9,14 @@ import (
 func matcherRules(t testing.TB) ([]Rule, Sets) {
 	var rules []Rule
 	for _, s := range []string{
-		"pass@reserved,local",
+		"pass->reserved,local",
 		"pass:udp:67-68,137-138,1900,5353",
-		"udp:53@198.51.100.0/24#vpn-dns",
+		"udp:53->198.51.100.0/24#vpn-dns",
 		"udp:53#dns",
-		"tcp:8080@local#self",
-		"tcp:80,443,8000-8999@office#office",
-		"tcp@::ffff:203.0.113.0/120,2001:db8::/32#mapped",
-		"tcp@missing",
+		"tcp:8080->local#self",
+		"tcp:80,443,8000-8999->office#office",
+		"tcp->::ffff:203.0.113.0/120,2001:db8::/32#mapped",
+		"tcp->missing",
 		"tcp:22",
 	} {
 		r, err := Parse(s)

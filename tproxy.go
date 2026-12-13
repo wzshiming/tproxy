@@ -46,7 +46,7 @@ type Config struct {
 	// The datagrams of a socket of a single port are served as "udp" flows to that port, which a netflow.ServeMux serves with a pattern such as ":53", even where the backend cannot tell the address they were sent to, on a Linux kernel without nf_conntrack_netlink: the target of their flow is 0.0.0.0, or [::] for IPv6, with that port, and the handler answers them on its own.
 	// The other datagrams need the backend to tell where they were sent, Open fails with an error that wraps errors.ErrUnsupported otherwise.
 	Rules []Rule
-	// Sets are the sets of networks the Rules name among their destinations, as "tcp@office#office" names the set office, see Sets. Open refuses a rule that names a set Sets has not.
+	// Sets are the sets of networks the Rules name among their destinations, as "tcp->office#office" names the set office, see Sets. Open refuses a rule that names a set Sets has not.
 	Sets Sets
 	// Mark tells the traffic of the proxy apart from the traffic of its clients, the rules let it out instead of capturing it; the zero Mark is bypass.DefaultMark.
 	// The sockets of the handler that reach the destinations have to be those of a bypass.Dialer and a bypass.ListenConfig of the same Mark, see package bypass. Another program that marks its traffic the same way, or binds its sockets to the same ports on macOS and Windows, is let out as well.
