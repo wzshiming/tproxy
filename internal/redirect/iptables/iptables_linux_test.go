@@ -58,37 +58,49 @@ func bypassed(cidrs []string, rules spec.Rules) spec.Rules {
 func TestMatchRules(t *testing.T) {
 	ranges := []spec.PortRange{{First: 80, Last: 80}, {First: 8000, Last: 8999}}
 	dsts := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.0.2.1/32")}
+	srcs := []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24"), netip.MustParsePrefix("192.168.2.7/32")}
 	for _, test := range []struct {
-		rule  spec.Rule
-		set   string
-		local bool
-		want  [][]string
+		rule   spec.Rule
+		set    string
+		local  bool
+		want   [][]string
+		srcSet string
 	}{
-		{spec.Rule{Network: spec.TCP, To: 1080}, "", true, [][]string{{"-p", "tcp", "--syn", "-j", "REDIRECT", "--to-ports", "1080"}}},
-		{spec.Rule{Network: spec.UDP, To: 1081}, "", true, [][]string{{"-p", "udp", "-j", "REDIRECT", "--to-ports", "1081"}}},
+		{spec.Rule{Network: spec.TCP, Sources: srcs[:1], To: 1080}, "", true, [][]string{{"-p", "tcp", "-s", "192.168.1.0/24", "--syn", "-j", "REDIRECT", "--to-ports", "1080"}}, ""},
+		{spec.Rule{Network: spec.UDP, Ports: ranges, SourcePorts: ranges[:1], Sources: srcs, Destinations: dsts[1:]}, "", true, [][]string{
+			{"-p", "udp", "-s", "192.168.1.0/24", "-d", "192.0.2.1/32", "--sport", "80", "--dport", "80", "-j", "RETURN"},
+			{"-p", "udp", "-s", "192.168.1.0/24", "-d", "192.0.2.1/32", "--sport", "80", "--dport", "8000:8999", "-j", "RETURN"},
+			{"-p", "udp", "-s", "192.168.2.7/32", "-d", "192.0.2.1/32", "--sport", "80", "--dport", "80", "-j", "RETURN"},
+			{"-p", "udp", "-s", "192.168.2.7/32", "-d", "192.0.2.1/32", "--sport", "80", "--dport", "8000:8999", "-j", "RETURN"},
+		}, ""},
+		{spec.Rule{Network: spec.TCP, Sources: srcs, Destinations: dsts, SourcePorts: ranges[1:], To: 1080}, "TPROXY_DST0", true, [][]string{
+			{"-p", "tcp", "-m", "set", "--match-set", "TPROXY_DST1", "src", "-m", "set", "--match-set", "TPROXY_DST0", "dst", "--sport", "8000:8999", "--syn", "-j", "REDIRECT", "--to-ports", "1080"},
+		}, "TPROXY_DST1"},
+		{spec.Rule{Network: spec.TCP, To: 1080}, "", true, [][]string{{"-p", "tcp", "--syn", "-j", "REDIRECT", "--to-ports", "1080"}}, ""},
+		{spec.Rule{Network: spec.UDP, To: 1081}, "", true, [][]string{{"-p", "udp", "-j", "REDIRECT", "--to-ports", "1081"}}, ""},
 		{spec.Rule{Network: spec.TCP, Ports: ranges, To: 1080}, "", true, [][]string{
 			{"-p", "tcp", "--dport", "80", "--syn", "-j", "REDIRECT", "--to-ports", "1080"},
 			{"-p", "tcp", "--dport", "8000:8999", "--syn", "-j", "REDIRECT", "--to-ports", "1080"},
-		}},
+		}, ""},
 		{spec.Rule{Network: spec.TCP, Ports: ranges}, "", true, [][]string{
 			{"-p", "tcp", "--dport", "80", "-j", "RETURN"},
 			{"-p", "tcp", "--dport", "8000:8999", "-j", "RETURN"},
-		}},
-		{spec.Rule{Network: spec.UDP}, "", true, [][]string{{"-p", "udp", "-j", "RETURN"}}},
+		}, ""},
+		{spec.Rule{Network: spec.UDP}, "", true, [][]string{{"-p", "udp", "-j", "RETURN"}}, ""},
 		{spec.Rule{Network: spec.UDP, Ports: ranges[:1], Destinations: dsts, Local: true}, "", true, [][]string{
 			{"-p", "udp", "-d", "10.0.0.0/8", "--dport", "80", "-j", "RETURN"},
 			{"-p", "udp", "-d", "192.0.2.1/32", "--dport", "80", "-j", "RETURN"},
 			{"-p", "udp", "-m", "addrtype", "--dst-type", "LOCAL", "--dport", "80", "-j", "RETURN"},
-		}},
+		}, ""},
 		{spec.Rule{Network: spec.TCP, Destinations: dsts, Local: true, To: 1080}, "TPROXY_DST0", true, [][]string{
 			{"-p", "tcp", "-m", "set", "--match-set", "TPROXY_DST0", "dst", "--syn", "-j", "REDIRECT", "--to-ports", "1080"},
 			{"-p", "tcp", "-m", "addrtype", "--dst-type", "LOCAL", "--syn", "-j", "REDIRECT", "--to-ports", "1080"},
-		}},
+		}, ""},
 		// Without the match of the addresses of the machine the rule matches its other destinations alone, and nothing without them.
-		{spec.Rule{Network: spec.TCP, Destinations: dsts[:1], Local: true}, "", false, [][]string{{"-p", "tcp", "-d", "10.0.0.0/8", "-j", "RETURN"}}},
-		{spec.Rule{Network: spec.TCP, Local: true}, "", false, nil},
+		{spec.Rule{Network: spec.TCP, Destinations: dsts[:1], Local: true}, "", false, [][]string{{"-p", "tcp", "-d", "10.0.0.0/8", "-j", "RETURN"}}, ""},
+		{spec.Rule{Network: spec.TCP, Local: true}, "", false, nil, ""},
 	} {
-		if got := matchRules(test.rule, destinationMatches(test.rule, test.set, test.local)); !slices.EqualFunc(got, test.want, slices.Equal) {
+		if got := matchRules(test.rule, destinationMatches(test.rule, test.set, test.local), sourceMatches(test.rule, test.srcSet)); !slices.EqualFunc(got, test.want, slices.Equal) {
 			t.Errorf("the rules of %v are %q, want %q", test.rule, got, test.want)
 		}
 	}
@@ -107,7 +119,7 @@ func TestRulesOrder(t *testing.T) {
 		{Network: spec.TCP, To: 1080},
 	}
 	names, sets := planSets(ipv4, rules)
-	if want := map[int]string{2: "TPROXY_DST0", 3: "TPROXY_DST0"}; !maps.Equal(names, want) {
+	if want := map[int]string{2: "TPROXY_DST0", 3: "TPROXY_DST0"}; !maps.Equal(names.dst, want) || len(names.src) != 0 {
 		t.Errorf("the sets of the rules are %v, want %v", names, want)
 	}
 	if want := map[string][]netip.Prefix{"TPROXY_DST0": bypass}; !maps.EqualFunc(sets, want, slices.Equal) {
@@ -384,6 +396,68 @@ func TestIPTablesEachWithoutMatches(t *testing.T) {
 			}
 			if err := os.Truncate(iptablesLog, 0); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// TestIPTablesSources checks the rules of sources and of source ports: a set holds the sources of a rule of more than one, a rule for every source stands in for it where the kernel refuses the set match, whether the rules go in at once or one after the other, and the rules of the same networks share a set whether they are destinations or sources.
+func TestIPTablesSources(t *testing.T) {
+	lan := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.168.0.0/16")}
+	rules := spec.Rules{
+		{Network: spec.TCP, Sources: lan, SourcePorts: []spec.PortRange{{First: 5000, Last: 5999}}},
+		{Network: spec.TCP, Destinations: lan, Sources: lan[1:], To: 1081},
+		{Network: spec.TCP, Sources: lan, Local: true, To: 1082},
+		{Network: spec.TCP, To: 1080},
+	}
+	names, sets := planSets(ipv4, rules)
+	if !maps.Equal(names.src, map[int]string{0: "TPROXY_DST0", 2: "TPROXY_DST0"}) || !maps.Equal(names.dst, map[int]string{1: "TPROXY_DST0"}) || len(sets) != 1 {
+		t.Errorf("the sets of the rules are %v of %v, want TPROXY_DST0 shared by the sources of rules 0 and 2 and the destinations of rule 1", names, sets)
+	}
+	withSets := []string{
+		"-A TPROXY_OUTPUT -p tcp -m set --match-set TPROXY_DST0 src --sport 5000:5999 -j RETURN -m comment --comment tproxy",
+		"-A TPROXY_OUTPUT -p tcp -s 192.168.0.0/16 -m set --match-set TPROXY_DST0 dst --syn -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
+		"-A TPROXY_OUTPUT -p tcp -m set --match-set TPROXY_DST0 src -m addrtype --dst-type LOCAL --syn -j REDIRECT --to-ports 1082 -m comment --comment tproxy",
+	}
+	plain := []string{
+		"-A TPROXY_OUTPUT -p tcp -s 10.0.0.0/8 --sport 5000:5999 -j RETURN -m comment --comment tproxy",
+		"-A TPROXY_OUTPUT -p tcp -s 192.168.0.0/16 --sport 5000:5999 -j RETURN -m comment --comment tproxy",
+		"-A TPROXY_OUTPUT -p tcp -s 192.168.0.0/16 -d 10.0.0.0/8 --syn -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
+		"-A TPROXY_OUTPUT -p tcp -s 192.168.0.0/16 -d 192.168.0.0/16 --syn -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
+		"-A TPROXY_OUTPUT -p tcp -s 10.0.0.0/8 -m addrtype --dst-type LOCAL --syn -j REDIRECT --to-ports 1082 -m comment --comment tproxy",
+		"-A TPROXY_OUTPUT -p tcp -s 192.168.0.0/16 -m addrtype --dst-type LOCAL --syn -j REDIRECT --to-ports 1082 -m comment --comment tproxy",
+	}
+	for name, test := range map[string]struct {
+		env  map[string]string
+		want []string
+	}{
+		"at once":                     {want: withSets},
+		"at once without set matches": {env: map[string]string{"TPROXY_IPTABLES_REFUSE": "--match-set"}, want: plain},
+		"each":                        {env: map[string]string{"TPROXY_IPTABLES_RESTORE_BROKEN": "1"}, want: withSets},
+		"each without set matches":    {env: map[string]string{"TPROXY_IPTABLES_RESTORE_BROKEN": "1", "TPROXY_IPTABLES_REFUSE": "--match-set"}, want: plain},
+	} {
+		t.Run(name, func(t *testing.T) {
+			iptablesLog, _, _ := installFakeNetfilter(t)
+			for k, v := range test.env {
+				t.Setenv(k, v)
+			}
+			r := newRedirector(ipv4, true, mark.Mark{})
+			if err := r.Redirect(rules); err != nil {
+				t.Fatalf("Redirect: %v", err)
+			}
+			iptables := readTestLog(t, iptablesLog)
+			for _, want := range test.want {
+				if !strings.Contains(iptables, want) {
+					t.Errorf("iptables log is missing %q:\n%s", want, iptables)
+				}
+			}
+			if test.env["TPROXY_IPTABLES_RESTORE_BROKEN"] != "" {
+				// Every rule went in once.
+				for _, want := range test.want {
+					if n := strings.Count(iptables, "-w -t nat "+want); n != 1 {
+						t.Errorf("%q went in %d times, want once:\n%s", want, n, iptables)
+					}
+				}
 			}
 		})
 	}

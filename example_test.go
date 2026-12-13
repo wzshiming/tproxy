@@ -43,7 +43,7 @@ func ExampleRuleMux() {
 	rules.Handle("", &tcp.Handler{DialContext: bypass.NewDialer().DialContext})
 
 	cfg := tproxy.DefaultConfig()
-	officeRule, err := tproxy.ParseRule("tcp@10.0.0.0/8#office")
+	officeRule, err := tproxy.ParseRule("tcp->10.0.0.0/8#office")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func ExampleCapture_Update() {
 			}
 			proxied = append(proxied, p)
 		}
-		rule, err := tproxy.ParseRule("tcp@proxied")
+		rule, err := tproxy.ParseRule("tcp->proxied")
 		if err != nil {
 			return tproxy.Config{}, err
 		}

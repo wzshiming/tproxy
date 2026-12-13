@@ -22,7 +22,7 @@ var Networks = []string{TCP, UDP}
 // PortRange is the range of ports from First to Last, both included.
 type PortRange = netset.PortRange
 
-// Rule decides what becomes of the outgoing traffic it matches: the traffic of Network to a destination of Destinations, or of the machine itself with Local, and to a destination port of Ports.
+// Rule decides what becomes of the outgoing traffic it matches: the traffic of Network to a destination of Destinations, or of the machine itself with Local, and to a destination port of Ports, from a source of Sources and from a source port of SourcePorts.
 type Rule struct {
 	// Network is TCP or UDP.
 	Network string
@@ -32,6 +32,10 @@ type Rule struct {
 	Destinations []netip.Prefix
 	// Local matches the addresses of the machine itself as well.
 	Local bool
+	// SourcePorts are the source ports the rule matches, empty matches every port.
+	SourcePorts []PortRange
+	// Sources are the networks of the family of the Redirector the rule matches the sources of, valid and masked. Without them the rule matches every source.
+	Sources []netip.Prefix
 	// To is the local port the traffic the rule matches is redirected to, 0 lets it reach its destination.
 	To int
 }
@@ -41,19 +45,36 @@ func (r Rule) AnyDestination() bool {
 	return len(r.Destinations) == 0 && !r.Local
 }
 
-// Matches reports whether the rule matches the traffic of network to port of dst, local telling whether dst is an address of the machine itself.
-func (r Rule) Matches(network string, dst netip.AddrPort, local bool) bool {
-	if r.Network != network {
+// AnySource reports whether the rule matches every source address.
+func (r Rule) AnySource() bool {
+	return len(r.Sources) == 0
+}
+
+// Matches reports whether the rule matches the traffic of network from src to dst, local telling whether dst is an address of the machine itself.
+func (r Rule) Matches(network string, src, dst netip.AddrPort, local bool) bool {
+	if r.Network != network || !matchesPort(r.Ports, dst.Port()) || !matchesPort(r.SourcePorts, src.Port()) {
 		return false
 	}
-	if len(r.Ports) != 0 && !slices.ContainsFunc(r.Ports, func(p PortRange) bool { return p.Contains(dst.Port()) }) {
+	if !r.AnySource() && !contains(r.Sources, src.Addr()) {
 		return false
 	}
-	if r.AnyDestination() || r.Local && local {
-		return true
-	}
-	addr := dst.Addr().Unmap()
-	return slices.ContainsFunc(r.Destinations, func(p netip.Prefix) bool { return p.Contains(addr) })
+	return r.AnyDestination() || r.Local && local || contains(r.Destinations, dst.Addr())
+}
+
+// matchesPort reports whether port is one of ports, every port when there is none.
+func matchesPort(ports []PortRange, port uint16) bool {
+	return len(ports) == 0 || slices.ContainsFunc(ports, func(p PortRange) bool { return p.Contains(port) })
+}
+
+// contains reports whether addr is in one of networks.
+func contains(networks []netip.Prefix, addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return slices.ContainsFunc(networks, func(p netip.Prefix) bool { return p.Contains(addr) })
+}
+
+// HasSource reports whether the rule matches the traffic by its source, its address or its port.
+func (r Rule) HasSource() bool {
+	return !r.AnySource() || len(r.SourcePorts) != 0
 }
 
 // Single returns the port of a rule that matches one port and nothing else, 0 for any other rule. A datagram that was redirected by such a rule is known to have been sent to that port even where the system cannot tell where it was sent.
@@ -89,16 +110,31 @@ func (r Rule) String() string {
 		b.WriteString(" to " + strings.Join(dsts, ","))
 	}
 	if len(r.Ports) != 0 {
-		ports := make([]string, len(r.Ports))
-		for i, p := range r.Ports {
-			ports[i] = p.String()
+		b.WriteString(" port " + portsString(r.Ports))
+	}
+	if len(r.Sources) != 0 {
+		srcs := make([]string, len(r.Sources))
+		for i, p := range r.Sources {
+			srcs[i] = p.String()
 		}
-		b.WriteString(" port " + strings.Join(ports, ","))
+		b.WriteString(" from " + strings.Join(srcs, ","))
+	}
+	if len(r.SourcePorts) != 0 {
+		b.WriteString(" sport " + portsString(r.SourcePorts))
 	}
 	if r.To != 0 {
 		b.WriteString(" -> " + strconv.Itoa(r.To))
 	}
 	return b.String()
+}
+
+// portsString returns the ports separated by ",".
+func portsString(ranges []PortRange) string {
+	ports := make([]string, len(ranges))
+	for i, p := range ranges {
+		ports[i] = p.String()
+	}
+	return strings.Join(ports, ",")
 }
 
 // Rules are the rules of a redirection, evaluated in order: the first rule that matches the traffic decides what becomes of it, the traffic no rule matches reaches its destination.
@@ -132,10 +168,10 @@ func (rs Rules) Ports(network string) []int {
 	return slices.Compact(ports)
 }
 
-// Decide returns the local port the traffic of network to dst is redirected to, 0 when it reaches its destination. local tells whether dst is an address of the machine itself.
-func (rs Rules) Decide(network string, dst netip.AddrPort, local bool) int {
+// Decide returns the local port the traffic of network from src to dst is redirected to, 0 when it reaches its destination. local tells whether dst is an address of the machine itself.
+func (rs Rules) Decide(network string, src, dst netip.AddrPort, local bool) int {
 	for _, r := range rs {
-		if r.Matches(network, dst, local) {
+		if r.Matches(network, src, dst, local) {
 			return r.To
 		}
 	}

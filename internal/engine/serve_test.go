@@ -873,15 +873,17 @@ func TestOpenRules(t *testing.T) {
 	}
 }
 
-// targetFlow is a flow of a network to a target, it serves nothing else.
+// targetFlow is a flow of a network from a client to a target, it serves nothing else.
 type targetFlow struct {
 	netflow.Flow
 	network string
 	target  netip.AddrPort
+	client  netip.AddrPort
 }
 
 func (f targetFlow) Network() string        { return f.network }
 func (f targetFlow) Target() netip.AddrPort { return f.target }
+func (f targetFlow) Client() netip.AddrPort { return f.client }
 
 // TestRuleName checks the name of the rule a flow is told it was captured by: the first rule that matches its target, the addresses of the machine included, none for a rule without a name, and for a target the backend could not tell the first rule of its port.
 func TestRuleName(t *testing.T) {
@@ -901,21 +903,31 @@ func TestRuleName(t *testing.T) {
 	t.Cleanup(func() { isLocal = old })
 
 	f := &familyCapture{family: redirect.IPv4}
-	f.setNamed(rule.Of(parse("udp:53@198.51.100.0/24#vpn-dns", "udp:53#dns", "pass@10.0.0.0/8", "tcp:8080@local#self", "tcp@192.0.2.0/24#office", "tcp"), redirect.IPv4))
+	f.setNamed(rule.Of(parse("udp:53<-172.16.0.0/12,5353#mdns-dns", "udp:53->198.51.100.0/24#vpn-dns", "udp:53#dns", "pass->10.0.0.0/8", "tcp:8080->local#self", "tcp->192.0.2.0/24#office", "tcp<-172.16.0.0/12#wifi", "tcp<-6000-6999#game", "tcp"), redirect.IPv4))
 	for _, test := range []struct {
 		network, target, want string
+		client                string
 	}{
-		{"udp", "198.51.100.1:53", "vpn-dns"},
-		{"udp", "1.1.1.1:53", "dns"},
-		{"udp", "0.0.0.0:53", "vpn-dns"},
-		{"tcp", "192.168.1.5:8080", "self"},
-		{"tcp", "192.168.1.6:8080", ""},
-		{"tcp", "192.0.2.7:443", "office"},
-		{"tcp", "[::ffff:192.0.2.7]:443", "office"},
-		{"tcp", "10.1.2.3:443", ""},
-		{"tcp", "1.2.3.4:443", ""},
+		{"udp", "1.1.1.1:53", "mdns-dns", "172.16.0.2:5353"},
+		{"udp", "1.1.1.1:53", "dns", "172.16.0.2:5354"},
+		{"udp", "0.0.0.0:53", "mdns-dns", "172.16.0.2:5353"},
+		{"tcp", "1.2.3.4:443", "wifi", "172.16.0.2:40000"},
+		{"tcp", "1.2.3.4:443", "game", "192.168.1.5:6000"},
+		{"tcp", "192.0.2.7:443", "office", "172.16.0.2:40000"},
+		{"udp", "198.51.100.1:53", "vpn-dns", ""},
+		{"udp", "1.1.1.1:53", "dns", ""},
+		{"udp", "0.0.0.0:53", "vpn-dns", ""},
+		{"tcp", "192.168.1.5:8080", "self", ""},
+		{"tcp", "192.168.1.6:8080", "", ""},
+		{"tcp", "192.0.2.7:443", "office", ""},
+		{"tcp", "[::ffff:192.0.2.7]:443", "office", ""},
+		{"tcp", "10.1.2.3:443", "", ""},
+		{"tcp", "1.2.3.4:443", "", ""},
 	} {
-		flow := targetFlow{network: test.network, target: netip.MustParseAddrPort(test.target)}
+		if test.client == "" {
+			test.client = "192.168.1.5:40000"
+		}
+		flow := targetFlow{network: test.network, target: netip.MustParseAddrPort(test.target), client: netip.MustParseAddrPort(test.client)}
 		if got := f.ruleName(flow); got != test.want {
 			t.Errorf("the rule of %s %s is named %q, want %q", test.network, test.target, got, test.want)
 		}
@@ -926,6 +938,42 @@ func TestRuleName(t *testing.T) {
 	h.ServeFlow(context.Background(), targetFlow{network: "tcp", target: netip.MustParseAddrPort("192.0.2.7:443")})
 	if got != "office" {
 		t.Errorf("the handler was told the rule %q, want office", got)
+	}
+}
+
+// sourcer is the rules of a backend whose flows do not come from their source, see redirect.FlowSourcer: it knows the source of the flows to the targets of sources alone.
+type sourcer struct {
+	redirect.Redirector
+	sources map[netip.AddrPort]netip.AddrPort
+}
+
+func (s sourcer) FlowSource(network string, client, target netip.AddrPort) (netip.AddrPort, bool) {
+	src, ok := s.sources[target]
+	return src, ok
+}
+
+// TestRuleNameSource checks that the rules of sources are matched with the source of a flow the backend tells, which its client is not where the backend does not keep it, and match no flow whose source the backend does not know.
+func TestRuleNameSource(t *testing.T) {
+	r, err := rule.Parse("tcp<-192.168.1.0/24#lan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &familyCapture{family: redirect.IPv4, rules: sourcer{sources: map[netip.AddrPort]netip.AddrPort{
+		netip.MustParseAddrPort("1.2.3.4:443"): netip.MustParseAddrPort("192.168.1.5:50000"),
+		netip.MustParseAddrPort("1.2.3.5:443"): netip.MustParseAddrPort("10.0.0.5:50000"),
+	}}}
+	f.setNamed(rule.Of([]rule.Rule{r}, redirect.IPv4))
+	for _, test := range []struct{ target, want string }{
+		{"1.2.3.4:443", "lan"},
+		{"1.2.3.5:443", ""},
+		{"1.2.3.6:443", ""},
+	} {
+		// The client is the one the reflection of Windows hands out: the address of the destination.
+		target := netip.MustParseAddrPort(test.target)
+		flow := targetFlow{network: "tcp", target: target, client: netip.AddrPortFrom(target.Addr(), 50000)}
+		if got := f.ruleName(flow); got != test.want {
+			t.Errorf("the rule of the flow to %s is named %q, want %q", test.target, got, test.want)
+		}
 	}
 }
 

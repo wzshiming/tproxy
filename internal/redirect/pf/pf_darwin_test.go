@@ -513,3 +513,83 @@ func TestRulesetMark(t *testing.T) {
 		t.Errorf("the IPv6 rules do not have %q:\n%s", want, ruleset)
 	}
 }
+
+// TestAnchorRulesetSources checks the rules of sources: the TCP rules and the UDP rules on the way out of the machine match the sources of the clients, and from the first UDP rule of sources on the UDP rules that redirect on lo0 match the sources the nat rule gives the flows, while those that let the datagrams through are left out of the rdr rules and come after every rule that redirects on lo0.
+func TestAnchorRulesetSources(t *testing.T) {
+	lan := []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24"), netip.MustParsePrefix("10.0.0.0/8")}
+	rules := spec.Rules{
+		{Network: spec.UDP, Ports: []spec.PortRange{{First: 53, Last: 53}}, To: 1053},
+		{Network: spec.TCP, Destinations: lan[1:], Local: true},
+		{Network: spec.UDP, Destinations: lan[1:], Local: true},
+		{Network: spec.TCP, Sources: lan, SourcePorts: []spec.PortRange{{First: 5000, Last: 5999}}},
+		{Network: spec.UDP, SourcePorts: []spec.PortRange{{First: 5000, Last: 5999}}},
+		{Network: spec.UDP, Sources: lan[:1], Ports: []spec.PortRange{{First: 443, Last: 443}}, To: 1081},
+		{Network: spec.TCP, To: 1080},
+		{Network: spec.UDP, To: 1081},
+	}
+	pf := &Redirector{f: ipv4}
+	ruleset := pf.anchorRuleset(rules)
+	checkRuleset(t, ruleset, "-a", anchorName)
+	order := []string{
+		"table <TPROXY_DST0> { 10.0.0.0/8 }",
+		"table <TPROXY_DST1> { 192.168.1.0/24 10.0.0.0/8 }",
+		"table <TPROXY_DST2> { 192.168.1.0/24 }",
+		"nat on $lo inet proto udp from any to any port 53 -> 127.64.0.0/10 port 45000:65535 random",
+		"no nat on $lo inet proto udp from any to <TPROXY_DST0> port 1:65535",
+		"no nat on $lo inet proto udp from any port 5000:5999 to any port 1:65535",
+		"nat on $lo inet proto udp from <TPROXY_DST2> to any port 443 -> 127.64.0.0/10 port 45000:65535 random",
+		"nat on $lo inet proto udp from any to any port 1:65535 -> 127.64.0.0/10 port 45000:65535 random",
+		"rdr on $lo inet proto udp from any to any port 53 -> 127.0.0.1 port 1053",
+		"no rdr on $lo inet proto udp from any to <TPROXY_DST0> port 1:65535",
+		"no rdr on $lo inet proto tcp from <TPROXY_DST1> port 5000:5999 to any port 1:65535",
+		"rdr on $lo inet proto udp from 127.64.0.0/10 port 45000:65535 to any port 443 -> 127.0.0.1 port 1081",
+		"rdr on $lo inet proto tcp from any to any port 1:65535 -> 127.0.0.1 port 1080",
+		"rdr on $lo inet proto udp from 127.64.0.0/10 port 45000:65535 to any port 1:65535 -> 127.0.0.1 port 1081",
+		"pass out quick on $lo inet proto udp from any to any port 53 keep state (if-bound)",
+		"pass out quick on $lo inet proto udp from any to <TPROXY_DST0> port 1:65535 no state",
+		"pass out quick on ! $lo inet proto tcp from <TPROXY_DST1> port 5000:5999 to any port 1:65535",
+		"pass out quick on ! $lo inet proto udp from any port 5000:5999 to any port 1:65535",
+		"pass out quick on ! $lo route-to $lo inet proto udp from <TPROXY_DST2> to any port 443 no state",
+		"pass out quick on $lo inet proto udp from 127.64.0.0/10 port 45000:65535 to any port 443 keep state (if-bound)",
+		"pass out quick on ! $lo route-to $lo inet proto tcp from any to any port 1:65535 flags S/SA keep state",
+		"pass out quick on ! $lo route-to $lo inet proto udp from any to any port 1:65535 no state",
+		"pass out quick on $lo inet proto udp from 127.64.0.0/10 port 45000:65535 to any port 1:65535 keep state (if-bound)",
+		"pass out quick on $lo inet proto udp from any port 5000:5999 to any port 1:65535 no state",
+	}
+	at := -1
+	for _, want := range order {
+		i := strings.Index(ruleset, want+"\n")
+		if i < 0 {
+			t.Fatalf("the ruleset is missing %q:\n%s", want, ruleset)
+		}
+		if i < at {
+			t.Fatalf("%q comes too early:\n%s", want, ruleset)
+		}
+		at = i
+	}
+	// The datagrams the rule of source ports lets through are given no source of a flow, nothing on lo0 redirects them.
+	if strings.Contains(ruleset, "no rdr on $lo inet proto udp from any port 5000:5999") {
+		t.Errorf("the rdr rules let through datagrams none of them redirects:\n%s", ruleset)
+	}
+
+	pf.f = ipv6Family
+	rules6 := spec.Rules{
+		{Network: spec.UDP, Sources: []netip.Prefix{netip.MustParsePrefix("fd00::/8")}, SourcePorts: []spec.PortRange{{First: 68, Last: 68}}},
+		{Network: spec.TCP, Sources: []netip.Prefix{netip.MustParsePrefix("fd00::/8")}, To: 1080},
+		{Network: spec.UDP, To: 1081},
+	}
+	ruleset = pf.anchorRuleset(rules6)
+	checkRuleset(t, ruleset, "-a", anchorName6)
+	for _, want := range []string{
+		"no nat on $lo inet6 proto udp from <TPROXY6_DST0> port 68 to any port 1:65535",
+		"rdr on $lo inet6 proto tcp from <TPROXY6_DST0> to any port 1:65535 -> ::1 port 1080",
+		"rdr on $lo inet6 proto udp from ::1 port 45000:65535 to any port 1:65535 -> ::1 port 1081",
+		"pass out quick on ! $lo route-to $lo inet6 proto tcp from <TPROXY6_DST0> to any port 1:65535 flags S/SA keep state",
+		"pass out quick on $lo inet6 proto udp from ::1 port 45000:65535 to any port 1:65535 keep state (if-bound)",
+		"pass out quick on $lo inet6 proto udp from <TPROXY6_DST0> port 68 to any port 1:65535 no state",
+	} {
+		if !strings.Contains(ruleset, want+"\n") {
+			t.Errorf("the IPv6 ruleset is missing %q:\n%s", want, ruleset)
+		}
+	}
+}

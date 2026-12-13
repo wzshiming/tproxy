@@ -66,7 +66,7 @@ func TestRedirectReplacesTheLoop(t *testing.T) {
 	if first == nil || first.priority != defaultPriority {
 		t.Fatalf("the first loop runs on %+v, want a handle of the default priority", first)
 	}
-	redirected.open(syscall.IPPROTO_TCP, destination, 50000, 443, 0, time.Now())
+	redirected.open(syscall.IPPROTO_TCP, destination, nil, 50000, 443, 0, time.Now())
 
 	if err := w.Redirect(bypassed(elsewhere, testRules(1080, 1081, 0))); err != nil {
 		t.Fatalf("the second Redirect: %v", err)
@@ -99,7 +99,7 @@ func TestRedirectReplacesTheLoop(t *testing.T) {
 	}
 
 	// A flow the next rules do not redirect keeps the loop that redirected it running above the next one, draining, until the flow is over.
-	redirected.open(syscall.IPPROTO_TCP, destination, 50001, 443, 1080, time.Now())
+	redirected.open(syscall.IPPROTO_TCP, destination, nil, 50001, 443, 1080, time.Now())
 	if err := w.Redirect(bypassed(everyNetworkBut(net.IPv4(1, 2, 3, 5).To4()), testRules(1080, 0, 0))); err != nil {
 		t.Fatalf("the fourth Redirect: %v", err)
 	}
@@ -119,7 +119,7 @@ func TestRedirectReplacesTheLoop(t *testing.T) {
 		t.Fatal("the loop that drains is still running without a flow to reflect")
 	}
 
-	redirected.open(syscall.IPPROTO_TCP, destination, 50002, 443, 1080, time.Now())
+	redirected.open(syscall.IPPROTO_TCP, destination, nil, 50002, 443, 1080, time.Now())
 	if err := w.Redirect(bypassed(everyNetworkBut(net.IPv4(1, 2, 3, 6).To4()), testRules(1080, 0, 0))); err != nil {
 		t.Fatalf("the fifth Redirect: %v", err)
 	}

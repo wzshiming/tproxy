@@ -106,17 +106,17 @@ func (r *Redirector) installAtOnce(rules spec.Rules) bool {
 	if _, err := exec.LookPath(f.restoreCommand); err != nil {
 		return false
 	}
-	attempts := []map[int]string{nil}
+	attempts := []ruleSets{{}}
 	if r.ipset {
 		names, sets := planSets(f, rules)
 		if len(sets) != 0 && restoreIPSets(f, sets) == nil {
-			attempts = []map[int]string{names, nil}
+			attempts = []ruleSets{names, {}}
 		}
 	}
 	for _, local := range []bool{true, false} {
 		for _, sets := range attempts {
 			if f.restore(batch(chainRules(r.mark, rules, sets, local), jumpRules(rules))) == nil {
-				if r.ipset && sets == nil {
+				if r.ipset && sets.dst == nil {
 					destroyIPSets(f)
 				}
 				return true
@@ -129,7 +129,7 @@ func (r *Redirector) installAtOnce(rules spec.Rules) bool {
 	return false
 }
 
-// installEach installs the rules one after the other, those of the matches the kernel may not have are left out when they are refused: the match of the addresses of the machine, and a set of destinations, which a rule for every destination stands in for.
+// installEach installs the rules one after the other, those of the matches the kernel may not have are left out when they are refused: the match of the addresses of the machine, and a set of destinations or of sources, which a rule for every destination or source stands in for.
 func (r *Redirector) installEach(rules spec.Rules) error {
 	f := r.f
 	if err := f.run("-t", "nat", "-N", chainName); err != nil {
@@ -141,43 +141,52 @@ func (r *Redirector) installEach(rules spec.Rules) error {
 	if err := add(markRule(r.mark)); err != nil {
 		return err
 	}
-	var names map[int]string
+	var names ruleSets
 	if r.ipset {
 		var sets map[string][]netip.Prefix
 		// The command being installed does not mean the kernel has the set module, or the match that goes with it, a container often has neither. Plain rules do the same work, only slower.
 		if names, sets = planSets(f, rules); restoreIPSets(f, sets) != nil {
-			names = nil
+			names = ruleSets{}
 		}
 	}
 	for i, rl := range rules {
-		set := names[i]
-		for _, dst := range destinationMatches(rl, set, true) {
-			matched := matchRules(rl, [][]string{dst})
-			err := add(matched[0])
-			switch {
-			case err != nil && slices.Equal(dst, localMatch):
-				// The rule matches the other destinations alone.
-				continue
-			case err != nil && set != "":
-				for _, args := range matchRules(rl, destinationMatches(rl, "", false)) {
-					if err := add(args); err != nil {
-						return err
-					}
-				}
-				continue
-			case err != nil:
-				return err
-			}
-			for _, args := range matched[1:] {
-				if err := add(args); err != nil {
-					return err
-				}
-			}
+		if err := addRule(add, rl, names.dst[i], names.src[i]); err != nil {
+			return err
 		}
 	}
 	for _, args := range jumpRules(rules) {
 		if err := f.run(rule([]string{"-t", "nat", "-A", "OUTPUT"}, args)...); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// addRule adds the iptables rules of rl with add, dstSet and srcSet naming the ipsets of its destinations and its sources, if it has them. A rule the kernel refuses the set match of goes in with a match for every destination and every source instead, and one it refuses the match of the addresses of the machine of matches its other destinations alone.
+func addRule(add func(args []string) error, rl spec.Rule, dstSet, srcSet string) error {
+	srcs := sourceMatches(rl, srcSet)
+	added := false
+	for _, dst := range destinationMatches(rl, dstSet, true) {
+		matched := matchRules(rl, [][]string{dst}, srcs)
+		if len(matched) == 0 {
+			continue
+		}
+		err := add(matched[0])
+		switch {
+		case err == nil:
+		case !added && (dstSet != "" || srcSet != ""):
+			return addRule(add, rl, "", "")
+		case slices.Equal(dst, localMatch):
+			// The rule matches the other destinations alone.
+			continue
+		default:
+			return err
+		}
+		added = true
+		for _, args := range matched[1:] {
+			if err := add(args); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

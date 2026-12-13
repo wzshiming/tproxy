@@ -21,19 +21,19 @@ const (
 	natPriority = -100
 )
 
-// family is one address family of the rules: the family of the table, the match of the destination address and the address a redirect statement sends its traffic to.
+// family is one address family of the rules: the family of the table, the matches of the destination and the source addresses and the address a redirect statement sends its traffic to.
 type family struct {
 	// name is the family of the table of nft, ip or ip6.
 	name string
-	// daddr matches the destination address of a packet of the family.
-	daddr string
+	// daddr matches the destination address of a packet of the family, saddr its source address.
+	daddr, saddr string
 	// relayHost is where a redirect statement sends what the machine itself sends, the loopback address of the family.
 	relayHost netip.Addr
 }
 
 var (
-	ipv4 = &family{name: "ip", daddr: "ip daddr", relayHost: netip.AddrFrom4([4]byte{127, 0, 0, 1})}
-	ipv6 = &family{name: "ip6", daddr: "ip6 daddr", relayHost: netip.IPv6Loopback()}
+	ipv4 = &family{name: "ip", daddr: "ip daddr", saddr: "ip saddr", relayHost: netip.AddrFrom4([4]byte{127, 0, 0, 1})}
+	ipv6 = &family{name: "ip6", daddr: "ip6 daddr", saddr: "ip6 saddr", relayHost: netip.IPv6Loopback()}
 )
 
 // localMatch matches what the machine sends to an address of its own. It is not built into every kernel.
@@ -69,11 +69,22 @@ func chainRules(f *family, m mark.Mark, rules spec.Rules, local bool) []string {
 	return chain
 }
 
-// matchRules returns the nft rules of a rule: one for its destinations and one for the addresses of the machine, when local is set and it matches them, which jump to its target. A rule whose destinations none of them is left matches nothing. A rule that redirects TCP only starts the redirection of a connection with the packet that opens it.
+// matchRules returns the nft rules of a rule: one for its destinations and one for the addresses of the machine, when local is set and it matches them, each matching its sources and its source ports as well, which jump to its target. A rule whose destinations none of them is left matches nothing. A rule that redirects TCP only starts the redirection of a connection with the packet that opens it.
 func matchRules(f *family, r spec.Rule, local bool) []string {
-	proto := "meta l4proto " + r.Network
+	var protos []string
+	if len(r.SourcePorts) != 0 {
+		protos = append(protos, r.Network+" sport "+set(portRanges(r.SourcePorts)))
+	}
 	if len(r.Ports) != 0 {
-		proto = r.Network + " dport " + set(portRanges(r.Ports))
+		protos = append(protos, r.Network+" dport "+set(portRanges(r.Ports)))
+	}
+	if len(protos) == 0 {
+		protos = append(protos, "meta l4proto "+r.Network)
+	}
+	proto := strings.Join(protos, " ")
+	src := ""
+	if !r.AnySource() {
+		src = f.saddr + " " + set(prefixes(r.Sources)) + " "
 	}
 	target := "return"
 	if r.To != 0 {
@@ -96,7 +107,7 @@ func matchRules(f *family, r spec.Rule, local bool) []string {
 	}
 	rules := make([]string, 0, len(dsts))
 	for _, dst := range dsts {
-		rules = append(rules, dst+proto+" "+target)
+		rules = append(rules, src+dst+proto+" "+target)
 	}
 	return rules
 }

@@ -17,10 +17,15 @@ func checkRedirect(family spec.Family, rules spec.Rules) error {
 				return fmt.Errorf("invalid %s destination %s of a rule", family, p)
 			}
 		}
+		for _, p := range r.Sources {
+			if !p.IsValid() || p != p.Masked() || p.Addr().Is4() != (family == spec.IPv4) {
+				return fmt.Errorf("invalid %s source %s of a rule", family, p)
+			}
+		}
 		if !slices.Contains(spec.Networks, r.Network) {
 			return fmt.Errorf("invalid network %q of a rule, want one of %q", r.Network, spec.Networks)
 		}
-		for _, p := range r.Ports {
+		for _, p := range slices.Concat(r.Ports, r.SourcePorts) {
 			if p.First == 0 || p.First > p.Last {
 				return fmt.Errorf("invalid port range %d-%d of a rule", p.First, p.Last)
 			}

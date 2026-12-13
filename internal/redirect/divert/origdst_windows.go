@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/netip"
 	"syscall"
+
+	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
 // OriginalDestination implements the backend interface of the redirect package.
@@ -13,7 +15,7 @@ func (w *Redirector) OriginalDestination(conn *net.TCPConn) (net.Addr, error) {
 	return originalDestination(conn)
 }
 
-// PacketFlow implements the backend interface of the redirect package, local is not needed because the reflection keeps the address of the destination as the address the flow comes from. The socket of the client is known by its port, the address it sends from is not kept.
+// PacketFlow implements the backend interface of the redirect package, local is not needed because the reflection keeps the address of the destination as the address the flow comes from. The socket of the client is known by its port alone, whatever address it sends from: the table keeps that address for FlowSource.
 func (w *Redirector) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.AddrPort, err error) {
 	ip, ok := netip.AddrFromSlice(remote.IP)
 	if !ok {
@@ -47,4 +49,15 @@ func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 		return nil, fmt.Errorf("the connection from %s was not redirected", ra)
 	}
 	return net.TCPAddrFromAddrPort(netip.AddrPortFrom(addr, port)), nil
+}
+
+// FlowSource implements the FlowSourcer of the redirect package. The reflection keeps the address of the destination as the address a flow comes from, the table knows the source of the client: that of the connection by the port the relay sees it come from, and that of a UDP flow by the port of its client and its destination.
+func (w *Redirector) FlowSource(network string, client, target netip.AddrPort) (netip.AddrPort, bool) {
+	switch network {
+	case spec.TCP:
+		return redirected.source(syscall.IPPROTO_TCP, client.Addr().Unmap().AsSlice(), client.Port(), 0)
+	case spec.UDP:
+		return redirected.source(syscall.IPPROTO_UDP, target.Addr().Unmap().AsSlice(), client.Port(), target.Port())
+	}
+	return netip.AddrPort{}, false
 }

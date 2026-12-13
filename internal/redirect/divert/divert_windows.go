@@ -2,7 +2,6 @@ package divert
 
 import (
 	"net/netip"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -93,14 +92,14 @@ func (w *Redirector) Redirect(rules spec.Rules) error {
 	return nil
 }
 
-// open opens the handle that captures the traffic the reflection loop has to see. The destinations of the rules are told apart by the filter of the handle, the traffic it leaves alone never leaves the kernel then. The driver only takes a filter of a limited size though, and a long list of destinations does not fit into it. The handle is opened with a filter without them then, which captures more, and the loop lets through what the rules do not redirect, it always decides with all of them.
+// open opens the handle that captures the traffic the reflection loop has to see. The destinations and the sources of the rules are told apart by the filter of the handle, the traffic it leaves alone never leaves the kernel then. The driver only takes a filter of a limited size though, and a long list of addresses does not fit into it. The handle is opened with a filter without them then, which captures more, and the loop lets through what the rules do not redirect, it always decides with all of them.
 func (w *Redirector) open(rules ruleSet, priority int16) (*windivert.Handle, error) {
 	handle, err := openHandle(w.filter(rules, true), priority)
-	if err == nil || !slices.ContainsFunc(rules.rules, func(r spec.Rule) bool { return !r.AnyDestination() }) {
+	if err == nil || !rules.addresses() {
 		return handle, err
 	}
 
-	// Whatever the reason was, the filter without the destinations fails for it as well when the destinations were not the problem.
+	// Whatever the reason was, the filter without the addresses fails for it as well when the addresses were not the problem.
 	handle, retryErr := openHandle(w.filter(rules, false), priority)
 	if retryErr != nil {
 		return nil, err
@@ -137,9 +136,9 @@ func (w *Redirector) checkDraining() {
 		return
 	}
 	latest := w.latest.Load()
-	redirects := func(proto uint8, addr netip.Addr, port uint16) bool {
+	redirects := func(proto uint8, src netip.AddrPort, addr netip.Addr, port uint16) bool {
 		network := networkOf(proto)
-		return network != "" && latest.decide(network, addr, port) != 0
+		return network != "" && latest.decide(network, src.Addr(), src.Port(), addr, port) != 0
 	}
 	if !redirected.kept(w.ipv6, redirects, time.Now()) {
 		w.stopDraining()

@@ -265,13 +265,62 @@ func TestFilterRuleOrder(t *testing.T) {
 		{"192.168.1.1", 444, 1082},
 		{"1.2.3.4", 444, 1081},
 	} {
-		if got := rules.decide(spec.TCP, netip.MustParseAddr(test.dst), test.port); got != test.want {
+		if got := rules.decide(spec.TCP, netip.MustParseAddr("192.0.2.1"), 50000, netip.MustParseAddr(test.dst), test.port); got != test.want {
 			t.Errorf("the traffic to %s port %d goes to %d, want %d", test.dst, test.port, got, test.want)
 		}
 	}
 	// The loop decides for every packet, it must not allocate.
-	if n := testing.AllocsPerRun(100, func() { rules.decide(spec.TCP, netip.MustParseAddr("1.2.3.4"), 444) }); n != 0 {
+	if n := testing.AllocsPerRun(100, func() {
+		rules.decide(spec.TCP, netip.MustParseAddr("192.0.2.1"), 50000, netip.MustParseAddr("1.2.3.4"), 444)
+	}); n != 0 {
 		t.Errorf("decide allocates %v times, want 0", n)
+	}
+}
+
+// TestFilterSources checks the filter and the decisions of the rules of sources: a packet a client sends is tested by its source, and a datagram another machine sends, whose answer the rules would redirect, by its destination, where the answer would come from.
+func TestFilterSources(t *testing.T) {
+	w := &Redirector{}
+	rules := newRuleSet(spec.Rules{
+		{Network: spec.UDP, SourcePorts: []spec.PortRange{{First: 68, Last: 68}}},
+		{Network: spec.UDP, Sources: []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")}, To: 1081},
+		{Network: spec.TCP, Sources: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, SourcePorts: []spec.PortRange{{First: 5000, Last: 5999}}},
+		{Network: spec.TCP, To: 1080},
+	})
+	notPassed := "((tcp.SrcPort < 5000 or tcp.SrcPort > 5999) or (ip.SrcAddr < 10.0.0.0 or ip.SrcAddr > 10.255.255.255))"
+	want := "ip and !loopback and ((outbound and ((tcp and tcp.SrcPort == 1080) or (tcp and (tcp.SrcPort < 40000 or tcp.SrcPort > 44999) and " + notPassed + ") or " +
+		"(udp and udp.SrcPort == 1081) or (udp and (udp.SrcPort < 40000 or udp.SrcPort > 44999) and ((ip.SrcAddr >= 192.168.1.0 and ip.SrcAddr <= 192.168.1.255) and udp.SrcPort != 68)))) or " +
+		"(inbound and (udp and (udp.DstPort < 40000 or udp.DstPort > 44999) and ((ip.DstAddr >= 192.168.1.0 and ip.DstAddr <= 192.168.1.255) and udp.DstPort != 68))))"
+	if got := w.filter(rules, true); got != want {
+		t.Errorf("the filter is\n%s\nwant\n%s", got, want)
+	}
+	// Without the addresses the rules of sources are left to the loop, their ports are not.
+	want = "ip and !loopback and ((outbound and ((tcp and tcp.SrcPort == 1080) or (tcp and (tcp.SrcPort < 40000 or tcp.SrcPort > 44999)) or " +
+		"(udp and udp.SrcPort == 1081) or (udp and (udp.SrcPort < 40000 or udp.SrcPort > 44999) and udp.SrcPort != 68))) or " +
+		"(inbound and (udp and (udp.DstPort < 40000 or udp.DstPort > 44999) and udp.DstPort != 68)))"
+	if got := w.filter(rules, false); got != want {
+		t.Errorf("the filter without addresses is\n%s\nwant\n%s", got, want)
+	}
+	if !rules.addresses() {
+		t.Error("the rules of sources are taken for rules without addresses")
+	}
+
+	for _, test := range []struct {
+		network string
+		src     string
+		srcPort uint16
+		dstPort uint16
+		want    int
+	}{
+		{spec.UDP, "192.168.1.2", 40000, 443, 1081},
+		{spec.UDP, "192.168.1.2", 68, 67, 0},
+		{spec.UDP, "192.168.2.2", 40000, 443, 0},
+		{spec.TCP, "10.1.2.3", 5000, 443, 0},
+		{spec.TCP, "10.1.2.3", 6000, 443, 1080},
+		{spec.TCP, "192.168.1.2", 5000, 443, 1080},
+	} {
+		if got := rules.decide(test.network, netip.MustParseAddr(test.src), test.srcPort, netip.MustParseAddr("1.2.3.4"), test.dstPort); got != test.want {
+			t.Errorf("the %s traffic from %s port %d to port %d goes to %d, want %d", test.network, test.src, test.srcPort, test.dstPort, got, test.want)
+		}
 	}
 }
 

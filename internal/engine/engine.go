@@ -234,7 +234,7 @@ func (s sockets) redirectRules(cfg Config, family redirect.Family) redirect.Rule
 					}
 				}
 			}
-			rules = append(rules, redirect.Rule{Network: string(network), Ports: r.Ports, Destinations: r.Destinations, Local: r.Local, To: to})
+			rules = append(rules, redirect.Rule{Network: string(network), Ports: r.Ports, Destinations: r.Destinations, Local: r.Local, SourcePorts: r.SourcePorts, Sources: r.Sources, To: to})
 		}
 	}
 	return rules
@@ -373,7 +373,7 @@ func (f *familyCapture) ruleName(flow netflow.Flow) string {
 	if named == nil {
 		return ""
 	}
-	t := rule.Traffic{Network: rule.Network(flow.Network()), Dst: flow.Target()}
+	t := rule.Traffic{Network: rule.Network(flow.Network()), Dst: flow.Target(), Src: f.source(flow)}
 	if t.Dst.Addr().IsUnspecified() {
 		if r, ok := named.FirstOfPort(rule.Capture, t); ok {
 			return r.Name
@@ -387,6 +387,19 @@ func (f *familyCapture) ruleName(flow netflow.Flow) string {
 		return r.Name
 	}
 	return ""
+}
+
+// source returns the source of flow, the address and the port its client sends from: the backend tells it, see redirect.FlowSourcer, an invalid one when it does not know it, and the client of the flow is its source otherwise.
+func (f *familyCapture) source(flow netflow.Flow) netip.AddrPort {
+	s, ok := f.rules.(redirect.FlowSourcer)
+	if !ok {
+		return flow.Client()
+	}
+	src, ok := s.FlowSource(flow.Network(), flow.Client(), flow.Target())
+	if !ok {
+		return netip.AddrPort{}
+	}
+	return src
 }
 
 // isLocal reports whether addr is an address of the machine, which a Local rule matches. A test puts a fake in its place.

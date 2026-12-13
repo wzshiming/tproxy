@@ -6,6 +6,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/wzshiming/tproxy/internal/redirect/spec"
 	"github.com/wzshiming/windivert"
 )
 
@@ -14,6 +15,12 @@ func TestFilterMatches(t *testing.T) {
 	const destination6 = "2001:db8:200::4"
 	filter4 := (&Redirector{}).filter(newRuleSet(bypassed(bypassAllExcept(t, testDestination), testRules(1080, 1081, 1053))), true)
 	filter6 := (&Redirector{ipv6: true}).filter(newRuleSet(bypassed(siblings6(t, destination6), testRules(1080, 1081, 1053))), true)
+
+	// The connections from 192.168.1.0/24 to the test destination are captured, but those from its ports 5000 to 5999.
+	sources := (&Redirector{}).filter(newRuleSet(spec.Rules{
+		{Network: spec.TCP, SourcePorts: []spec.PortRange{{First: 5000, Last: 5999}}},
+		{Network: spec.TCP, Sources: []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")}, Destinations: []netip.Prefix{netip.MustParsePrefix(testDestination + "/32")}, To: 1080},
+	}), true)
 
 	local4, remote4 := [4]byte{192, 168, 1, 2}, netip.MustParseAddr(testDestination).As4()
 	local6 := netip.MustParseAddr("2001:db8:100::2").As16()
@@ -31,6 +38,9 @@ func TestFilterMatches(t *testing.T) {
 		{"an IPv4 SYN to the IPv6 filter", filter6, syn4, false},
 		{"an IPv6 SYN to a bypassed address", filter6, validTCP6(tcp6Packet(local6, netip.MustParseAddr("2001:db8:200::5").As16(), 50000, 8080, tcpSYN)), false},
 		{"an IPv6 answer of the proxy", filter6, validTCP6(tcp6Packet(local6, netip.MustParseAddr(destination6).As16(), 1080, 50000, tcpSYN|tcpACK)), true},
+		{"an IPv4 SYN from a source", sources, syn4, true},
+		{"an IPv4 SYN from another source", sources, validTCP4(tcpPacket([4]byte{192, 168, 2, 2}, remote4, 50000, 8080, tcpSYN)), false},
+		{"an IPv4 SYN from a source port let through", sources, validTCP4(tcpPacket(local4, remote4, 5000, 8080, tcpSYN)), false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var addr windivert.Address

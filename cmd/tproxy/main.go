@@ -130,13 +130,14 @@ func parseFlags(args []string) settings {
 	rules := &ruleList{defaults: cfg.Rules}
 	flag.StringVar(&cfg.Backend, "backend", "", fmt.Sprintf("redirect backend that captures the traffic, one of %s (default %q)", strings.Join(tproxy.Backends(), ", "), tproxy.DefaultBackend))
 	flag.StringVar(&cfg.Listen, "listen", "", fmt.Sprintf("address the captured traffic is redirected to (default %s)", tproxy.ListenAddr))
-	flag.Var(rules, "rule", "a rule of what is captured, repeatable: [pass:|capture:][tcp|udp][:PORTS][@DESTINATIONS], both networks without one, PORTS a comma-separated list of ports and ranges such as 8000-8999, every port without them, "+
-		"DESTINATIONS a comma-separated list of CIDRs, IPs, names of sets of -set, \"reserved\" for the blocks reserved by the IANA and \"local\" for the addresses of the machine itself, every destination without them. "+
+	flag.Var(rules, "rule", "a rule of what is captured, repeatable: [pass:|capture:][tcp|udp][:PORTS][->DESTINATIONS][<-SOURCES], both networks without one, PORTS a comma-separated list of ports and ranges such as 8000-8999, every port without them, "+
+		"DESTINATIONS a comma-separated list of CIDRs, IPs, names of sets of -set, \"reserved\" for the blocks reserved by the IANA and \"local\" for the addresses of the machine itself, every destination without them, "+
+		"SOURCES a comma-separated list of CIDRs, IPs and names of sets the traffic comes from, and of source ports and ranges, every source without them, such as 'tcp<-192.168.1.0/24' or 'pass:udp<-5000-5999'. A rule with destinations or sources is quoted for the shell, which reads > and < as redirections. "+
 		"The rules are evaluated in their order, the first rule that matches decides, a pass rule letting the traffic through, and what no rule matches is let through. "+
 		"Any given replace the defaults, which \"default\" names, such as -rule default -rule udp to capture the UDP traffic as well, -rule udp:53 -rule default to capture the DNS queries to every server, "+
-		"or -rule tcp@10.1.0.0/16 -rule default to capture the connections to 10.1.0.0/16 within the reserved blocks the defaults let through")
-	flag.Func("set", "a named set of networks the rules name among their destinations, repeatable: NAME=DESTINATIONS, NAME made of letters, digits, - and _ starting with a letter, DESTINATIONS a comma-separated list of CIDRs and IPs, "+
-		"such as -set office=10.1.0.0/16,192.0.2.7 -rule tcp@office -rule default", func(value string) error {
+		"or -rule 'tcp->10.1.0.0/16' -rule default to capture the connections to 10.1.0.0/16 within the reserved blocks the defaults let through")
+	flag.Func("set", "a named set of networks the rules name among their destinations or their sources, repeatable: NAME=DESTINATIONS, NAME made of letters, digits, - and _ starting with a letter, DESTINATIONS a comma-separated list of CIDRs and IPs, "+
+		"such as -set office=10.1.0.0/16,192.0.2.7 -rule 'tcp->office' -rule default", func(value string) error {
 		name, list, ok := strings.Cut(value, "=")
 		if !ok {
 			return errors.New("want NAME=DESTINATIONS")

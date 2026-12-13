@@ -289,6 +289,45 @@ func TestRewriteBypass(t *testing.T) {
 	}
 }
 
+// TestRewriteSources checks that the loop decides by the source of a packet a client sends, and records a datagram another machine sends by where the answer would come from: its destination.
+func TestRewriteSources(t *testing.T) {
+	defer redirected.reset()
+
+	session := &divertSession{rules: newRuleSet(spec.Rules{
+		{Network: spec.TCP, SourcePorts: []spec.PortRange{{First: 5000, Last: 5999}}},
+		{Network: spec.TCP, Sources: []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")}, To: 1080},
+		{Network: spec.UDP, Sources: []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")}, To: 1081},
+	})}
+	other := [4]byte{10, 0, 0, 2}
+
+	expectReflected(t, session,
+		tcpPacket(testLocal, testRemote, 50000, 443, tcpSYN),
+		tcpPacket(testRemote, testLocal, 50000, 1080, tcpSYN))
+	expectPassed(t, session, tcpPacket(testLocal, testRemote, 5000, 443, tcpSYN), true)
+	expectPassed(t, session, tcpPacket(other, testRemote, 50001, 443, tcpSYN), true)
+	if src, ok := (&Redirector{}).FlowSource(spec.TCP, netip.AddrPortFrom(netip.AddrFrom4(testRemote), 50000), netip.AddrPortFrom(netip.AddrFrom4(testRemote), 443)); !ok || src != netip.AddrPortFrom(netip.AddrFrom4(testLocal), 50000) {
+		t.Errorf("the source of the connection is %s, %v, want %s:50000", src, ok, netip.AddrFrom4(testLocal))
+	}
+
+	expectReflected(t, session,
+		udpPacket(testLocal, testRemote, 50002, 53),
+		udpPacket(testRemote, testLocal, 50002, 1081))
+	expectPassed(t, session, udpPacket(other, testRemote, 50003, 53), true)
+	if src, ok := (&Redirector{}).FlowSource(spec.UDP, netip.AddrPortFrom(netip.IPv4Unspecified(), 50002), netip.AddrPortFrom(netip.AddrFrom4(testRemote), 53)); !ok || src != netip.AddrPortFrom(netip.AddrFrom4(testLocal), 50002) {
+		t.Errorf("the source of the UDP flow is %s, %v, want %s:50002", src, ok, netip.AddrFrom4(testLocal))
+	}
+
+	// What the machine answers from 192.168.1.0/24 would be redirected, what it answers from another address would not.
+	expectPassed(t, session, udpPacket(testRemote, testLocal, 61000, 51820), false)
+	if !redirected.answersReceived(testRemote[:], 61000, 51820, time.Now()) {
+		t.Fatal("a datagram to an address whose answer would be redirected was not recorded")
+	}
+	expectPassed(t, session, udpPacket(testRemote, other, 61001, 51821), false)
+	if redirected.answersReceived(testRemote[:], 61001, 51821, time.Now()) {
+		t.Fatal("a datagram to an address whose answer is never redirected was recorded")
+	}
+}
+
 // TestRewriteRecordsOnlyRedirectedAnswers checks that a datagram another machine sends is recorded only when the rules would redirect what this machine answers to it.
 func TestRewriteRecordsOnlyRedirectedAnswers(t *testing.T) {
 	defer redirected.reset()
@@ -437,8 +476,8 @@ func TestRewriteIPv6(t *testing.T) {
 func TestForgetFamily(t *testing.T) {
 	defer redirected.reset()
 	now := time.Now()
-	redirected.open(syscall.IPPROTO_TCP, testRemote[:], 50000, 443, 0, now)
-	redirected.open(syscall.IPPROTO_TCP, testRemote6[:], 50000, 443, 0, now)
+	redirected.open(syscall.IPPROTO_TCP, testRemote[:], nil, 50000, 443, 0, now)
+	redirected.open(syscall.IPPROTO_TCP, testRemote6[:], nil, 50000, 443, 0, now)
 
 	redirected.forget(true)
 	if _, _, ok := redirected.lookup(syscall.IPPROTO_TCP, testRemote6[:], 50000); ok {
