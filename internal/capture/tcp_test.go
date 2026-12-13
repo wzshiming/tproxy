@@ -390,7 +390,7 @@ func TestTCPFlow(t *testing.T) {
 	flows := make(chan seen, 1)
 	ln := serveTCP(t, netflow.HandlerFunc(func(ctx context.Context, f netflow.Flow) {
 		flows <- seen{f.Network(), f.Target().String(), f.Client().String()}
-		conn, err := f.Accept()
+		conn, err := netflow.Accept(f)
 		if err != nil {
 			return
 		}
@@ -431,7 +431,7 @@ func TestTCPAnswerTimeout(t *testing.T) {
 	ln := serveTCP(t, netflow.HandlerFunc(func(ctx context.Context, f netflow.Flow) {
 		<-ctx.Done()
 		close(ended)
-		if _, err := f.Accept(); err == nil {
+		if _, err := netflow.Accept(f); err == nil {
 			t.Errorf("a flow that timed out was accepted")
 		}
 	}), &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 80}, 100*time.Millisecond)

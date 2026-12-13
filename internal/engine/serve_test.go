@@ -77,7 +77,7 @@ func testHandler(dialer netflow.Dialer, listen netflow.PacketListener, dns chan<
 	m.Handle("udp", "", &udp.Handler{DialContext: dialOf(dialer), ListenPacket: listenOf(listen)})
 	m.Handle("udp", ":53", netflow.HandlerFunc(func(ctx context.Context, f netflow.Flow) {
 		dns <- "dns " + f.Target().String()
-		conn, err := f.Accept()
+		conn, err := netflow.Accept(f)
 		if err != nil {
 			return
 		}

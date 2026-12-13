@@ -77,11 +77,11 @@ func (p *TCP) capture(ctx context.Context, g *sync.WaitGroup, conn net.Conn, tcp
 	}
 	f := capture.NewFlow("tcp", capture.AddrPortOf(dst), capture.AddrPortOf(tcpConn.RemoteAddr()),
 		func() (net.Conn, error) { return withHalfClose(conn, tcpConn), nil },
-		func() {
+		capture.Refuse{Reject: func() {
 			// The client learns of it the way it would from the destination.
 			_ = tcpConn.SetLinger(0)
 			conn.Close()
-		})
+		}})
 	g.Go(func() { capture.Serve(ctx, p.Handler, f, p.answerTimeout(), flowlog.OrDefault(p.Logger)) })
 }
 

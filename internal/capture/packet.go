@@ -126,7 +126,7 @@ func (p *Packet) receive(ctx context.Context, g *sync.WaitGroup, pc net.PacketCo
 		ts := &targets{client: client, known: map[netip.AddrPort]*target{}}
 		reply := udpReply{session: s, targets: ts, p: p, pc: pc, local: local}
 		conn := &capture.PacketConn{Session: s, Client: client, Target: dst, WriteFrom: reply.writeFrom}
-		f := capture.NewFlow("udp", dst, client, func() (net.Conn, error) { return conn, nil }, func() { s.Close() })
+		f := capture.NewFlow("udp", dst, client, func() (net.Conn, error) { return conn, nil }, capture.Refuse{Reject: func() { s.Close() }})
 		g.Go(func() { capture.Serve(ctx, p.Handler, f, 0, flowlog.OrDefault(p.Logger)) })
 		return ts
 	})
