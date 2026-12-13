@@ -143,6 +143,7 @@ func (s ruleset) translated(i int) bool {
 func (s ruleset) flowSources() string {
 	return s.f.flowSourceHosts + " port " + queryPorts(s.m)
 }
+
 // relayPorts are the source ports of the sockets of the proxy, the reserved ports of m, what the relays send on to a server of the machine itself comes from one of them and must reach it untouched.
 func relayPorts(m mark.Mark) string {
 	ports := m.OrDefault().Ports

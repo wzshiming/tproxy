@@ -192,7 +192,8 @@ func (s *divertSession) rewriteTransport(proto uint8, src, dst, header []byte, a
 
 	if !addr.Outbound() {
 		// The filter only lets the datagrams in that another machine sent, to tell what this machine answers apart from what its clients start. Only those whose answer the rules redirect matter, the filter may take more when it could not test the addresses.
-		if proto == syscall.IPPROTO_UDP && s.rules.decide(spec.UDP, addrOf(src), srcPort) != 0 {
+		// The answer would go from where the datagram was sent to where it came from.
+		if proto == syscall.IPPROTO_UDP && s.rules.decide(spec.UDP, addrOf(dst), dstPort, addrOf(src), srcPort) != 0 {
 			redirected.receive(src, srcPort, dstPort, now)
 		}
 		return actionPass
@@ -215,7 +216,7 @@ func (s *divertSession) rewriteTransport(proto uint8, src, dst, header []byte, a
 		return s.rewriteKept(proto, src, dst, header, srcPort, dstPort, flags, addr, now)
 	}
 
-	localPort := s.localPort(proto, dst, dstPort)
+	localPort := s.localPort(proto, src, srcPort, dst, dstPort)
 	if localPort == 0 {
 		return actionPass
 	}
@@ -224,7 +225,7 @@ func (s *divertSession) rewriteTransport(proto uint8, src, dst, header []byte, a
 	var seen uint16
 	if proto == syscall.IPPROTO_TCP && flags&(tcpSYN|tcpACK) == tcpSYN {
 		// A client opens a connection, this is where its redirection starts.
-		seen = redirected.open(proto, dst, srcPort, dstPort, localPort, now)
+		seen = redirected.open(proto, dst, src, srcPort, dstPort, localPort, now)
 	} else if port, ok := redirected.forward(proto, dst, srcPort, dstPort, flags, localPort, now); ok {
 		seen = port
 	} else if proto == syscall.IPPROTO_TCP {
@@ -235,7 +236,7 @@ func (s *divertSession) rewriteTransport(proto uint8, src, dst, header []byte, a
 		return actionPass
 	} else {
 		// The first datagram of a flow of a client.
-		seen = redirected.open(proto, dst, srcPort, dstPort, localPort, now)
+		seen = redirected.open(proto, dst, src, srcPort, dstPort, localPort, now)
 	}
 
 	// The destination the client asked for is kept so the proxy can read it back, only the port has to be remembered, the table does that.
@@ -251,7 +252,7 @@ func (s *divertSession) rewriteKept(proto uint8, src, dst, header []byte, srcPor
 	if network == "" {
 		return actionPass
 	}
-	if latest := s.latest.Load(); latest != nil && latest.decide(network, addrOf(dst), dstPort) != 0 {
+	if latest := s.latest.Load(); latest != nil && latest.decide(network, addrOf(src), srcPort, addrOf(dst), dstPort) != 0 {
 		return actionPass
 	}
 	seen, relay, ok := redirected.forwardKept(proto, dst, srcPort, dstPort, flags, now)
@@ -278,13 +279,13 @@ func (s *divertSession) isAnswer(proto uint8, srcPort uint16) bool {
 	return network != "" && s.rules.rules.Relays(network, srcPort)
 }
 
-// localPort is the relay a packet of a client to dst and dstPort has to be reflected to, 0 when the rules let it through.
-func (s *divertSession) localPort(proto uint8, dst []byte, dstPort uint16) uint16 {
+// localPort is the relay a packet of a client from src and srcPort to dst and dstPort has to be reflected to, 0 when the rules let it through.
+func (s *divertSession) localPort(proto uint8, src []byte, srcPort uint16, dst []byte, dstPort uint16) uint16 {
 	network := networkOf(proto)
 	if network == "" {
 		return 0
 	}
-	return uint16(s.rules.decide(network, addrOf(dst), dstPort))
+	return uint16(s.rules.decide(network, addrOf(src), srcPort, addrOf(dst), dstPort))
 }
 
 // networkOf returns the network of the rules of a protocol, empty for one no rule matches.

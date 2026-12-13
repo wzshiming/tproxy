@@ -941,6 +941,42 @@ func TestRuleName(t *testing.T) {
 	}
 }
 
+// sourcer is the rules of a backend whose flows do not come from their source, see redirect.FlowSourcer: it knows the source of the flows to the targets of sources alone.
+type sourcer struct {
+	redirect.Redirector
+	sources map[netip.AddrPort]netip.AddrPort
+}
+
+func (s sourcer) FlowSource(network string, client, target netip.AddrPort) (netip.AddrPort, bool) {
+	src, ok := s.sources[target]
+	return src, ok
+}
+
+// TestRuleNameSource checks that the rules of sources are matched with the source of a flow the backend tells, which its client is not where the backend does not keep it, and match no flow whose source the backend does not know.
+func TestRuleNameSource(t *testing.T) {
+	r, err := rule.Parse("tcp<192.168.1.0/24#lan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &familyCapture{family: redirect.IPv4, rules: sourcer{sources: map[netip.AddrPort]netip.AddrPort{
+		netip.MustParseAddrPort("1.2.3.4:443"): netip.MustParseAddrPort("192.168.1.5:50000"),
+		netip.MustParseAddrPort("1.2.3.5:443"): netip.MustParseAddrPort("10.0.0.5:50000"),
+	}}}
+	f.setNamed(rule.Of([]rule.Rule{r}, redirect.IPv4))
+	for _, test := range []struct{ target, want string }{
+		{"1.2.3.4:443", "lan"},
+		{"1.2.3.5:443", ""},
+		{"1.2.3.6:443", ""},
+	} {
+		// The client is the one the reflection of Windows hands out: the address of the destination.
+		target := netip.MustParseAddrPort(test.target)
+		flow := targetFlow{network: "tcp", target: target, client: netip.AddrPortFrom(target.Addr(), 50000)}
+		if got := f.ruleName(flow); got != test.want {
+			t.Errorf("the rule of the flow to %s is named %q, want %q", test.target, got, test.want)
+		}
+	}
+}
+
 // TestOpenMark checks that the rules are installed with the Mark of the Config, and that a Mark the platform cannot use is refused before any rule is.
 func TestOpenMark(t *testing.T) {
 	fake := useFakeMachine(t)

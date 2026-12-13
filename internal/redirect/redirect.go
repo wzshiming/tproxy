@@ -54,6 +54,12 @@ type Redirector interface {
 	Close() error
 }
 
+// FlowSourcer tells the source of a redirected flow, the address and the port its client sends from, by the client and the target of the flow as the capture hands them out: the address a connection is accepted from and the original destination, or the client and the destination PacketFlow returns. It reports false when the source is not known.
+// Every Redirector New returns implements it. The client of a flow is its source where the backend keeps the source of what it redirects; the reflection of the windivert backend keeps neither the address of the client nor, always, its port.
+type FlowSourcer interface {
+	FlowSource(network string, client, target netip.AddrPort) (netip.AddrPort, bool)
+}
+
 // Backend opens the Redirector of one mechanism for the traffic of family, the traffic of the proxy is told apart by m. A backend that cannot redirect the family fails with an error that wraps errors.ErrUnsupported.
 type Backend func(family Family, m mark.Mark) (Redirector, error)
 
@@ -140,6 +146,14 @@ func Clean(name string) error {
 type checked struct {
 	Redirector
 	family Family
+}
+
+// FlowSource implements FlowSourcer: the backend tells the source, if it can, and the client is the source otherwise.
+func (c checked) FlowSource(network string, client, target netip.AddrPort) (netip.AddrPort, bool) {
+	if s, ok := c.Redirector.(FlowSourcer); ok {
+		return s.FlowSource(network, client, target)
+	}
+	return client, true
 }
 
 // Redirect hands the backend the rules that decide anything, see Rules.Trim.

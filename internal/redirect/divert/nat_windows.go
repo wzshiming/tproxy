@@ -67,8 +67,9 @@ type flowKey struct {
 type flow struct {
 	// port is the port of the destination the client asked for.
 	port uint16
-	// client is the port the client sends from.
+	// client is the port the client sends from, and from the address, which the reflected packets do not carry.
 	client uint16
+	from   netip.Addr
 	// relay is the local port of the relay the flow is reflected to, see Redirector.Redirect for the flows the rules stop redirecting.
 	relay   uint16
 	state   flowState
@@ -108,14 +109,15 @@ func newFlowTable() *flowTable {
 	return &flowTable{flows: map[flowKey]flow{}, moved: map[movedKey]uint16{}, received: map[receivedKey]time.Time{}}
 }
 
-// open records the flow a client starts from port to dstPort of addr, it is redirected to the relay of the local port relay from now on, and returns the port the relay sees it come from.
+// open records the flow a client starts from port of src to dstPort of addr, it is redirected to the relay of the local port relay from now on, and returns the port the relay sees it come from.
 //
 // That is the port of the client, unless a UDP flow from the same port to another port of the same address is still going on. A socket that talks to two ports of one address has two flows the relay could not tell apart, the second one is given a port of its own. An earlier TCP connection from the same port to the same address is over, the port would not have been used again otherwise.
-func (t *flowTable) open(proto uint8, addr []byte, port, dstPort, relay uint16, now time.Time) uint16 {
+func (t *flowTable) open(proto uint8, addr, src []byte, port, dstPort, relay uint16, now time.Time) uint16 {
 	t.mut.Lock()
 	defer t.mut.Unlock()
 
-	entry := flow{port: dstPort, client: port, relay: relay, state: flowOpen}
+	from, _ := netip.AddrFromSlice(src)
+	entry := flow{port: dstPort, client: port, from: from, relay: relay, state: flowOpen}
 	if proto == syscall.IPPROTO_TCP {
 		entry.state = flowOpening
 	}
@@ -205,8 +207,8 @@ func (t *flowTable) forwardKept(proto uint8, addr []byte, port, dstPort uint16, 
 	return seen, entry.relay, true
 }
 
-// kept reports whether a flow of the family is going on, to a relay, that redirects does not redirect: a flow of proto to port of addr.
-func (t *flowTable) kept(ipv6 bool, redirects func(proto uint8, addr netip.Addr, port uint16) bool, now time.Time) bool {
+// kept reports whether a flow of the family is going on, to a relay, that redirects does not redirect: a flow of proto from src to port of addr.
+func (t *flowTable) kept(ipv6 bool, redirects func(proto uint8, src netip.AddrPort, addr netip.Addr, port uint16) bool, now time.Time) bool {
 	t.mut.Lock()
 	defer t.mut.Unlock()
 
@@ -215,7 +217,7 @@ func (t *flowTable) kept(ipv6 bool, redirects func(proto uint8, addr netip.Addr,
 		if addr.Is4In6() == ipv6 || entry.relay == 0 || !now.Before(entry.expires) {
 			continue
 		}
-		if !redirects(k.proto, addr.Unmap(), entry.port) {
+		if !redirects(k.proto, netip.AddrPortFrom(entry.from, entry.client), addr.Unmap(), entry.port) {
 			return true
 		}
 	}
@@ -249,6 +251,25 @@ func (t *flowTable) answer(proto uint8, addr []byte, port uint16, flags uint8, n
 	}
 	t.flows[k] = entry.seen(proto, flags, finRelay, now)
 	return entry.port, entry.client, true
+}
+
+// source returns the address and the port the client of a flow sends from: of the TCP connection the relay sees coming from port of addr, of the UDP flow a client sends from port to dstPort of addr. It reports false when the table has no such flow, or does not know the address.
+func (t *flowTable) source(proto uint8, addr []byte, port, dstPort uint16) (netip.AddrPort, bool) {
+	t.mut.Lock()
+	defer t.mut.Unlock()
+
+	now := time.Now()
+	var entry flow
+	ok := false
+	if proto == syscall.IPPROTO_TCP {
+		entry, ok = t.live(key(proto, addr, port), now)
+	} else {
+		_, entry, ok = t.find(proto, addr, port, dstPort, now)
+	}
+	if !ok || !entry.from.IsValid() {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(entry.from, entry.client), true
 }
 
 // lookup returns the port a client asked for when it opened the flow the relay sees coming from port of addr, and the port the client sends from.
