@@ -11,12 +11,24 @@ import (
 
 	"net/netip"
 
-	"github.com/wzshiming/tproxy/internal/cidr"
+	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
-// Ports are the local ports the traffic of the machine is redirected to.
-type Ports = spec.Ports
+// Rule decides what becomes of the outgoing traffic it matches, see spec.Rule.
+type Rule = spec.Rule
+
+// Rules are the rules of a redirection, in order, see spec.Rules.
+type Rules = spec.Rules
+
+// PortRange is a range of ports, see spec.PortRange.
+type PortRange = spec.PortRange
+
+// The networks a Rule may match.
+const (
+	TCP = spec.TCP
+	UDP = spec.UDP
+)
 
 // Family is the address family a Redirector redirects.
 type Family = spec.Family
@@ -29,8 +41,8 @@ const (
 
 // Redirector manages the platform specific rules that redirect the traffic of one address family of the machine to a local transparent proxy, the traffic of the other family is left alone by it.
 type Redirector interface {
-	// Redirect starts redirecting all outgoing traffic of the family to the local ports of ports. Redirect may be called again, previously installed rules are replaced, and the flows that were redirected to a port that stays keep going.
-	Redirect(ports Ports) error
+	// Redirect starts redirecting the outgoing traffic of the family the rules redirect to the local ports they name, see Rules for the order they are evaluated in. Redirect may be called again, previously installed rules are replaced, and the flows that were redirected to a port that stays keep going.
+	Redirect(rules Rules) error
 
 	// OriginalDestination returns the address the client wanted to reach before the connection was redirected to the proxy.
 	OriginalDestination(conn *net.TCPConn) (net.Addr, error)
@@ -42,8 +54,8 @@ type Redirector interface {
 	Close() error
 }
 
-// Backend opens the Redirector of one mechanism for the traffic of family. bypassRoutes are the networks that must never be redirected, of both families, and bypassPorts the UDP ports, both already validated. A backend that cannot redirect the family fails with an error that wraps errors.ErrUnsupported.
-type Backend func(family Family, bypassRoutes []string, bypassPorts []int) (Redirector, error)
+// Backend opens the Redirector of one mechanism for the traffic of family, the traffic of the proxy is told apart by m. A backend that cannot redirect the family fails with an error that wraps errors.ErrUnsupported.
+type Backend func(family Family, m mark.Mark) (Redirector, error)
 
 var (
 	backendsMut sync.RWMutex
@@ -87,25 +99,17 @@ func lookup(name string) (Backend, string, error) {
 	return backend, name, nil
 }
 
-// New returns the Redirector of the traffic of family of the backend registered under name, the one of the platform when name is empty. bypassRoutes are the IP addresses or CIDRs that must never be redirected, nothing else is bypassed, the routes of the other family are left out. bypassPorts are the UDP ports that must never be redirected. It fails with an error that wraps errors.ErrUnsupported when the backend cannot redirect the family.
-func New(name string, family Family, bypassRoutes []string, bypassPorts []int) (Redirector, error) {
+// New returns the Redirector of the traffic of family of the backend registered under name, which lets the traffic marked with m out, the one of the platform when name is empty. It fails with an error that wraps errors.ErrUnsupported when the backend cannot redirect the family.
+func New(name string, family Family, m mark.Mark) (Redirector, error) {
 	backend, _, err := lookup(name)
 	if err != nil {
 		return nil, err
 	}
-	routes, err := normalizeRoutes(bypassRoutes)
+	r, err := backend(family, m)
 	if err != nil {
 		return nil, err
 	}
-	ports, err := normalizePorts(bypassPorts)
-	if err != nil {
-		return nil, err
-	}
-	r, err := backend(family, routes, ports)
-	if err != nil {
-		return nil, err
-	}
-	return checked{r}, nil
+	return checked{r, family}, nil
 }
 
 // Name returns the name of the backend New opens for name.
@@ -117,10 +121,10 @@ func Name(name string) string {
 }
 
 // Clean removes the rules left over by an earlier run of the backend that did not shut down cleanly, those of both families, a family the backend cannot redirect has none. It is idempotent.
-func Clean(name string, bypassRoutes []string) error {
+func Clean(name string) error {
 	var errs []error
 	for _, family := range []Family{IPv4, IPv6} {
-		r, err := New(name, family, bypassRoutes, nil)
+		r, err := New(name, family, mark.Mark{})
 		if family == IPv6 && errors.Is(err, errors.ErrUnsupported) {
 			continue
 		}
@@ -132,27 +136,16 @@ func Clean(name string, bypassRoutes []string) error {
 	return errors.Join(errs...)
 }
 
-// normalizeRoutes validates the routes of the user.
-func normalizeRoutes(bypassRoutes []string) ([]string, error) {
-	routes := make([]string, 0, len(bypassRoutes))
-	for _, route := range bypassRoutes {
-		route, err := cidr.Normalize(route)
-		if err != nil {
-			return nil, err
-		}
-		routes = append(routes, route)
-	}
-	return routes, nil
-}
-
 // checked validates the arguments before they reach the platform, they end up in firewall rules so they are never taken on trust.
 type checked struct {
 	Redirector
+	family Family
 }
 
-func (c checked) Redirect(ports Ports) error {
-	if err := checkRedirect(ports); err != nil {
+// Redirect hands the backend the rules that decide anything, see Rules.Trim.
+func (c checked) Redirect(rules Rules) error {
+	if err := checkRedirect(c.family, rules); err != nil {
 		return err
 	}
-	return c.Redirector.Redirect(ports)
+	return c.Redirector.Redirect(rules.Trim())
 }

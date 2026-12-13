@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -18,25 +19,57 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/wzshiming/netflow/prefixes"
+	"github.com/wzshiming/netflow/netset"
 	"github.com/wzshiming/netflow/relay"
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/bypass"
 	"github.com/wzshiming/tproxy/elevated"
 )
 
-// newPortList returns a list of ports.
-func newPortList(defaults []int) *list[int] {
-	return &list[int]{defaults: slices.Clone(defaults), parse: parsePort}
+// ruleList is the flag of the rules, which are their defaults until a flag sets them.
+// Each value is a rule in the form of tproxy.ParseRule, or "default" for the defaults; an empty value adds nothing, so that a list given only empty values is empty.
+// A value is one rule: the ports of a rule are separated by commas already.
+type ruleList struct {
+	defaults []tproxy.Rule
+	rules    []tproxy.Rule
+	set      bool
 }
 
-// parsePort parses a port of -udp-bypass-port.
-func parsePort(s string) (int, error) {
-	n, err := strconv.ParseUint(s, 10, 16)
-	if err != nil || n == 0 {
-		return 0, fmt.Errorf("port %q is not a number from 1 to 65535", s)
+func (l *ruleList) String() string {
+	if l == nil {
+		return ""
 	}
-	return int(n), nil
+	rules := l.get()
+	s := make([]string, len(rules))
+	for i, r := range rules {
+		s[i] = r.String()
+	}
+	return strings.Join(s, " ")
+}
+
+// Set adds the rule of v after those of the flags before it, replacing the defaults.
+func (l *ruleList) Set(v string) error {
+	switch v = strings.TrimSpace(v); v {
+	case "":
+	case "default":
+		l.rules = append(l.rules, l.defaults...)
+	default:
+		r, err := tproxy.ParseRule(v)
+		if err != nil {
+			return err
+		}
+		l.rules = append(l.rules, r)
+	}
+	l.set = true
+	return nil
+}
+
+// get returns the rules the flags gave, else the defaults.
+func (l *ruleList) get() []tproxy.Rule {
+	if !l.set {
+		return slices.Clone(l.defaults)
+	}
+	return slices.Clone(l.rules)
 }
 
 // settings are what the flags set.
@@ -94,25 +127,67 @@ func main() {
 func parseFlags(args []string) settings {
 	s := settings{tproxy: tproxy.DefaultConfig()}
 	cfg := &s.tproxy
-	bypassed := newPrefixList(cfg.Bypass)
-	included := newPrefixList(cfg.Include)
-	udpBypassPorts := newPortList(cfg.UDPBypassPorts)
+	rules := &ruleList{defaults: cfg.Rules}
 	flag.StringVar(&cfg.Backend, "backend", "", fmt.Sprintf("redirect backend that captures the traffic, one of %s (default %q)", strings.Join(tproxy.Backends(), ", "), tproxy.DefaultBackend))
 	flag.StringVar(&cfg.Listen, "listen", "", fmt.Sprintf("address the captured traffic is redirected to (default %s)", tproxy.ListenAddr))
-	flag.BoolVar(&cfg.UDP, "udp", false, "capture the UDP traffic as well")
-	flag.Var(bypassed, "bypass", "destination CIDRs or IPs never captured, comma-separated and repeatable; any given replace the defaults, which \"default\" names, and an empty value given alone leaves none")
-	flag.Var(included, "include", "destination CIDRs or IPs within -bypass captured all the same, comma-separated and repeatable")
-	flag.Var(udpBypassPorts, "udp-bypass-port", "UDP ports never captured, comma-separated and repeatable; any given replace the defaults, which \"default\" names, and an empty value given alone leaves none")
+	flag.Var(rules, "rule", "a rule of what is captured, repeatable: [pass:|capture:][tcp|udp][:PORTS][@DESTINATIONS], both networks without one, PORTS a comma-separated list of ports and ranges such as 8000-8999, every port without them, "+
+		"DESTINATIONS a comma-separated list of CIDRs, IPs, names of sets of -set, \"reserved\" for the blocks reserved by the IANA and \"local\" for the addresses of the machine itself, every destination without them. "+
+		"The rules are evaluated in their order, the first rule that matches decides, a pass rule letting the traffic through, and what no rule matches is let through. "+
+		"Any given replace the defaults, which \"default\" names, such as -rule default -rule udp to capture the UDP traffic as well, -rule udp:53 -rule default to capture the DNS queries to every server, "+
+		"or -rule tcp@10.1.0.0/16 -rule default to capture the connections to 10.1.0.0/16 within the reserved blocks the defaults let through")
+	flag.Func("set", "a named set of networks the rules name among their destinations, repeatable: NAME=DESTINATIONS, NAME made of letters, digits, - and _ starting with a letter, DESTINATIONS a comma-separated list of CIDRs and IPs, "+
+		"such as -set office=10.1.0.0/16,192.0.2.7 -rule tcp@office -rule default", func(value string) error {
+		name, list, ok := strings.Cut(value, "=")
+		if !ok {
+			return errors.New("want NAME=DESTINATIONS")
+		}
+		if _, ok := cfg.Sets[name]; ok {
+			return fmt.Errorf("the set %q is given twice", name)
+		}
+		var set []netip.Prefix
+		for item := range strings.SplitSeq(list, ",") {
+			p, err := netip.ParsePrefix(item)
+			if err != nil {
+				addr, aerr := netip.ParseAddr(item)
+				if aerr != nil {
+					return fmt.Errorf("%q is no CIDR or IP", item)
+				}
+				p = netip.PrefixFrom(addr, addr.BitLen())
+			}
+			set = append(set, p)
+		}
+		if err := (tproxy.Sets{name: set}).Check(); err != nil {
+			return err
+		}
+		if cfg.Sets == nil {
+			cfg.Sets = tproxy.Sets{}
+		}
+		cfg.Sets[name] = set
+		return nil
+	})
 	flag.DurationVar(&s.serve.AnswerTimeout, "answer-timeout", 0, "how long a TCP connection may wait for its target to be dialled (0 means 30s)")
 	flag.IntVar(&s.serve.MaxUDPSessions, "max-udp-sessions", 0, "most UDP sessions live at once, the idlest ending for one more (0 means 4096, negative no limit)")
+	flag.Func("mark", "mark of the traffic of the proxy, which the rules let out instead of capturing it: the SO_MARK of its sockets on Linux, the TOS byte of its IPv4 packets on macOS, from 1 to 255 there (default 0x2e)", func(value string) error {
+		n, err := strconv.ParseUint(value, 0, 32)
+		if err != nil || n == 0 {
+			return errors.New("want a number from 1 to 0xffffffff")
+		}
+		cfg.Mark.Value = uint32(n)
+		return bypass.Mark{Value: cfg.Mark.Value}.Check()
+	})
+	flag.Func("reserved-ports", "range of local ports the sockets of the proxy are bound to on macOS and Windows, which the rules let out instead of capturing them, FIRST-LAST below 49152; no program may use them (default 40000-44999)", func(value string) error {
+		ports, err := netset.ParsePorts(value)
+		if err != nil {
+			return err
+		}
+		if ranges := ports.Ranges(); len(ranges) == 1 {
+			cfg.Mark.Ports = ranges[0]
+			return bypass.Mark{Ports: cfg.Mark.Ports}.Check()
+		}
+		return errors.New("want a single range")
+	})
 	flag.BoolVar(&s.clean, "clean", false, "remove the rules left over by an earlier run and exit")
 	relayFlags(flag.CommandLine, &s.relay)
-	dnsFlag := flag.Lookup("dns")
-	dnsFlag.Usage = strings.Replace(dnsFlag.Usage, " (default", "; given, the DNS queries are captured whatever server they are sent to, even one of -bypass and without -udp (default", 1)
-	for _, name := range []string{"dns-filter-ipv4", "dns-filter-ipv6"} {
-		f := flag.Lookup(name)
-		f.Usage += "; given, the DNS queries are captured whatever server they are sent to, even one of -bypass and without -udp"
-	}
 	// The flag set exits on an argument that is no flag of it, and on -h.
 	flag.CommandLine.Parse(args)
 	if flag.NArg() != 0 {
@@ -120,18 +195,23 @@ func parseFlags(args []string) settings {
 		flag.Usage()
 		os.Exit(2)
 	}
-	cfg.Bypass = bypassed.get()
-	cfg.Include = included.get()
-	cfg.UDPBypassPorts = udpBypassPorts.get()
-	cfg.DNS = len(s.relay.DNS) != 0 || s.relay.DNSFilterA || s.relay.DNSFilterAAAA
-	s.relay.ReadyAddrs = readyAddrs(*cfg)
+	cfg.Rules = rules.get()
+	if err := checkSets(*cfg); err != nil {
+		fmt.Fprintf(stderr, "tproxy: %v\n", err)
+		os.Exit(2)
+	}
+	if err := checkDNSFlags(flag.CommandLine, cfg.Rules); err != nil {
+		fmt.Fprintf(stderr, "tproxy: %v\n", err)
+		os.Exit(2)
+	}
+	s.relay.ReadyAddrs = readyAddrs(*cfg, s.relay.ReadyPort)
 	s.serve.Logger = log.Default()
 	return s
 }
 
 func run(ctx context.Context, s settings) error {
 	if s.clean {
-		if err := tproxy.Clean(s.tproxy); err != nil {
+		if err := tproxy.Clean(s.tproxy.Backend); err != nil {
 			return err
 		}
 		log.Printf("nothing of an earlier run is left")
@@ -146,8 +226,10 @@ func run(ctx context.Context, s settings) error {
 		log.Printf("ready page at %s", url)
 	}
 
-	// The conns are those of package bypass, which stay out of the redirection.
-	dial, listen := s.relay.Track(ctx, bypass.NewDialer().DialContext, bypass.NewListenConfig().ListenPacket)
+	// The conns are those of package bypass, which stay out of the redirection of the same Mark.
+	dialer := &bypass.Dialer{Mark: s.tproxy.Mark}
+	listenConfig := &bypass.ListenConfig{Mark: s.tproxy.Mark}
+	dial, listen := s.relay.Track(ctx, dialer.DialContext, listenConfig.ListenPacket)
 	err = tproxy.Serve(ctx, c, s.relay.Handler(dial, listen), s.serve)
 	if ctx.Err() != nil {
 		return nil
@@ -155,16 +237,55 @@ func run(ctx context.Context, s settings) error {
 	return err
 }
 
+// checkSets reports a rule that names a set no -set flag gives, and a set no rule names, before Open would refuse the first, and while the second is surely a mistake.
+func checkSets(cfg tproxy.Config) error {
+	named := map[string]bool{}
+	for _, r := range cfg.Rules {
+		for _, name := range r.Sets {
+			if _, ok := cfg.Sets[name]; !ok && name != tproxy.Reserved {
+				return fmt.Errorf("the rule %q names the set %q, which no -set gives", r, name)
+			}
+			named[name] = true
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(cfg.Sets)) {
+		if !named[name] {
+			return fmt.Errorf("no rule names the set %q of -set", name)
+		}
+	}
+	return nil
+}
+
+// checkDNSFlags reports a -dns flag that fs set while no rule captures the DNS queries over UDP, those to port 53: the flags apply to the queries the rules capture, and would change nothing.
+func checkDNSFlags(fs *flag.FlagSet, rules []tproxy.Rule) error {
+	var set []string
+	fs.Visit(func(f *flag.Flag) {
+		if strings.HasPrefix(f.Name, "dns") {
+			set = append(set, "-"+f.Name)
+		}
+	})
+	if len(set) == 0 {
+		return nil
+	}
+	captures := slices.ContainsFunc(rules, func(r tproxy.Rule) bool {
+		return r.Action == tproxy.ActionCapture && r.Network.Matches(tproxy.UDP) &&
+			(len(r.Ports) == 0 || slices.ContainsFunc(r.Ports, func(p tproxy.PortRange) bool { return p.Contains(53) }))
+	})
+	if !captures {
+		return fmt.Errorf("%s apply to the DNS queries the rules capture, and no rule captures those over UDP: add -rule udp:53 before the others, such as -rule udp:53 -rule default", strings.Join(set, ", "))
+	}
+	return nil
+}
+
 // defaultReadyAddrs are the addresses of the ready page: the IPv4 dummy address of RFC 7600 and an address of the IPv6 benchmarking range of RFC 5180.
-// No host answers them, and neither is in the default -bypass list, so a connection to one leaves through the default route and is captured.
+// No host answers them, and the default rules let neither through, so a connection to one leaves through the default route and is captured.
 var defaultReadyAddrs = []netip.Addr{netip.MustParseAddr("192.0.0.8"), netip.MustParseAddr("2001:2::8")}
 
-// readyAddrs returns the addresses of defaultReadyAddrs that cfg captures, those its Bypass less its Include leaves out: a connection to another never reaches the handler.
-func readyAddrs(cfg tproxy.Config) []netip.Addr {
-	bypass := prefixes.Difference(cfg.Bypass, cfg.Include)
+// readyAddrs returns the addresses of defaultReadyAddrs whose TCP port is captured by cfg: a connection to another never reaches the handler.
+func readyAddrs(cfg tproxy.Config, port uint16) []netip.Addr {
 	var addrs []netip.Addr
 	for _, addr := range defaultReadyAddrs {
-		if !slices.ContainsFunc(bypass, func(p netip.Prefix) bool { return p.Contains(addr) }) {
+		if cfg.Decide(tproxy.Traffic{Network: tproxy.TCP, Dst: netip.AddrPortFrom(addr, port)}) == tproxy.ActionCapture {
 			addrs = append(addrs, addr)
 		}
 	}

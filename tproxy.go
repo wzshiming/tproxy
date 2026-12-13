@@ -7,16 +7,13 @@ package tproxy
 
 import (
 	"context"
-	"errors"
-	"net/netip"
-	"slices"
 	"time"
 
 	"github.com/wzshiming/netflow"
 	"github.com/wzshiming/netflow/flowlog"
+	"github.com/wzshiming/tproxy/bypass"
 	"github.com/wzshiming/tproxy/internal/engine"
 	"github.com/wzshiming/tproxy/internal/redirect"
-	"github.com/wzshiming/tproxy/internal/reserved"
 )
 
 // ListenAddr is the address Open listens on when Config.Listen is empty, with a port the system picks: the loopback interface, and every address of the machine on Windows.
@@ -30,9 +27,6 @@ func Backends() []string {
 // DefaultBackend is the redirect backend of the platform, the one an empty Config.Backend selects: "pf" on macOS, "iptables" on Linux and "windivert" on Windows.
 const DefaultBackend = redirect.DefaultBackend
 
-// ErrUnsupported reports a machine that cannot redirect what was asked, such as the UDP traffic on a Linux kernel without nf_conntrack_netlink.
-var ErrUnsupported = errors.ErrUnsupported
-
 // Config describes the capture to open.
 //
 // The IPv6 traffic is captured along with the IPv4 traffic, through a listener and sockets of its own and rules of its own: on the IPv6 loopback address, ::1, with the port of Listen, or on every address when Listen is on every address.
@@ -40,34 +34,30 @@ var ErrUnsupported = errors.ErrUnsupported
 type Config struct {
 	// Backend is the redirect backend that captures the traffic, one of Backends; empty is DefaultBackend.
 	Backend string
-	// Listen is the address the listener and the UDP socket of the capture are opened on; empty is ListenAddr.
-	// The redirected traffic has to reach it: it is the host of ListenAddr with a port of the caller, or every address on Unix without UDP.
+	// Listen is the address the listener of the TCP traffic and the socket of the UDP traffic to any port are opened on; empty is ListenAddr.
+	// The redirected traffic has to reach it: it is the host of ListenAddr with a port of the caller, or every address on Unix without a rule that captures UDP to any port.
 	Listen string
-	// UDP captures the UDP traffic as well.
-	UDP bool
-	// DNS captures the DNS queries, the UDP datagrams to port 53, whatever server they are sent to, even one in Bypass, where the server of a local network, of the machine itself or of a VPN, such as the 100.100.100.100 of Tailscale, usually is.
-	// It does so with UDP as well: the queries go to a socket of their own then, not with the rest of the UDP traffic, which leaves those to the servers of Bypass alone; without DNS, UDP captures them like the rest of its traffic, Bypass applies to them.
-	// They are served as "udp" flows to port 53, which a netflow.ServeMux serves with the pattern ":53".
-	// Where the backend cannot tell the server a query was sent to, on a Linux kernel without nf_conntrack_netlink, the target of its flow is 0.0.0.0:53, or [::]:53 for an IPv6 query, and the handler answers it from a server of its own.
-	DNS bool
-	// Bypass lists the destinations never redirected; empty redirects every destination.
-	// DefaultConfig sets it to the blocks of addresses reserved by the IANA, such as 10.0.0.0/8, 127.0.0.0/8, 192.168.0.0/16, fc00::/7 and fe80::/10.
-	// The NAT64 prefix 64:ff9b::/96 is not among them: an IPv6-only network reaches the IPv4 Internet through it.
-	Bypass []netip.Prefix
-	// Include lists the destinations within Bypass that are redirected all the same; it adds nothing to what an empty Bypass redirects already.
-	Include []netip.Prefix
-	// UDPBypassPorts are the UDP ports never redirected; empty redirects every port.
-	// DefaultConfig sets them to 67, 68, 137, 138, 1900 and 5353, the DHCP, NetBIOS, SSDP and mDNS traffic of the local network.
-	UDPBypassPorts []int
+	// Rules decide which outgoing traffic is captured, nothing is captured without them; DefaultConfig sets them to DefaultRules.
+	// They are evaluated in their order, the first rule that matches the traffic decides with its Action: ActionCapture captures it, ActionPass lets it through. The traffic no rule matches is let through.
+	// Open refuses a rule that is never reached, because an earlier rule matches all of its traffic: tcp:443 after tcp, for one.
+	// A rule that captures the DNS queries, the UDP datagrams to port 53, comes before the rules that let the local networks through to capture the queries to the server of the local network, of the machine itself or of a VPN, such as the 100.100.100.100 of Tailscale.
+	//
+	// The TCP connections are captured through a listener, the UDP datagrams through a socket of their own for each port that a rule of a single port captures, such as the port 53 of the DNS queries, and a socket for the rest.
+	// The datagrams of a socket of a single port are served as "udp" flows to that port, which a netflow.ServeMux serves with a pattern such as ":53", even where the backend cannot tell the address they were sent to, on a Linux kernel without nf_conntrack_netlink: the target of their flow is 0.0.0.0, or [::] for IPv6, with that port, and the handler answers them on its own.
+	// The other datagrams need the backend to tell where they were sent, Open fails with an error that wraps errors.ErrUnsupported otherwise.
+	Rules []Rule
+	// Sets are the sets of networks the Rules name among their destinations, as "tcp@office#office" names the set office, see Sets. Open refuses a rule that names a set Sets has not.
+	Sets Sets
+	// Mark tells the traffic of the proxy apart from the traffic of its clients, the rules let it out instead of capturing it; the zero Mark is bypass.DefaultMark.
+	// The sockets of the handler that reach the destinations have to be those of a bypass.Dialer and a bypass.ListenConfig of the same Mark, see package bypass. Another program that marks its traffic the same way, or binds its sockets to the same ports on macOS and Windows, is let out as well.
+	// Open refuses a Mark the platform cannot use, a value above 255 on macOS, or reserved ports that are no range of ports.
+	Mark bypass.Mark
 }
 
-// DefaultConfig returns the Config of the default capture: TCP only, through DefaultBackend, leaving the reserved ranges and the UDP ports of the local network alone.
-// Each call returns lists of its own, the caller is free to change them.
+// DefaultConfig returns the Config of the default capture: the rules of DefaultRules, through DefaultBackend.
+// Each call returns rules of its own, the caller is free to change them.
 func DefaultConfig() Config {
-	return Config{
-		Bypass:         reserved.Prefixes(),
-		UDPBypassPorts: slices.Clone(redirect.DefaultBypassPorts),
-	}
+	return Config{Rules: DefaultRules()}
 }
 
 // Capture is an open capture: until it is closed, the rules of the machine redirect its traffic to the listener and sockets of the Capture, those of the family of the traffic.
@@ -83,11 +73,28 @@ type Capture struct {
 // Close, or Serve, removes the rules; those of a process that died without either are removed by Clean, or by the next Open.
 // It needs administrator privileges and does not prompt for them: package github.com/wzshiming/tproxy/elevated runs what needs them with them.
 func Open(ctx context.Context, cfg Config) (*Capture, error) {
-	c, err := engine.Open(ctx, engine.Config(cfg))
+	c, err := engine.Open(ctx, cfg.engine())
 	if err != nil {
 		return nil, err
 	}
 	return &Capture{Backend: c.Backend, c: c}, nil
+}
+
+// engine returns the Config of the engine that cfg is.
+func (cfg Config) engine() engine.Config {
+	return engine.Config{Backend: cfg.Backend, Listen: cfg.Listen, Rules: cfg.Rules, Sets: cfg.Sets, Mark: cfg.Mark}
+}
+
+// Update replaces the Rules and the Sets of the Config of c with those of cfg, while c is served or before. The Backend, the Listen and the Mark of cfg are those c was opened with: they cannot change, and the zero values are the defaults, as for Open.
+//
+// The listener and the sockets the rules still need stay, and so do the flows they serve. Those the rules need and c has not are opened, and served at once when c is. The rules of the system are replaced in place, the traffic of the machine never goes without them. Then the listener and the sockets no rule needs any more are closed: the TCP connections the listener accepted go on, the UDP sessions of a socket end with it.
+// The traffic of an address family no rule captured before is captured from then on, and the traffic of a family no rule captures any more is let alone.
+// A flow to a destination the rules capture no more goes on as long as its socket stays: a TCP connection goes on, as above, and so does a UDP session whose socket other rules still need.
+// A flow that was captured just before is named by the new rules, see RuleName.
+//
+// Nothing changes when Update fails: the sockets it opened are closed again and the rules that were installed are installed again. It refuses a Config Open would refuse or that changes what cannot change, and fails once c is closed.
+func (c *Capture) Update(ctx context.Context, cfg Config) error {
+	return c.c.Update(ctx, cfg.engine())
 }
 
 // Close removes the rules, putting the system back the way it was, and closes the listener and sockets of c, ending a Serve of c; it reports the rules it could not remove, and is safe to call more than once.
@@ -95,14 +102,14 @@ func (c *Capture) Close() error {
 	return c.c.Close()
 }
 
-// Clean removes the rules left over by a run of cfg.Backend that did not shut down cleanly.
+// Clean removes the rules left over by a run of the redirect backend that did not shut down cleanly, one of Backends; empty is DefaultBackend.
 //
 // The rules are state of the packet filter, which the system keeps for the whole machine whatever becomes of the process that installed them:
-// a process killed before Close leaves every destination of cfg redirected to a listener that is gone, which breaks those connections until the rules are removed.
+// a process killed before Close leaves every destination its rules capture redirected to a listener that is gone, which breaks those connections until the rules are removed.
 // Clean, or the next Open, is the only way they go; a supervisor that restarts the process after a crash should call it first, as one would run cmd/tproxy -clean by hand.
 // It needs administrator privileges and does not prompt for them.
-func Clean(cfg Config) error {
-	return engine.Clean(engine.Config(cfg))
+func Clean(backend string) error {
+	return engine.Clean(backend)
 }
 
 // Options tunes Serve.

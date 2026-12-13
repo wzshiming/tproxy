@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math/rand/v2"
+	"net/netip"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/wzshiming/tproxy/internal/cidr"
+	"github.com/wzshiming/tproxy/internal/redirect/spec"
 	"github.com/wzshiming/windivert"
 )
 
@@ -58,7 +60,7 @@ func expectPassed(t *testing.T, s *divertSession, packet []byte, outbound bool) 
 
 func TestRewrite(t *testing.T) {
 	defer redirected.reset()
-	session := &divertSession{snetPort: 1080}
+	session := &divertSession{rules: newRuleSet(testRules(1080, 0, 0))}
 
 	// A client opens a connection, it is reflected to the proxy from its first packet on.
 	expectReflected(t, session,
@@ -81,8 +83,8 @@ func TestRewrite(t *testing.T) {
 // TestRewriteWhileReplaced checks the moment a loop is replaced, see Redirector.Redirect. The two loops run at once then, the new one below the old one: what the old one injects or lets through comes by the new one, and the flows the old one opened go on with the new one when it is gone.
 func TestRewriteWhileReplaced(t *testing.T) {
 	defer redirected.reset()
-	old := &divertSession{snetPort: 1080}
-	replacement := &divertSession{snetPort: 1080, udpPort: 1081}
+	old := &divertSession{rules: newRuleSet(testRules(1080, 0, 0))}
+	replacement := &divertSession{rules: newRuleSet(testRules(1080, 1081, 0))}
 
 	// The old loop opens a connection. The new loop does not capture what is reflected, the packets of a connection only match its filter on their way out.
 	expectReflected(t, old,
@@ -107,7 +109,7 @@ func TestRewriteWhileReplaced(t *testing.T) {
 		tcpPacket(testRemote, testLocal, 443, 50000, tcpACK))
 
 	// The other way around the old loop relays the datagrams as well, and the new loop looks at the datagrams that come in. The ones the old loop reflects are among them, they must not be taken for the datagrams of another machine the flow of the client only answers.
-	old, replacement = replacement, &divertSession{udpPort: 1081}
+	old, replacement = replacement, &divertSession{rules: newRuleSet(testRules(0, 1081, 0))}
 	expectReflected(t, old,
 		udpPacket(testLocal, testRemote, 50002, 443),
 		udpPacket(testRemote, testLocal, 50002, 1081))
@@ -133,7 +135,7 @@ func TestRewriteWhileReplaced(t *testing.T) {
 // TestRewriteLeavesInboundConnections checks that only the connections a client of this machine opens are sent to the proxy. What the machine answers to a connection another machine opened, and the packets of a connection that is older than the redirection, have to leave the way they are, the other end never asked for the proxy and would see its connection cut off.
 func TestRewriteLeavesInboundConnections(t *testing.T) {
 	defer redirected.reset()
-	session := &divertSession{snetPort: 1080}
+	session := &divertSession{rules: newRuleSet(testRules(1080, 0, 0))}
 
 	// A server on port 3389 of this machine answers a client on the internet.
 	expectPassed(t, session, tcpPacket(testLocal, testRemote, 3389, 61000, tcpSYN|tcpACK), true)
@@ -160,7 +162,7 @@ func TestRewriteLeavesInboundConnections(t *testing.T) {
 func TestRewriteUDP(t *testing.T) {
 	defer redirected.reset()
 
-	session := &divertSession{dnsPort: 1053}
+	session := &divertSession{rules: newRuleSet(testRules(0, 0, 1053))}
 	server := [4]byte{8, 8, 8, 8}
 	expectReflected(t, session,
 		udpPacket(testLocal, server, 53000, 53),
@@ -169,7 +171,7 @@ func TestRewriteUDP(t *testing.T) {
 		udpPacket(testLocal, server, 1053, 53000),
 		udpPacket(server, testLocal, 53, 53000))
 
-	withoutDNS := &divertSession{snetPort: 1080}
+	withoutDNS := &divertSession{rules: newRuleSet(testRules(1080, 0, 0))}
 	expectPassed(t, withoutDNS, udpPacket(testLocal, server, 53001, 53), true)
 }
 
@@ -177,7 +179,7 @@ func TestRewriteUDP(t *testing.T) {
 func TestRewriteUDPRelay(t *testing.T) {
 	defer redirected.reset()
 
-	session := &divertSession{snetPort: 1080, udpPort: 1081, dnsPort: 1053}
+	session := &divertSession{rules: newRuleSet(testRules(1080, 1081, 1053))}
 	expectReflected(t, session,
 		udpPacket(testLocal, testRemote, 50000, 443),
 		udpPacket(testRemote, testLocal, 50000, 1081))
@@ -191,7 +193,7 @@ func TestRewriteUDPRelay(t *testing.T) {
 		udpPacket(testRemote, testLocal, 50001, 1053))
 
 	// Without a DNS relay port 53 belongs to the UDP relay.
-	noDNS := &divertSession{snetPort: 1080, udpPort: 1081}
+	noDNS := &divertSession{rules: newRuleSet(testRules(1080, 1081, 0))}
 	expectReflected(t, noDNS,
 		udpPacket(testLocal, testRemote, 50002, 53),
 		udpPacket(testRemote, testLocal, 50002, 1081))
@@ -200,7 +202,7 @@ func TestRewriteUDPRelay(t *testing.T) {
 // TestRewriteUDPSeveralPorts checks a socket that talks to two ports of one address at once. Both flows reach the relay from the address of the destination, they have to come from different ports there, and what the relay answers has to go back to the one socket from the port it belongs to.
 func TestRewriteUDPSeveralPorts(t *testing.T) {
 	defer redirected.reset()
-	session := &divertSession{snetPort: 1080, udpPort: 1081}
+	session := &divertSession{rules: newRuleSet(testRules(1080, 1081, 0))}
 
 	expectReflected(t, session,
 		udpPacket(testLocal, testRemote, 50000, 3478),
@@ -245,7 +247,7 @@ func TestRewriteUDPSeveralPorts(t *testing.T) {
 // TestRewriteLeavesAnswersToReceivedDatagrams checks that what the machine answers to a datagram another machine sent is not taken for the flow of a client, a server on this machine would answer from the socket of the relay otherwise, and its client would not know the answer.
 func TestRewriteLeavesAnswersToReceivedDatagrams(t *testing.T) {
 	defer redirected.reset()
-	session := &divertSession{snetPort: 1080, udpPort: 1081}
+	session := &divertSession{rules: newRuleSet(testRules(1080, 1081, 0))}
 
 	// A client on the internet talks to a server on port 51820 of this machine.
 	expectPassed(t, session, udpPacket(testRemote, testLocal, 61000, 51820), false)
@@ -267,15 +269,11 @@ func TestRewriteLeavesAnswersToReceivedDatagrams(t *testing.T) {
 		udpPacket(testRemote, testLocal, 50000, 1081))
 }
 
-// TestRewriteBypass checks the networks the loop leaves alone itself, when they did not fit into the filter of the handle.
+// TestRewriteBypass checks the destinations the loop leaves alone itself, when they did not fit into the filter of the handle.
 func TestRewriteBypass(t *testing.T) {
 	defer redirected.reset()
 
-	bypass, err := cidr.Merge([]string{"93.184.216.0/24"})
-	if err != nil {
-		t.Fatalf("Merge: %v", err)
-	}
-	session := &divertSession{snetPort: 1080, udpPort: 1081, bypass: bypassRanges{v4: bypass}}
+	session := &divertSession{rules: newRuleSet(bypassed([]string{"93.184.216.0/24"}, testRules(1080, 1081, 0)))}
 	other := [4]byte{1, 2, 3, 4}
 
 	expectPassed(t, session, tcpPacket(testLocal, testRemote, 50000, 443, tcpSYN), true)
@@ -291,15 +289,26 @@ func TestRewriteBypass(t *testing.T) {
 	}
 }
 
-// TestRewriteBypassDNS checks that a DNS query is redirected even to a server of the networks the loop leaves alone itself, and the rest of the traffic to that server is not.
+// TestRewriteRecordsOnlyRedirectedAnswers checks that a datagram another machine sends is recorded only when the rules would redirect what this machine answers to it.
+func TestRewriteRecordsOnlyRedirectedAnswers(t *testing.T) {
+	defer redirected.reset()
+
+	session := &divertSession{rules: newRuleSet(testRules(1080, 0, 1053))}
+	expectPassed(t, session, udpPacket(testRemote, testLocal, 443, 51820), false)
+	if redirected.answersReceived(testRemote[:], 443, 51820, time.Now()) {
+		t.Fatal("a datagram from port 443, whose answer is never redirected, was recorded")
+	}
+	expectPassed(t, session, udpPacket(testRemote, testLocal, 53, 51821), false)
+	if !redirected.answersReceived(testRemote[:], 53, 51821, time.Now()) {
+		t.Fatal("a datagram from port 53, whose answer would be redirected, was not recorded")
+	}
+}
+
+// TestRewriteBypassDNS checks that a DNS query is redirected by a rule before the one that lets the rest of the traffic to its server through.
 func TestRewriteBypassDNS(t *testing.T) {
 	defer redirected.reset()
 
-	bypass, err := cidr.Merge([]string{"93.184.216.0/24"})
-	if err != nil {
-		t.Fatalf("Merge: %v", err)
-	}
-	session := &divertSession{snetPort: 1080, udpPort: 1081, dnsPort: 1053, bypass: bypassRanges{v4: bypass}}
+	session := &divertSession{rules: newRuleSet(bypassed([]string{"93.184.216.0/24"}, testRules(1080, 1081, 1053)))}
 
 	expectReflected(t, session,
 		udpPacket(testLocal, testRemote, 50000, 53),
@@ -311,12 +320,12 @@ func TestRewriteBypassDNS(t *testing.T) {
 	expectPassed(t, session, tcpPacket(testLocal, testRemote, 50002, 53, tcpSYN), true)
 
 	// Without a DNS relay port 53 is left alone like the rest.
-	withoutDNS := &divertSession{snetPort: 1080, udpPort: 1081, bypass: bypassRanges{v4: bypass}}
+	withoutDNS := &divertSession{rules: newRuleSet(bypassed([]string{"93.184.216.0/24"}, testRules(1080, 1081, 0)))}
 	expectPassed(t, withoutDNS, udpPacket(testLocal, testRemote, 50003, 53), true)
 }
 
 func TestRewritePassesMalformedAndUnsupportedPackets(t *testing.T) {
-	session := &divertSession{snetPort: 1080, dnsPort: 1053}
+	session := &divertSession{rules: newRuleSet(testRules(1080, 0, 1053))}
 	tcp := tcpPacket([4]byte{1, 2, 3, 4}, [4]byte{5, 6, 7, 8}, 1234, 80, tcpSYN)
 	unsupported := bytes.Clone(tcp)
 	unsupported[9] = 1
@@ -375,7 +384,7 @@ var (
 // TestRewriteIPv6 checks that the IPv6 connections and datagrams of a client are reflected like the IPv4 ones, that an IPv6 flow and an IPv4 flow from the same port are told apart, each by the loop of its family, and that the loop of a family leaves the other alone.
 func TestRewriteIPv6(t *testing.T) {
 	defer redirected.reset()
-	session := &divertSession{snetPort: 1080, udpPort: 1081, ipv6: true}
+	session := &divertSession{rules: newRuleSet(testRules(1080, 1081, 0)), ipv6: true}
 
 	expectReflected(t, session,
 		tcp6Packet(testLocal6, testRemote6, 50000, 443, tcpSYN),
@@ -389,7 +398,7 @@ func TestRewriteIPv6(t *testing.T) {
 
 	// The same port to an IPv4 destination is another flow, of the loop of the IPv4 traffic.
 	expectPassed(t, session, tcpPacket(testLocal, testRemote, 50000, 80, tcpSYN), true)
-	expectReflected(t, &divertSession{snetPort: 1080, udpPort: 1081},
+	expectReflected(t, &divertSession{rules: newRuleSet(testRules(1080, 1081, 0))},
 		tcpPacket(testLocal, testRemote, 50000, 80, tcpSYN),
 		tcpPacket(testRemote, testLocal, 50000, 1080, tcpSYN))
 	if port, _, ok := redirected.lookup(syscall.IPPROTO_TCP, testRemote6[:], 50000); !ok || port != 443 {
@@ -408,7 +417,7 @@ func TestRewriteIPv6(t *testing.T) {
 	expectPassed(t, session, udp6Packet(testLocal6, testRemote6, 51820, 61000), true)
 
 	// The loop of the IPv4 traffic does not look at the IPv6 traffic.
-	expectPassed(t, &divertSession{snetPort: 1080}, tcp6Packet(testLocal6, testRemote6, 50003, 443, tcpSYN), true)
+	expectPassed(t, &divertSession{rules: newRuleSet(testRules(1080, 0, 0))}, tcp6Packet(testLocal6, testRemote6, 50003, 443, tcpSYN), true)
 
 	// The options for the hops and the destination are kept, the ports behind them are rewritten.
 	options := extensionHeader(extensionHeader(nil, ipv6HopByHop, 0), ipv6DestinationOptions, 1)
@@ -428,8 +437,8 @@ func TestRewriteIPv6(t *testing.T) {
 func TestForgetFamily(t *testing.T) {
 	defer redirected.reset()
 	now := time.Now()
-	redirected.open(syscall.IPPROTO_TCP, testRemote[:], 50000, 443, now)
-	redirected.open(syscall.IPPROTO_TCP, testRemote6[:], 50000, 443, now)
+	redirected.open(syscall.IPPROTO_TCP, testRemote[:], 50000, 443, 0, now)
+	redirected.open(syscall.IPPROTO_TCP, testRemote6[:], 50000, 443, 0, now)
 
 	redirected.forget(true)
 	if _, _, ok := redirected.lookup(syscall.IPPROTO_TCP, testRemote6[:], 50000); ok {
@@ -444,14 +453,10 @@ func TestForgetFamily(t *testing.T) {
 	}
 }
 
-// TestRewriteBypassIPv6 checks the IPv6 networks the loop has to leave alone itself.
+// TestRewriteBypassIPv6 checks the IPv6 destinations the loop has to leave alone itself.
 func TestRewriteBypassIPv6(t *testing.T) {
 	defer redirected.reset()
-	bypass6, err := cidr.Merge6([]string{"2606:2800::/32"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	session := &divertSession{snetPort: 1080, ipv6: true, bypass: bypassRanges{v6: bypass6}}
+	session := &divertSession{rules: newRuleSet(bypassed([]string{"2606:2800::/32"}, testRules(1080, 0, 0))), ipv6: true}
 	expectPassed(t, session, tcp6Packet(testLocal6, testRemote6, 50000, 443, tcpSYN), true)
 	other := testRemote6
 	other[3] = 1
@@ -509,7 +514,7 @@ func TestHandlePacketChecksums(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			defer redirected.reset()
-			session := &divertSession{snetPort: 1080, udpPort: 1053, ipv6: test.ipv6}
+			session := &divertSession{rules: newRuleSet(testRules(1080, 1053, 0)), ipv6: test.ipv6}
 			packet := randomPacket(r, test.proto, test.ipv6)
 			_, _, _, header, _ := transport(packet, test.ipv6)
 			binary.BigEndian.PutUint16(header[0:2], 50000)
@@ -551,4 +556,51 @@ func TestHandlePacketChecksums(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRewriteDraining checks a loop that drains, see Redirector.Redirect: it reflects the packets of the flows that were redirected and that the latest rules do not redirect, to the relay they were redirected to, and lets the rest through to the loop of the latest rules below it.
+func TestRewriteDraining(t *testing.T) {
+	defer redirected.reset()
+	var latest atomic.Pointer[ruleSet]
+	old := &divertSession{rules: newRuleSet(testRules(1080, 1081, 0)), latest: &latest}
+	expectReflected(t, old,
+		tcpPacket(testLocal, testRemote, 50000, 443, tcpSYN),
+		tcpPacket(testRemote, testLocal, 50000, 1080, tcpSYN))
+	expectReflected(t, old,
+		udpPacket(testLocal, testRemote, 50002, 443),
+		udpPacket(testRemote, testLocal, 50002, 1081))
+
+	// The new rules only redirect the connections to 192.0.2.0/24, to a relay of their own.
+	other := [4]byte{192, 0, 2, 1}
+	set := newRuleSet(spec.Rules{{Network: spec.TCP, Destinations: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}, To: 2080}})
+	latest.Store(&set)
+	old.draining.Store(true)
+	replacement := &divertSession{rules: set, latest: &latest}
+
+	// The flows that were redirected go on to their relays.
+	expectReflected(t, old,
+		tcpPacket(testLocal, testRemote, 50000, 443, tcpACK),
+		tcpPacket(testRemote, testLocal, 50000, 1080, tcpACK))
+	expectReflected(t, old,
+		tcpPacket(testLocal, testRemote, 1080, 50000, tcpACK),
+		tcpPacket(testRemote, testLocal, 443, 50000, tcpACK))
+	expectReflected(t, old,
+		udpPacket(testLocal, testRemote, 50002, 443),
+		udpPacket(testRemote, testLocal, 50002, 1081))
+	expectReflected(t, old,
+		udpPacket(testLocal, testRemote, 1081, 50002),
+		udpPacket(testRemote, testLocal, 443, 50002))
+
+	// A new flow to the destination is not redirected any more, by either loop.
+	for _, loop := range []*divertSession{old, replacement} {
+		expectPassed(t, loop, tcpPacket(testLocal, testRemote, 50001, 443, tcpSYN), true)
+		expectPassed(t, loop, udpPacket(testLocal, testRemote, 50003, 443), true)
+	}
+
+	// What the new rules redirect, the loop that drains leaves to the new one.
+	expectPassed(t, old, tcpPacket(testLocal, other, 50004, 443, tcpSYN), true)
+	expectReflected(t, replacement,
+		tcpPacket(testLocal, other, 50004, 443, tcpSYN),
+		tcpPacket(other, testLocal, 50004, 2080, tcpSYN))
+	expectPassed(t, old, tcpPacket(testLocal, other, 50004, 443, tcpACK), true)
 }

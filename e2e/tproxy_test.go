@@ -24,8 +24,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wzshiming/netflow/netset"
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/bypass"
+	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect"
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -64,6 +66,31 @@ func TestE2ETCP(t *testing.T) {
 
 	// Stopping removes the rules again, stop fails the test when it does not.
 	stop()
+}
+
+// TestE2ERulePorts checks rules of ports on the system: a connection to a port the rules capture reaches the proxy, and one to a port a pass rule lets through first, or to a port no rule matches, never does.
+func TestE2ERulePorts(t *testing.T) {
+	requirePrivileges(t)
+
+	fwd := startForwarder(t)
+	runTProxy(t, testOptions{Dialer: fwd, Rules: parseRules(
+		passOutside(testDestination+"/32")+",local",
+		"pass:tcp:7000-7999",
+		"tcp:7000-8999",
+	)})
+	requireRedirectionInstalled(t)
+
+	conn := dialDestination(t, testDestinationAddr)
+	roundTrip(t, conn, []byte("hello-rule"))
+	expectDestination(t, fwd.destinations, testDestinationAddr)
+
+	for _, address := range []string{testDestinationHalfClose, "1.2.3.4:9000"} {
+		// Nothing answers the destination itself, the connection fails or never opens.
+		if conn, err := net.DialTimeout("tcp", address, time.Second); err == nil {
+			conn.Close()
+		}
+		expectNoDestination(t, fwd.destinations, 300*time.Millisecond)
+	}
 }
 
 // TestE2EHalfClose checks that a client that shuts down its half of the connection after its request still receives the answer. The destination only answers once it has seen the end of the request, so the end has to be passed on through the proxy without closing the connection.
@@ -240,7 +267,12 @@ func TestE2EUDPBypassPort(t *testing.T) {
 	requireUDPSupport(t)
 
 	fwd := startForwarder(t)
-	runTProxy(t, testOptions{Dialer: fwd, UDP: true, UDPBypassPorts: tproxy.DefaultConfig().UDPBypassPorts})
+	runTProxy(t, testOptions{Dialer: fwd, Rules: parseRules(
+		passOutside(testDestination+"/32")+",local",
+		"pass:udp:67-68,137-138,1900,5353",
+		"tcp",
+		"udp",
+	)})
 
 	conn, err := net.Dial("udp", net.JoinHostPort(testDestination, "5353"))
 	if err != nil {
@@ -262,10 +294,9 @@ func TestE2EUDPSeveralDestinations(t *testing.T) {
 		otherPort    = "1.2.3.4:9054"
 		otherAddress = "1.2.3.5:9053"
 	)
-	// The address next to the test destination is redirected as well, the last route is the one that would leave it alone.
-	routes := bypassAllExcept(t, testDestination)
+	// The address next to the test destination is redirected as well.
 	fwd := startForwarder(t)
-	runTProxy(t, testOptions{Dialer: fwd, UDP: true, Verbose: true, Bypass: routes[:len(routes)-1]})
+	runTProxy(t, testOptions{Dialer: fwd, Verbose: true, Rules: parseRules(passOutside(testDestination+"/31")+",local", "tcp", "udp")})
 
 	socket := listenClientUDP(t)
 	exchange := func(round string, destinations ...string) {
@@ -481,16 +512,15 @@ func TestE2EUDPListenConfig(t *testing.T) {
 		otherAddress = "1.2.3.5:9053"
 		stranger     = "1.2.3.5:9054"
 	)
-	routes := bypassAllExcept(t, testDestination)
 	// The Dialer is there for the connections, no datagram goes through it.
 	fwd := startForwarder(t)
 	network := &packetNetwork{}
 	stop := runTProxy(t, testOptions{
 		Dialer:       fwd,
 		ListenConfig: network,
-		UDP:          true,
 		Verbose:      true,
-		Bypass:       routes[:len(routes)-1],
+		// The address next to the test destination is redirected as well.
+		Rules: parseRules(passOutside(testDestination+"/31")+",local", "tcp", "udp"),
 	})
 
 	socket := listenClientUDP(t)
@@ -581,8 +611,8 @@ func requireUDPSupport(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		return
 	}
-	c, err := (testOptions{UDP: true, Bypass: bypassAllExcept(t, testDestination)}).open(context.Background())
-	if errors.Is(err, tproxy.ErrUnsupported) {
+	c, err := (testOptions{UDP: true}).open(context.Background())
+	if errors.Is(err, errors.ErrUnsupported) {
 		t.Skipf("skipping, %v", err)
 	}
 	if err != nil {
@@ -779,14 +809,13 @@ func TestE2EManyBypassNetworks(t *testing.T) {
 	requirePrivileges(t)
 
 	// Everything outside of 1.2.0.0/22 is bypassed, and every odd address inside of it. The even ones are redirected, the test destination is one of them, nothing of the machine talks to the others.
-	block := net.IPv4(1, 2, 0, 0).To4()
-	networks := bypassAllExcept(t, block.String())[:22]
+	var odd []netip.Prefix
 	for i := 1; i < 1024; i += 2 {
-		networks = append(networks, netip.PrefixFrom(netip.AddrFrom4([4]byte{1, 2, byte(i / 256), byte(i % 256)}), 32))
+		odd = append(odd, netip.PrefixFrom(netip.AddrFrom4([4]byte{1, 2, byte(i / 256), byte(i % 256)}), 32))
 	}
 
 	fwd := startForwarder(t)
-	runTProxy(t, testOptions{Dialer: fwd, Bypass: networks})
+	runTProxy(t, testOptions{Dialer: fwd, Rules: parseRules(passOutside("1.2.0.0/22", odd...)+",local", "tcp")})
 
 	conn := dialDestination(t, testDestinationAddr)
 	roundTrip(t, conn, []byte("hello-tproxy"))
@@ -800,16 +829,12 @@ func TestE2EManyBypassNetworks(t *testing.T) {
 	expectNoDestination(t, fwd.destinations, 0)
 }
 
-// TestE2EInclude bypasses every IPv4 address and includes the test destination: its connection is captured, as Include asks within Bypass, and its neighbor's is left alone.
-func TestE2EInclude(t *testing.T) {
+// TestE2ECaptureDestination captures the connections to the test destination alone: its connection is captured, as the rule asks, and its neighbor's is left alone, no rule matches it.
+func TestE2ECaptureDestination(t *testing.T) {
 	requirePrivileges(t)
 
 	fwd := startForwarder(t)
-	runTProxy(t, testOptions{
-		Dialer:  fwd,
-		Bypass:  []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")},
-		Include: []netip.Prefix{netip.MustParsePrefix(testDestination + "/32")},
-	})
+	runTProxy(t, testOptions{Dialer: fwd, Rules: parseRules("tcp@" + testDestination)})
 
 	conn := dialDestination(t, testDestinationAddr)
 	roundTrip(t, conn, []byte("hello-included"))
@@ -822,6 +847,78 @@ func TestE2EInclude(t *testing.T) {
 	expectNoDestination(t, fwd.destinations, 0)
 }
 
+// TestE2EUpdate checks that the rules of a Capture that is served change in place: the UDP traffic is captured once a rule captures it, the destination a set does not hold any more is let through, and a connection that was captured before goes on.
+func TestE2EUpdate(t *testing.T) {
+	requirePrivileges(t)
+	requireUDPSupport(t)
+
+	fwd := startForwarder(t)
+	watcher := &logWatcher{t: t, marker: redirectedMarker, ready: make(chan struct{})}
+	target := tproxy.Sets{"target": {netip.MustParsePrefix(testDestination + "/32")}}
+	opts := testOptions{Dialer: fwd, Rules: parseRules("tcp@target"), Sets: target, Logger: log.New(watcher, "[e2e] ", log.LstdFlags)}
+	c, err := opts.open(context.Background())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	// Whatever happens, the rules do not outlive the test.
+	defer c.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- opts.serve(ctx, c) }()
+	defer func() {
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Errorf("Serve returned %v, want context.Canceled", err)
+		}
+		requireSystemRestored(t)
+	}()
+	defer watcher.mute()
+	select {
+	case <-watcher.ready:
+	case err := <-done:
+		t.Fatalf("Serve returned before it served: %v", err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("Serve did not start in time")
+	}
+
+	conn := dialDestination(t, testDestinationAddr)
+	roundTrip(t, conn, []byte("before"))
+	expectDestination(t, fwd.destinations, testDestinationAddr)
+
+	if err := c.Update(context.Background(), opts.config(parseRules("tcp@target", "udp@target"), target)); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if answer := roundTripUDP(t, testDestinationUDP, []byte("hello-udp")); string(answer) != "hello-udp" {
+		t.Fatalf("the answer is %q, want the echoed datagram", answer)
+	}
+	expectDestination(t, fwd.destinations, testDestinationUDP)
+	roundTrip(t, conn, []byte("with-udp"))
+
+	// The set does not hold the destination any more, the connection that was captured goes on.
+	elsewhere := tproxy.Sets{"target": {netip.MustParsePrefix("1.2.3.5/32")}}
+	if err := c.Update(context.Background(), opts.config(parseRules("tcp@target", "udp@target"), elsewhere)); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if direct, err := net.DialTimeout("tcp", testDestinationAddr, 2*time.Second); err == nil {
+		direct.Close()
+		t.Error("the connection to a destination no rule captures any more was answered")
+	}
+	expectNoDestination(t, fwd.destinations, 0)
+	roundTrip(t, conn, []byte("after"))
+
+	if err := c.Update(context.Background(), opts.config(parseRules("pass@"+testDestination), nil)); err == nil {
+		t.Error("Update succeeded with rules that capture nothing")
+	}
+	if err := c.Update(context.Background(), opts.config(parseRules("tcp@target"), nil)); err == nil {
+		t.Error("Update succeeded with a rule of a set it has not")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Serve returned %v after the Updates", err)
+	default:
+	}
+}
+
 // TestE2EServeClosed checks that Serve takes the rules down and returns an error that wraps net.ErrClosed when its Capture is closed under it.
 func TestE2EServeClosed(t *testing.T) {
 	requirePrivileges(t)
@@ -829,7 +926,6 @@ func TestE2EServeClosed(t *testing.T) {
 	watcher := &logWatcher{t: t, marker: redirectedMarker, ready: make(chan struct{})}
 	opts := testOptions{
 		Logger: log.New(watcher, "[e2e] ", log.LstdFlags),
-		Bypass: bypassAllExcept(t, testDestination),
 	}
 	c, err := opts.open(context.Background())
 	if err != nil {
@@ -873,7 +969,7 @@ func TestE2EOpenTwice(t *testing.T) {
 
 	fwd := startForwarder(t)
 	runTProxy(t, testOptions{Dialer: fwd})
-	if c, err := (testOptions{Bypass: bypassAllExcept(t, testDestination)}).open(context.Background()); err == nil {
+	if c, err := (testOptions{}).open(context.Background()); err == nil {
 		c.Close()
 		t.Fatal("a second Capture opened while the first one is open")
 	} else {
@@ -893,20 +989,24 @@ func TestE2EClean(t *testing.T) {
 	}
 	defer ln.Close()
 
-	var routes []string
-	for _, p := range bypassAllExcept(t, testDestination) {
-		routes = append(routes, p.String())
-	}
 	// The rules of both families are left behind, those of the IPv6 traffic where the backend can install them.
 	for _, family := range []redirect.Family{redirect.IPv4, redirect.IPv6} {
-		r, err := redirect.New("", family, routes, nil)
+		r, err := redirect.New("", family, mark.Mark{})
 		if family == redirect.IPv6 && errors.Is(err, errors.ErrUnsupported) {
 			continue
 		}
 		if err != nil {
 			t.Fatalf("redirect.New(%s): %v", family, err)
 		}
-		if err := r.Redirect(redirect.Ports{TCP: portOf(t, ln.Addr())}); err != nil {
+		var routes []netip.Prefix
+		if family == redirect.IPv4 {
+			routes = outside(netip.MustParsePrefix(testDestination + "/32"))
+		}
+		rules := redirect.Rules{
+			{Network: redirect.TCP, Destinations: routes, Local: true},
+			{Network: redirect.TCP, To: portOf(t, ln.Addr())},
+		}
+		if err := r.Redirect(rules); err != nil {
 			t.Fatalf("Redirect(%s): %v", family, err)
 		}
 		// Clean cannot give back the reference on pf another process took, the leftover redirector returns its own at the end of the test.
@@ -915,14 +1015,13 @@ func TestE2EClean(t *testing.T) {
 
 	requireRedirectionInstalled(t)
 
-	var cfg tproxy.Config
-	if err := tproxy.Clean(cfg); err != nil {
+	if err := tproxy.Clean(""); err != nil {
 		t.Fatalf("Clean: %v", err)
 	}
 	requireSystemRestored(t)
 
 	// Clean without leftovers is fine too, it is idempotent.
-	if err := tproxy.Clean(cfg); err != nil {
+	if err := tproxy.Clean(""); err != nil {
 		t.Fatalf("Clean without leftovers: %v", err)
 	}
 }
@@ -938,7 +1037,7 @@ func TestE2ERunErrors(t *testing.T) {
 		{"invalid listen address", testOptions{Listen: "127.0.0.1:-1"}},
 		{"unreachable listen address", testOptions{Listen: unreachableListen(), UDP: true}},
 		{"unknown backend", testOptions{Backend: "no-such-backend"}},
-		{"invalid bypass route", testOptions{Bypass: []netip.Prefix{{}}}},
+		{"invalid rule destination", testOptions{Rules: []tproxy.Rule{{Network: tproxy.TCP, Destinations: []netip.Prefix{{}}}}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -971,7 +1070,7 @@ func requirePrivileges(t *testing.T) {
 	}
 }
 
-// runTProxy opens a Capture, serves it and returns once the redirection is installed. Every address but the test destination is bypassed unless the test brings networks of its own, the traffic of the machine keeps flowing while the test runs. Stopping shuts the proxy down and fails the test when Run errors or leaves rules behind, it runs at the end of the test at the latest.
+// runTProxy opens a Capture, serves it and returns once the redirection is installed. Unless the test brings rules of its own, every address but the test destination is let through, the traffic of the machine keeps flowing while the test runs. Stopping shuts the proxy down and fails the test when Run errors or leaves rules behind, it runs at the end of the test at the latest.
 func runTProxy(t *testing.T, opts testOptions) (stop func()) {
 	t.Helper()
 	return startTProxy(t, opts, runOptions)
@@ -1009,15 +1108,12 @@ type call struct {
 	stopped bool
 }
 
-// launchCall starts a call of the proxy without waiting for it. Every address but the test destination is bypassed unless the test brings networks of its own. The call is stopped at the end of the test at the latest.
+// launchCall starts a call of the proxy without waiting for it. The call is stopped at the end of the test at the latest.
 func launchCall(t *testing.T, opts testOptions, run func(context.Context, testOptions) error) *call {
 	t.Helper()
 
 	watcher := &logWatcher{t: t, marker: redirectedMarker, ready: make(chan struct{})}
 	opts.Logger = log.New(watcher, "[e2e] ", log.LstdFlags)
-	if opts.Bypass == nil {
-		opts.Bypass = bypassAllExcept(t, testDestination)
-	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &call{t: t, cancel: cancel, done: make(chan error, 1), watcher: watcher}
@@ -1083,28 +1179,13 @@ func testLogger(t *testing.T) *log.Logger {
 	return log.New(&logWatcher{t: t}, "[e2e] ", log.LstdFlags)
 }
 
-// bypassAllExcept returns the routes that cover every address of the family of the given one but itself, they are the sibling network of the address at every prefix length.
-func bypassAllExcept(t *testing.T, address string) []netip.Prefix {
-	t.Helper()
-	addr, err := netip.ParseAddr(address)
-	if err != nil {
-		t.Fatalf("%q is not an IP address: %v", address, err)
+// outside returns the networks that cover every address of the family of p but those of p.
+func outside(p netip.Prefix) []netip.Prefix {
+	all := netip.MustParsePrefix("::/0")
+	if p.Addr().Is4() {
+		all = netip.MustParsePrefix("0.0.0.0/0")
 	}
-	return siblings(addr.Unmap())
-}
-
-// siblings returns the sibling network of addr at every prefix length, together they cover every address of its family but addr.
-func siblings(addr netip.Addr) []netip.Prefix {
-	raw := addr.AsSlice()
-	routes := make([]netip.Prefix, 0, addr.BitLen())
-	for bits := 1; bits <= addr.BitLen(); bits++ {
-		sibling := slices.Clone(raw)
-		// The bit at the prefix length flipped, the host bits are masked off.
-		sibling[(bits-1)/8] ^= 0x80 >> ((bits - 1) % 8)
-		network, _ := netip.AddrFromSlice(sibling)
-		routes = append(routes, netip.PrefixFrom(network, bits).Masked())
-	}
-	return routes
+	return netset.PrefixesOf(all).Difference(netset.PrefixesOf(p)).Prefixes()
 }
 
 // forwarder is the Dialer of the tests. It records the destination of every flow and connects the flow to a server on the loopback interface instead, an echo for most of them, so the destination does not have to exist.

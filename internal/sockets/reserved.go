@@ -14,13 +14,13 @@ import (
 // bindAttempts is how often another port is tried when the one that was picked cannot be bound.
 const bindAttempts = 128
 
-// dialReserved connects with the dialer from a port of the reserved range.
+// dialReserved connects with the dialer from a port of the reserved ports of m.
 //
 // The port cannot be bound from the Control of a net.Dialer: on Windows ConnectEx needs a socket that is already bound, so the standard library binds one itself as soon as the dialer has no local address, and a socket can only be bound once.
-func dialReserved(ctx context.Context, dialer net.Dialer, network, address string) (net.Conn, error) {
+func dialReserved(ctx context.Context, m mark.Mark, dialer net.Dialer, network, address string) (net.Conn, error) {
 	var err error
 	for range bindAttempts {
-		dialer.LocalAddr = mark.LocalAddr(network)
+		dialer.LocalAddr = m.LocalAddr(network)
 
 		var conn net.Conn
 		conn, err = dialer.DialContext(ctx, network, address)
@@ -32,11 +32,11 @@ func dialReserved(ctx context.Context, dialer net.Dialer, network, address strin
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("bypass: bind a local port between %d and %d: %w", mark.ReservedPortLow, mark.ReservedPortHigh, err)
+	return nil, fmt.Errorf("bypass: bind a local port between %d and %d: %w", m.OrDefault().Ports.First, m.OrDefault().Ports.Last, err)
 }
 
-// listenReserved opens a packet socket with config on the named network and address. Port 0 asks for any port and gets one of the reserved range, the redirection leaves what the socket sends alone then. A socket on a port the caller picked is only left alone when that port is one of the range.
-func listenReserved(ctx context.Context, config net.ListenConfig, network, address string) (net.PacketConn, error) {
+// listenReserved opens a packet socket with config on the named network and address. Port 0 asks for any port and gets one of the reserved ports of m, the redirection leaves what the socket sends alone then. A socket on a port the caller picked is only left alone when that port is one of them.
+func listenReserved(ctx context.Context, m mark.Mark, config net.ListenConfig, network, address string) (net.PacketConn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
@@ -46,7 +46,7 @@ func listenReserved(ctx context.Context, config net.ListenConfig, network, addre
 	}
 
 	for range bindAttempts {
-		local := mark.LocalAddr(network)
+		local := m.LocalAddr(network)
 		if local == nil {
 			return config.ListenPacket(ctx, network, address)
 		}
@@ -60,7 +60,7 @@ func listenReserved(ctx context.Context, config net.ListenConfig, network, addre
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("bypass: bind a local port between %d and %d: %w", mark.ReservedPortLow, mark.ReservedPortHigh, err)
+	return nil, fmt.Errorf("bypass: bind a local port between %d and %d: %w", m.OrDefault().Ports.First, m.OrDefault().Ports.Last, err)
 }
 
 func portOf(addr net.Addr) int {

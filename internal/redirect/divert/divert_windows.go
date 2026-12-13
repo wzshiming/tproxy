@@ -1,9 +1,14 @@
 package divert
 
 import (
+	"net/netip"
+	"slices"
 	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
 
-	"github.com/wzshiming/tproxy/internal/cidr"
+	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 	"github.com/wzshiming/windivert"
 )
@@ -16,25 +21,33 @@ import (
 //
 // Nothing is written to the configuration of the system, closing the handle puts the traffic back on its normal path.
 type Redirector struct {
-	mut         sync.Mutex
-	bypassCidrs []string
-	bypassPorts []int
-	session     *divertSession
+	mut     sync.Mutex
+	session *divertSession
+	// draining are the loops session replaced that reflect the flows the rules of session do not redirect, until they are over, see Redirect. They run above session.
+	draining []*divertSession
+	// drainCheck checks again whether the draining loops are needed, nil when none is waiting.
+	drainCheck *time.Timer
+	// latest are the rules of session, those the draining loops leave to it.
+	latest atomic.Pointer[ruleSet]
 	// ipv6 reflects the IPv6 traffic, the IPv4 traffic otherwise.
 	ipv6 bool
+	// mark holds the reserved ports of the sockets of the proxy, whose traffic is never reflected.
+	mark mark.Mark
 }
 
 // New returns the redirector of the traffic of a family, the WinDivert handle is only opened by Redirect.
-func New(family spec.Family, bypassRoutes []string, bypassPorts []int) (*Redirector, error) {
-	return &Redirector{bypassCidrs: bypassRoutes, bypassPorts: bypassPorts, ipv6: family == spec.IPv6}, nil
+func New(family spec.Family, m mark.Mark) (*Redirector, error) {
+	return &Redirector{ipv6: family == spec.IPv6, mark: m}, nil
 }
 
 // Redirect starts the reflection loop that sends the traffic of the machine to the proxy. A loop that is running is replaced, the flows it redirected stay in the table and go on with the new one.
 //
+// The new loop only sees the packets of the new rules, its filter tells. A flow that was redirected goes on all the same when the new rules do not redirect it: the loop that redirected it keeps running above the new one, draining, and reflects the packets of such flows, to the relay they were redirected to, until no such flow is left, see divertSession.draining. A UDP flow whose relay is gone, its socket closed, is over though: its next datagram goes by the new rules.
+//
 // The new loop starts before the old one stops, on a handle right below it. A moment without a loop would let the packets of the open flows leave for the destination itself, which answers a connection it never saw with a reset. The two loops do not get in the way of each other: a packet the old one reflects is injected into the inbound path, where the new one captures nothing it would change, and a packet the old one lets through comes by the new one, which decides the same with the table they share.
 //
 // When the new loop cannot be started, the one that runs keeps running.
-func (w *Redirector) Redirect(ports spec.Ports) error {
+func (w *Redirector) Redirect(rules spec.Rules) error {
 	w.mut.Lock()
 	defer w.mut.Unlock()
 
@@ -43,12 +56,13 @@ func (w *Redirector) Redirect(ports spec.Ports) error {
 		if w.session.priority > lowestPriority {
 			priority = w.session.priority - 1
 		} else {
-			// No handle fits below the loop that runs, it has to stop first.
+			// No handle fits below the loop that runs, it has to stop first, and the loops that drain with it: the flows they reflect are cut off.
 			w.stop()
 		}
 	}
 
-	handle, bypass, err := w.open(ports, priority)
+	set := newRuleSet(rules)
+	handle, err := w.open(set, priority)
 	if err != nil {
 		if w.session == nil {
 			// Nothing is reflected, the flows that were are over.
@@ -57,59 +71,41 @@ func (w *Redirector) Redirect(ports spec.Ports) error {
 		return err
 	}
 
+	w.latest.Store(&set)
 	session := &divertSession{
 		handle:   handle,
 		priority: priority,
-		snetPort: uint16(ports.TCP),
-		udpPort:  uint16(ports.UDP),
-		dnsPort:  uint16(ports.DNS),
-		bypass:   bypass,
+		rules:    set,
 		ipv6:     w.ipv6,
+		latest:   &w.latest,
 	}
 	session.wg.Add(1)
 	go session.serve()
 
 	replaced := w.session
 	w.session = session
+	redirected.forgetRelays(w.ipv6, syscall.IPPROTO_UDP, func(relay uint16) bool { return set.rules.Relays(spec.UDP, relay) })
 	if replaced != nil {
-		replaced.close()
+		replaced.draining.Store(true)
+		w.draining = append(w.draining, replaced)
 	}
+	w.checkDraining()
 	return nil
 }
 
-// open opens the handle that captures the traffic the reflection loop has to see. The networks that are never redirected are left out by the filter of the handle, their traffic never leaves the kernel then. The driver only takes a filter of a limited size though, and a long list of networks does not fit into it. The handle is opened without them then and the networks are returned, the loop has to let their traffic through itself.
-func (w *Redirector) open(ports spec.Ports, priority int16) (*windivert.Handle, bypassRanges, error) {
-	var bypass bypassRanges
-	var err error
-	if w.ipv6 {
-		bypass.v6, err = cidr.Merge6(w.bypassCidrs)
-	} else {
-		bypass.v4, err = cidr.Merge(w.bypassCidrs)
-	}
-	if err != nil {
-		return nil, bypassRanges{}, err
-	}
-	handle, err := openHandle(w.filter(ports, bypass), priority)
-	if err == nil || bypass.empty() {
-		return handle, bypassRanges{}, err
+// open opens the handle that captures the traffic the reflection loop has to see. The destinations of the rules are told apart by the filter of the handle, the traffic it leaves alone never leaves the kernel then. The driver only takes a filter of a limited size though, and a long list of destinations does not fit into it. The handle is opened with a filter without them then, which captures more, and the loop lets through what the rules do not redirect, it always decides with all of them.
+func (w *Redirector) open(rules ruleSet, priority int16) (*windivert.Handle, error) {
+	handle, err := openHandle(w.filter(rules, true), priority)
+	if err == nil || !slices.ContainsFunc(rules.rules, func(r spec.Rule) bool { return !r.AnyDestination() }) {
+		return handle, err
 	}
 
-	// Whatever the reason was, the filter without the networks fails for it as well when the networks were not the problem.
-	handle, retryErr := openHandle(w.filter(ports, bypassRanges{}), priority)
+	// Whatever the reason was, the filter without the destinations fails for it as well when the destinations were not the problem.
+	handle, retryErr := openHandle(w.filter(rules, false), priority)
 	if retryErr != nil {
-		return nil, bypassRanges{}, err
+		return nil, err
 	}
-	return handle, bypass, nil
-}
-
-// bypassRanges are the networks of the family of a Redirector that are never redirected, merged into ranges.
-type bypassRanges struct {
-	v4 []cidr.Range
-	v6 []cidr.Range6
-}
-
-func (b bypassRanges) empty() bool {
-	return len(b.v4) == 0 && len(b.v6) == 0
+	return handle, nil
 }
 
 // Close stops the reflection, the traffic flows on its normal path again.
@@ -122,11 +118,51 @@ func (w *Redirector) Close() error {
 	return nil
 }
 
-// stop ends the reflection loop, the table of the flows it redirected is left to the caller.
+// stop ends the reflection loop and the loops that drain, the table of the flows they redirected is left to the caller.
 func (w *Redirector) stop() {
+	w.stopDraining()
 	if w.session == nil {
 		return
 	}
 	w.session.close()
 	w.session = nil
+}
+
+// drainInterval is how often the draining loops look for a flow they still have to reflect.
+const drainInterval = 5 * time.Second
+
+// checkDraining stops the draining loops once no flow is going on that the rules of the loop that runs do not redirect, and checks again later otherwise. The caller holds the lock.
+func (w *Redirector) checkDraining() {
+	if len(w.draining) == 0 {
+		return
+	}
+	latest := w.latest.Load()
+	redirects := func(proto uint8, addr netip.Addr, port uint16) bool {
+		network := networkOf(proto)
+		return network != "" && latest.decide(network, addr, port) != 0
+	}
+	if !redirected.kept(w.ipv6, redirects, time.Now()) {
+		w.stopDraining()
+		return
+	}
+	if w.drainCheck == nil {
+		w.drainCheck = time.AfterFunc(drainInterval, func() {
+			w.mut.Lock()
+			defer w.mut.Unlock()
+			w.drainCheck = nil
+			w.checkDraining()
+		})
+	}
+}
+
+// stopDraining ends the loops that drain. The caller holds the lock.
+func (w *Redirector) stopDraining() {
+	if w.drainCheck != nil {
+		w.drainCheck.Stop()
+		w.drainCheck = nil
+	}
+	for _, s := range w.draining {
+		s.close()
+	}
+	w.draining = nil
 }

@@ -6,26 +6,14 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/wzshiming/tproxy/internal/cidr"
-	"github.com/wzshiming/tproxy/internal/redirect/spec"
 	"github.com/wzshiming/windivert"
 )
 
 // TestFilterMatches runs the filters of both families through WinDivert itself: a SYN of a client to the only address that is not bypassed must match the filter of its family, and neither one to a bypassed address nor a packet of the other family may.
 func TestFilterMatches(t *testing.T) {
 	const destination6 = "2001:db8:200::4"
-	routes := append(bypassAllExcept(t, testDestination), siblings6(t, destination6)...)
-	bypass, err := cidr.Merge(cidr.IPv4Only(routes))
-	if err != nil {
-		t.Fatalf("Merge: %v", err)
-	}
-	bypass6, err := cidr.Merge6(cidr.IPv6Only(routes))
-	if err != nil {
-		t.Fatalf("Merge6: %v", err)
-	}
-	ports := spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}
-	filter4 := (&Redirector{}).filter(ports, bypassRanges{v4: bypass})
-	filter6 := (&Redirector{ipv6: true}).filter(ports, bypassRanges{v6: bypass6})
+	filter4 := (&Redirector{}).filter(newRuleSet(bypassed(bypassAllExcept(t, testDestination), testRules(1080, 1081, 1053))), true)
+	filter6 := (&Redirector{ipv6: true}).filter(newRuleSet(bypassed(siblings6(t, destination6), testRules(1080, 1081, 1053))), true)
 
 	local4, remote4 := [4]byte{192, 168, 1, 2}, netip.MustParseAddr(testDestination).As4()
 	local6 := netip.MustParseAddr("2001:db8:100::2").As16()

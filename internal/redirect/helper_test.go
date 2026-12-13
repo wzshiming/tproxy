@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"testing"
 	"time"
@@ -41,6 +42,16 @@ func bypassAllExcept(t *testing.T, address string) []string {
 		routes = append(routes, fmt.Sprintf("%s/%d", network, bits))
 	}
 	return routes
+}
+
+// onlyTestDestination returns the rules that redirect the TCP connections to testDestination alone to the local port to, those to every other address and to the machine itself are let through.
+func onlyTestDestination(t *testing.T, to int) Rules {
+	t.Helper()
+	var dsts []netip.Prefix
+	for _, route := range bypassAllExcept(t, testDestination) {
+		dsts = append(dsts, netip.MustParsePrefix(route))
+	}
+	return Rules{{Network: TCP, Destinations: dsts, Local: true}, {Network: TCP, To: to}}
 }
 
 func TestBypassAllExcept(t *testing.T) {

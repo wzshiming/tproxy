@@ -68,7 +68,9 @@ type flow struct {
 	// port is the port of the destination the client asked for.
 	port uint16
 	// client is the port the client sends from.
-	client  uint16
+	client uint16
+	// relay is the local port of the relay the flow is reflected to, see Redirector.Redirect for the flows the rules stop redirecting.
+	relay   uint16
 	state   flowState
 	fins    uint8
 	expires time.Time
@@ -106,14 +108,14 @@ func newFlowTable() *flowTable {
 	return &flowTable{flows: map[flowKey]flow{}, moved: map[movedKey]uint16{}, received: map[receivedKey]time.Time{}}
 }
 
-// open records the flow a client starts from port to dstPort of addr, it is redirected from now on, and returns the port the relay sees it come from.
+// open records the flow a client starts from port to dstPort of addr, it is redirected to the relay of the local port relay from now on, and returns the port the relay sees it come from.
 //
 // That is the port of the client, unless a UDP flow from the same port to another port of the same address is still going on. A socket that talks to two ports of one address has two flows the relay could not tell apart, the second one is given a port of its own. An earlier TCP connection from the same port to the same address is over, the port would not have been used again otherwise.
-func (t *flowTable) open(proto uint8, addr []byte, port, dstPort uint16, now time.Time) uint16 {
+func (t *flowTable) open(proto uint8, addr []byte, port, dstPort, relay uint16, now time.Time) uint16 {
 	t.mut.Lock()
 	defer t.mut.Unlock()
 
-	entry := flow{port: dstPort, client: port, state: flowOpen}
+	entry := flow{port: dstPort, client: port, relay: relay, state: flowOpen}
 	if proto == syscall.IPPROTO_TCP {
 		entry.state = flowOpening
 	}
@@ -176,8 +178,8 @@ func (t *flowTable) find(proto uint8, addr []byte, port, dstPort uint16, now tim
 	return seen, entry, ok
 }
 
-// forward reports whether a packet a client sends from port to dstPort of addr belongs to a flow that is redirected, and keeps that flow alive. It returns the port the relay sees the flow come from. flags are the flags of a TCP packet.
-func (t *flowTable) forward(proto uint8, addr []byte, port, dstPort uint16, flags uint8, now time.Time) (uint16, bool) {
+// forward reports whether a packet a client sends from port to dstPort of addr belongs to a flow that is redirected, and keeps that flow alive. It returns the port the relay sees the flow come from. flags are the flags of a TCP packet, relay is the local port of the relay the packet is reflected to.
+func (t *flowTable) forward(proto uint8, addr []byte, port, dstPort uint16, flags uint8, relay uint16, now time.Time) (uint16, bool) {
 	t.mut.Lock()
 	defer t.mut.Unlock()
 
@@ -185,8 +187,51 @@ func (t *flowTable) forward(proto uint8, addr []byte, port, dstPort uint16, flag
 	if !ok {
 		return 0, false
 	}
+	entry.relay = relay
 	t.flows[key(proto, addr, seen)] = entry.seen(proto, flags, finClient, now)
 	return seen, true
+}
+
+// forwardKept is forward for a flow the rules do not redirect any more, it goes on to the relay it was redirected to: it returns the port the relay sees the flow come from and the local port of that relay.
+func (t *flowTable) forwardKept(proto uint8, addr []byte, port, dstPort uint16, flags uint8, now time.Time) (seen, relay uint16, ok bool) {
+	t.mut.Lock()
+	defer t.mut.Unlock()
+
+	seen, entry, ok := t.find(proto, addr, port, dstPort, now)
+	if !ok || entry.relay == 0 {
+		return 0, 0, false
+	}
+	t.flows[key(proto, addr, seen)] = entry.seen(proto, flags, finClient, now)
+	return seen, entry.relay, true
+}
+
+// kept reports whether a flow of the family is going on, to a relay, that redirects does not redirect: a flow of proto to port of addr.
+func (t *flowTable) kept(ipv6 bool, redirects func(proto uint8, addr netip.Addr, port uint16) bool, now time.Time) bool {
+	t.mut.Lock()
+	defer t.mut.Unlock()
+
+	for k, entry := range t.flows {
+		addr := netip.AddrFrom16(k.addr)
+		if addr.Is4In6() == ipv6 || entry.relay == 0 || !now.Before(entry.expires) {
+			continue
+		}
+		if !redirects(k.proto, addr.Unmap(), entry.port) {
+			return true
+		}
+	}
+	return false
+}
+
+// forgetRelays drops the flows of proto of the family whose relay is not one of those keep reports: their socket is gone.
+func (t *flowTable) forgetRelays(ipv6 bool, proto uint8, keep func(relay uint16) bool) {
+	t.mut.Lock()
+	defer t.mut.Unlock()
+
+	for k, entry := range t.flows {
+		if k.proto == proto && !netip.AddrFrom16(k.addr).Is4In6() == ipv6 && entry.relay != 0 && !keep(entry.relay) {
+			t.drop(k)
+		}
+	}
 }
 
 // answer returns where a packet belongs that a relay sends back to port of addr, the port the relay saw the flow come from: the port the client asked for when it opened the flow, and the port it sends from. It keeps the flow alive. flags are the flags of a TCP packet.

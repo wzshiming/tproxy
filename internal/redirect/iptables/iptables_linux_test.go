@@ -2,6 +2,7 @@ package iptables
 
 import (
 	"errors"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -13,18 +14,136 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
+// testRules returns the rules that redirect the TCP traffic to tcp, the UDP traffic to udp and the DNS queries, whatever server they are sent to, to dns, a port of 0 redirecting nothing, and that let the UDP traffic to the ports of passed through, in the order the backends get them.
+func testRules(tcp, udp, dns int, passed ...int) spec.Rules {
+	var rules spec.Rules
+	if dns != 0 {
+		rules = append(rules, spec.Rule{Network: spec.UDP, Ports: []spec.PortRange{{First: 53, Last: 53}}, To: dns})
+	}
+	for _, port := range passed {
+		rules = append(rules, spec.Rule{Network: spec.UDP, Ports: []spec.PortRange{{First: uint16(port), Last: uint16(port)}}})
+	}
+	if tcp != 0 {
+		rules = append(rules, spec.Rule{Network: spec.TCP, To: tcp})
+	}
+	if udp != 0 {
+		rules = append(rules, spec.Rule{Network: spec.UDP, To: udp})
+	}
+	return rules.Trim()
+}
+
+// bypassed returns rules with the rules that let the traffic of both networks to the addresses of the machine and to cidrs through, after the rule of the DNS queries and before the others.
+func bypassed(cidrs []string, rules spec.Rules) spec.Rules {
+	var dsts []netip.Prefix
+	for _, cidr := range cidrs {
+		dsts = append(dsts, netip.MustParsePrefix(cidr))
+	}
+	at := 0
+	for at < len(rules) && rules[at].To != 0 && rules[at].Single() == 53 {
+		at++
+	}
+	var pass spec.Rules
+	for _, network := range spec.Networks {
+		pass = append(pass, spec.Rule{Network: network, Destinations: dsts, Local: true})
+	}
+	return slices.Concat(rules[:at], pass, rules[at:]).Trim()
+}
+
+// TestMatchRules checks the iptables rules of the rules of every kind: a rule for every range of ports and every destination, which lets the traffic through or redirects it, and only the packet that opens a connection for TCP.
+func TestMatchRules(t *testing.T) {
+	ranges := []spec.PortRange{{First: 80, Last: 80}, {First: 8000, Last: 8999}}
+	dsts := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.0.2.1/32")}
+	for _, test := range []struct {
+		rule  spec.Rule
+		set   string
+		local bool
+		want  [][]string
+	}{
+		{spec.Rule{Network: spec.TCP, To: 1080}, "", true, [][]string{{"-p", "tcp", "--syn", "-j", "REDIRECT", "--to-ports", "1080"}}},
+		{spec.Rule{Network: spec.UDP, To: 1081}, "", true, [][]string{{"-p", "udp", "-j", "REDIRECT", "--to-ports", "1081"}}},
+		{spec.Rule{Network: spec.TCP, Ports: ranges, To: 1080}, "", true, [][]string{
+			{"-p", "tcp", "--dport", "80", "--syn", "-j", "REDIRECT", "--to-ports", "1080"},
+			{"-p", "tcp", "--dport", "8000:8999", "--syn", "-j", "REDIRECT", "--to-ports", "1080"},
+		}},
+		{spec.Rule{Network: spec.TCP, Ports: ranges}, "", true, [][]string{
+			{"-p", "tcp", "--dport", "80", "-j", "RETURN"},
+			{"-p", "tcp", "--dport", "8000:8999", "-j", "RETURN"},
+		}},
+		{spec.Rule{Network: spec.UDP}, "", true, [][]string{{"-p", "udp", "-j", "RETURN"}}},
+		{spec.Rule{Network: spec.UDP, Ports: ranges[:1], Destinations: dsts, Local: true}, "", true, [][]string{
+			{"-p", "udp", "-d", "10.0.0.0/8", "--dport", "80", "-j", "RETURN"},
+			{"-p", "udp", "-d", "192.0.2.1/32", "--dport", "80", "-j", "RETURN"},
+			{"-p", "udp", "-m", "addrtype", "--dst-type", "LOCAL", "--dport", "80", "-j", "RETURN"},
+		}},
+		{spec.Rule{Network: spec.TCP, Destinations: dsts, Local: true, To: 1080}, "TPROXY_DST0", true, [][]string{
+			{"-p", "tcp", "-m", "set", "--match-set", "TPROXY_DST0", "dst", "--syn", "-j", "REDIRECT", "--to-ports", "1080"},
+			{"-p", "tcp", "-m", "addrtype", "--dst-type", "LOCAL", "--syn", "-j", "REDIRECT", "--to-ports", "1080"},
+		}},
+		// Without the match of the addresses of the machine the rule matches its other destinations alone, and nothing without them.
+		{spec.Rule{Network: spec.TCP, Destinations: dsts[:1], Local: true}, "", false, [][]string{{"-p", "tcp", "-d", "10.0.0.0/8", "-j", "RETURN"}}},
+		{spec.Rule{Network: spec.TCP, Local: true}, "", false, nil},
+	} {
+		if got := matchRules(test.rule, destinationMatches(test.rule, test.set, test.local)); !slices.EqualFunc(got, test.want, slices.Equal) {
+			t.Errorf("the rules of %v are %q, want %q", test.rule, got, test.want)
+		}
+	}
+}
+
+// TestRulesOrder checks that the chain lets the traffic of the proxy through and then evaluates the rules in their order, and that the rules of the same destinations share a set.
+func TestRulesOrder(t *testing.T) {
+	bypass := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.168.0.0/16")}
+	rules := spec.Rules{
+		{Network: spec.TCP, Ports: []spec.PortRange{{First: 853, Last: 853}}, To: 1853},
+		{Network: spec.UDP, Ports: []spec.PortRange{{First: 53, Last: 53}}, To: 1053},
+		{Network: spec.TCP, Destinations: bypass, Local: true},
+		{Network: spec.UDP, Destinations: bypass, Local: true},
+		{Network: spec.TCP, Ports: []spec.PortRange{{First: 22, Last: 22}}},
+		{Network: spec.TCP, Destinations: bypass[:1], To: 1081},
+		{Network: spec.TCP, To: 1080},
+	}
+	names, sets := planSets(ipv4, rules)
+	if want := map[int]string{2: "TPROXY_DST0", 3: "TPROXY_DST0"}; !maps.Equal(names, want) {
+		t.Errorf("the sets of the rules are %v, want %v", names, want)
+	}
+	if want := map[string][]netip.Prefix{"TPROXY_DST0": bypass}; !maps.EqualFunc(sets, want, slices.Equal) {
+		t.Errorf("the sets are %v, want %v", sets, want)
+	}
+	var got []string
+	for _, args := range chainRules(mark.Mark{}, rules, names, true) {
+		got = append(got, strings.Join(args, " "))
+	}
+	want := []string{
+		"-m mark --mark 0x2e -j RETURN",
+		"-p tcp --dport 853 --syn -j REDIRECT --to-ports 1853",
+		"-p udp --dport 53 -j REDIRECT --to-ports 1053",
+		"-p tcp -m set --match-set TPROXY_DST0 dst -j RETURN",
+		"-p tcp -m addrtype --dst-type LOCAL -j RETURN",
+		"-p udp -m set --match-set TPROXY_DST0 dst -j RETURN",
+		"-p udp -m addrtype --dst-type LOCAL -j RETURN",
+		"-p tcp --dport 22 -j RETURN",
+		"-p tcp -d 10.0.0.0/8 --syn -j REDIRECT --to-ports 1081",
+		"-p tcp --syn -j REDIRECT --to-ports 1080",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("the chain is\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if jumps := jumpRules(rules); !slices.EqualFunc(jumps, [][]string{jumpTCP, jumpUDP}, slices.Equal) {
+		t.Errorf("the jumps are %q, want those of TCP and UDP", jumps)
+	}
+	if jumps := jumpRules(rules[:1]); !slices.EqualFunc(jumps, [][]string{jumpTCP}, slices.Equal) {
+		t.Errorf("the jumps of TCP alone are %q, want that of TCP", jumps)
+	}
+}
+
 func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 	iptablesLog, ipsetLog, restoreLog := installFakeNetfilter(t)
-	rules := &Redirector{
-		f:           ipv4,
-		bypassCidrs: []string{"10.0.0.0/8", "8.8.8.8/32", "2001:db8::/32"},
-		ipset:       true,
-	}
+	rules := &Redirector{f: ipv4, ipset: true}
 
-	if err := rules.Redirect(spec.Ports{TCP: 1080, DNS: 1053}); err != nil {
+	if err := rules.Redirect(bypassed([]string{"10.0.0.0/8", "8.8.8.8/32"}, testRules(1080, 0, 1053))); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	if err := rules.Close(); err != nil {
@@ -38,39 +157,39 @@ func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 	for _, want := range []string{
 		"-t nat -A TPROXY_OUTPUT -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
 		"-t nat -A TPROXY_OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 1053 -m comment --comment tproxy",
-		"-t nat -A TPROXY_OUTPUT -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
-		"-t nat -A TPROXY_OUTPUT -m set --match-set TPROXY_BYPASS dst -j RETURN -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -p tcp -m set --match-set TPROXY_DST0 dst -j RETURN -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -p tcp -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
 		"-t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
 		"-t nat -A OUTPUT -p tcp -j TPROXY_OUTPUT -m comment --comment tproxy",
-		"-t nat -A OUTPUT -p udp --dport 53 -j TPROXY_OUTPUT -m comment --comment tproxy",
+		"-t nat -A OUTPUT -p udp -j TPROXY_OUTPUT -m comment --comment tproxy",
 	} {
 		if !strings.Contains(iptables, want) {
 			t.Errorf("iptables log is missing %q:\n%s", want, iptables)
 		}
 	}
 
-	// The mark of the proxy is the only exception that is not a network, no single server is left out of the redirection.
+	// The UDP traffic past the DNS queries is never redirected, the rules that let it through are left out.
 	if got := strings.Count(iptables, "-j RETURN"); got != 3 {
 		t.Errorf("the chain has %d exceptions, want 3:\n%s", got, iptables)
 	}
 	// The rules are evaluated in order: the traffic of the proxy is let through first, then the DNS queries are captured, whatever server they are sent to, and the exceptions of the addresses come before the rest.
 	if !(strings.Index(iptables, "--mark 0x2e") < strings.Index(iptables, "--dport 53 -j REDIRECT") &&
-		strings.Index(iptables, "--dport 53 -j REDIRECT") < strings.Index(iptables, "--dst-type LOCAL") &&
-		strings.Index(iptables, "--dst-type LOCAL") < strings.Index(iptables, "--match-set") &&
-		strings.Index(iptables, "--match-set") < strings.Index(iptables, "--syn -j REDIRECT")) {
+		strings.Index(iptables, "--dport 53 -j REDIRECT") < strings.Index(iptables, "--match-set") &&
+		strings.Index(iptables, "--match-set") < strings.Index(iptables, "--dst-type LOCAL") &&
+		strings.Index(iptables, "--dst-type LOCAL") < strings.Index(iptables, "--syn -j REDIRECT")) {
 		t.Errorf("the rules are out of order:\n%s", iptables)
 	}
 
 	ipset := readTestLog(t, ipsetLog)
-	if !strings.Contains(ipset, "restore") || !strings.Contains(ipset, "destroy TPROXY_BYPASS") {
+	if !strings.Contains(ipset, "restore") || !strings.Contains(ipset, "destroy TPROXY_BYPASS") || !strings.Contains(ipset, "destroy TPROXY_DST0") {
 		t.Fatalf("unexpected ipset lifecycle:\n%s", ipset)
 	}
 	restore := readTestLog(t, restoreLog)
 	for _, want := range []string{
-		"create TPROXY_BYPASS hash:net family inet hashsize 1024 maxelem 65536 -exist",
-		"flush TPROXY_BYPASS",
-		"add TPROXY_BYPASS 10.0.0.0/8 -exist",
-		"add TPROXY_BYPASS 8.8.8.8/32 -exist",
+		"create TPROXY_DST0 hash:net family inet hashsize 1024 maxelem 65536 -exist",
+		"flush TPROXY_DST0",
+		"add TPROXY_DST0 10.0.0.0/8 -exist",
+		"add TPROXY_DST0 8.8.8.8/32 -exist",
 	} {
 		if !strings.Contains(restore, want) {
 			t.Errorf("ipset restore is missing %q:\n%s", want, restore)
@@ -83,20 +202,19 @@ func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 
 func TestIPTablesRulesWithoutIPSet(t *testing.T) {
 	iptablesLog, _, _ := installFakeNetfilter(t)
-	rules := &Redirector{
-		f:           ipv4,
-		bypassCidrs: []string{"10.0.0.0/8", "2001:db8::/32"},
-	}
-	if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+	rules := &Redirector{f: ipv4}
+	if err := rules.Redirect(bypassed([]string{"10.0.0.0/8", "192.168.0.0/16"}, testRules(1080, 0, 0))); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 
 	iptables := readTestLog(t, iptablesLog)
-	if !strings.Contains(iptables, "-t nat -A TPROXY_OUTPUT -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy") {
-		t.Fatalf("the IPv4 bypass rule is missing:\n%s", iptables)
-	}
-	if strings.Contains(iptables, "2001:db8") {
-		t.Fatalf("the IPv4 rules contain an IPv6 network:\n%s", iptables)
+	for _, want := range []string{
+		"-t nat -A TPROXY_OUTPUT -p tcp -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -p tcp -d 192.168.0.0/16 -j RETURN -m comment --comment tproxy",
+	} {
+		if !strings.Contains(iptables, want) {
+			t.Errorf("iptables log is missing %q:\n%s", want, iptables)
+		}
 	}
 	if strings.Contains(iptables, "-A OUTPUT -p udp") || strings.Contains(iptables, "--to-ports 0") {
 		t.Fatalf("the TCP-only rules redirect UDP:\n%s", iptables)
@@ -112,18 +230,15 @@ func TestIPTablesFallsBackWithoutIPSetSupport(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			iptablesLog, ipsetLog, _ := installFakeNetfilter(t)
 			t.Setenv(env[0], env[1])
-			rules := &Redirector{
-				f:           ipv4,
-				bypassCidrs: []string{"10.0.0.0/8", "2001:db8::/32"},
-				ipset:       true,
-			}
-			if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+			rules := &Redirector{f: ipv4, ipset: true}
+			if err := rules.Redirect(bypassed([]string{"10.0.0.0/8", "192.168.0.0/16"}, testRules(1080, 0, 0))); err != nil {
 				t.Fatalf("Redirect: %v", err)
 			}
 
 			iptables := readTestLog(t, iptablesLog)
 			for _, want := range []string{
-				"-t nat -A TPROXY_OUTPUT -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy",
+				"-t nat -A TPROXY_OUTPUT -p tcp -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy",
+				"-t nat -A TPROXY_OUTPUT -p tcp -d 192.168.0.0/16 -j RETURN -m comment --comment tproxy",
 				"-t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
 			} {
 				if !strings.Contains(iptables, want) {
@@ -134,7 +249,7 @@ func TestIPTablesFallsBackWithoutIPSetSupport(t *testing.T) {
 				t.Errorf("the rules went in with %d batches, want 1:\n%s", got, iptables)
 			}
 			// The set that could not be used is not left behind.
-			if ipset := readTestLog(t, ipsetLog); !strings.HasSuffix(strings.TrimSpace(ipset), "destroy TPROXY_BYPASS") {
+			if ipset := readTestLog(t, ipsetLog); !strings.HasSuffix(strings.TrimSpace(ipset), "destroy TPROXY_DST0") {
 				t.Errorf("the unused set was not destroyed:\n%s", ipset)
 			}
 		})
@@ -145,13 +260,16 @@ func TestIPTablesFallsBackWithoutIPSetSupport(t *testing.T) {
 func TestIPTablesWithoutAddrType(t *testing.T) {
 	iptablesLog, _, _ := installFakeNetfilter(t)
 	t.Setenv("TPROXY_IPTABLES_REFUSE", "addrtype")
-	rules := &Redirector{f: ipv4, bypassCidrs: []string{"10.0.0.0/8"}}
-	if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+	rules := &Redirector{f: ipv4}
+	if err := rules.Redirect(bypassed([]string{"10.0.0.0/8"}, testRules(1080, 0, 0))); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	iptables := readTestLog(t, iptablesLog)
 	if !strings.Contains(iptables, "-t nat -A OUTPUT -p tcp -j TPROXY_OUTPUT") {
 		t.Fatalf("the chain was not hooked into OUTPUT:\n%s", iptables)
+	}
+	if !strings.Contains(iptables, "-t nat -A TPROXY_OUTPUT -p tcp -d 10.0.0.0/8 -j RETURN") {
+		t.Fatalf("the other destinations of the rule were left out:\n%s", iptables)
 	}
 	// The batch is refused for the rule of the addresses of the machine, and taken without it.
 	if attempts, taken := strings.Count(iptables, "restore -w --noflush"), strings.Count(iptables, "restored"); attempts != 2 || taken != 1 {
@@ -163,8 +281,8 @@ func TestIPTablesWithoutAddrType(t *testing.T) {
 func TestIPTablesInstallsAtOnce(t *testing.T) {
 	iptablesLog, _, _ := installFakeNetfilter(t)
 	useFakeKernel(t, map[flowTuple]flowTuple{})
-	rules := &Redirector{f: ipv4, bypassCidrs: []string{"10.0.0.0/8"}, bypassPorts: []int{5353}, ipset: true}
-	if err := rules.Redirect(spec.Ports{TCP: 1080, UDP: 1081}); err != nil {
+	rules := &Redirector{f: ipv4, ipset: true}
+	if err := rules.Redirect(bypassed([]string{"10.0.0.0/8", "192.168.0.0/16"}, testRules(1080, 1081, 0, 5353))); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	iptables := readTestLog(t, iptablesLog)
@@ -176,8 +294,10 @@ func TestIPTablesInstallsAtOnce(t *testing.T) {
 	want := []string{
 		"-w -t nat -N TPROXY_OUTPUT",
 		"-w -t nat -A TPROXY_OUTPUT -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
-		"-w -t nat -A TPROXY_OUTPUT -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
-		"-w -t nat -A TPROXY_OUTPUT -m set --match-set TPROXY_BYPASS dst -j RETURN -m comment --comment tproxy",
+		"-w -t nat -A TPROXY_OUTPUT -p tcp -m set --match-set TPROXY_DST0 dst -j RETURN -m comment --comment tproxy",
+		"-w -t nat -A TPROXY_OUTPUT -p tcp -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
+		"-w -t nat -A TPROXY_OUTPUT -p udp -m set --match-set TPROXY_DST0 dst -j RETURN -m comment --comment tproxy",
+		"-w -t nat -A TPROXY_OUTPUT -p udp -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
 		"-w -t nat -A TPROXY_OUTPUT -p udp --dport 5353 -j RETURN -m comment --comment tproxy",
 		"-w -t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
 		"-w -t nat -A TPROXY_OUTPUT -p udp -j REDIRECT --to-ports 1081 -m comment --comment tproxy",
@@ -189,7 +309,7 @@ func TestIPTablesInstallsAtOnce(t *testing.T) {
 		t.Fatalf("the batch is\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 	// Nothing went in one rule at a time.
-	if strings.Count(iptables, "-A TPROXY_OUTPUT") != 6 || strings.Count(iptables, "-N TPROXY_OUTPUT") != 1 {
+	if strings.Count(iptables, "-A TPROXY_OUTPUT") != 8 || strings.Count(iptables, "-N TPROXY_OUTPUT") != 1 {
 		t.Fatalf("rules went in outside the batch:\n%s", iptables)
 	}
 }
@@ -208,8 +328,8 @@ func TestIPTablesWithoutRestore(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			iptablesLog, ipsetLog, _ := installFakeNetfilter(t)
 			t.Setenv("TPROXY_IPTABLES_RESTORE_BROKEN", test.env)
-			rules := &Redirector{f: test.f, bypassCidrs: []string{"10.0.0.0/8"}, ipset: true}
-			if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+			rules := &Redirector{f: test.f, ipset: true}
+			if err := rules.Redirect(bypassed([]string{"10.0.0.0/8", "192.168.0.0/16"}, testRules(1080, 0, 0))); err != nil {
 				t.Fatalf("Redirect: %v", err)
 			}
 			iptables := readTestLog(t, iptablesLog)
@@ -218,8 +338,8 @@ func TestIPTablesWithoutRestore(t *testing.T) {
 			}
 			for _, want := range []string{
 				"-w -t nat -N TPROXY_OUTPUT",
-				"-w -t nat -A TPROXY_OUTPUT -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
-				"-w -t nat -A TPROXY_OUTPUT -m set --match-set TPROXY_BYPASS dst -j RETURN -m comment --comment tproxy",
+				"-w -t nat -A TPROXY_OUTPUT -p tcp -m set --match-set TPROXY_DST0 dst -j RETURN -m comment --comment tproxy",
+				"-w -t nat -A TPROXY_OUTPUT -p tcp -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
 				"-w -t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
 				"-w -t nat -A OUTPUT -p tcp -j TPROXY_OUTPUT -m comment --comment tproxy",
 			} {
@@ -228,8 +348,41 @@ func TestIPTablesWithoutRestore(t *testing.T) {
 				}
 			}
 			// The set of the batches is filled again for the rules that go in one after the other.
-			if ipset := readTestLog(t, ipsetLog); strings.HasSuffix(strings.TrimSpace(ipset), "destroy TPROXY_BYPASS") {
+			if ipset := readTestLog(t, ipsetLog); !strings.HasSuffix(strings.TrimSpace(ipset), "restore") {
 				t.Errorf("the set the rules use was destroyed:\n%s", ipset)
+			}
+		})
+	}
+}
+
+// TestIPTablesEachWithoutMatches checks that the rules that go in one after the other do without the matches the kernel refuses: a rule for every destination stands in for a set, and a rule matches its other destinations alone without the match of the addresses of the machine.
+func TestIPTablesEachWithoutMatches(t *testing.T) {
+	iptablesLog, _, _ := installFakeNetfilter(t)
+	t.Setenv("TPROXY_IPTABLES_RESTORE_BROKEN", "1")
+	for _, refused := range []string{"--match-set", "addrtype"} {
+		t.Run(refused, func(t *testing.T) {
+			t.Setenv("TPROXY_IPTABLES_REFUSE", refused)
+			rules := &Redirector{f: ipv4, ipset: true}
+			if err := rules.Redirect(bypassed([]string{"10.0.0.0/8", "192.168.0.0/16"}, testRules(1080, 0, 0))); err != nil {
+				t.Fatalf("Redirect: %v", err)
+			}
+			iptables := readTestLog(t, iptablesLog)
+			want := []string{"-w -t nat -A TPROXY_OUTPUT -p tcp -m set --match-set TPROXY_DST0 dst -j RETURN -m comment --comment tproxy"}
+			if refused == "--match-set" {
+				want = []string{
+					"-w -t nat -A TPROXY_OUTPUT -p tcp -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy",
+					"-w -t nat -A TPROXY_OUTPUT -p tcp -d 192.168.0.0/16 -j RETURN -m comment --comment tproxy",
+					"-w -t nat -A TPROXY_OUTPUT -p tcp -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
+				}
+			}
+			want = append(want, "-w -t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy")
+			for _, w := range want {
+				if !strings.Contains(iptables, w) {
+					t.Errorf("iptables log is missing %q:\n%s", w, iptables)
+				}
+			}
+			if err := os.Truncate(iptablesLog, 0); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
@@ -271,8 +424,8 @@ func TestIPTablesUDP(t *testing.T) {
 
 	t.Run("next to the other relays", func(t *testing.T) {
 		iptablesLog, _, _ := installFakeNetfilter(t)
-		rules := &Redirector{f: ipv4, bypassCidrs: []string{"10.0.0.0/8"}, bypassPorts: []int{67, 5353}}
-		if err := rules.Redirect(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}); err != nil {
+		rules := &Redirector{f: ipv4}
+		if err := rules.Redirect(bypassed([]string{"10.0.0.0/8"}, testRules(1080, 1081, 1053, 67, 5353))); err != nil {
 			t.Fatalf("Redirect: %v", err)
 		}
 
@@ -280,8 +433,10 @@ func TestIPTablesUDP(t *testing.T) {
 		order := []string{
 			"-t nat -A TPROXY_OUTPUT -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
 			"-t nat -A TPROXY_OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 1053 -m comment --comment tproxy",
-			"-t nat -A TPROXY_OUTPUT -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
-			"-t nat -A TPROXY_OUTPUT -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p tcp -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p tcp -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p udp -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p udp -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
 			"-t nat -A TPROXY_OUTPUT -p udp --dport 67 -j RETURN -m comment --comment tproxy",
 			"-t nat -A TPROXY_OUTPUT -p udp --dport 5353 -j RETURN -m comment --comment tproxy",
 			"-t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
@@ -321,8 +476,8 @@ func TestIPTablesUDP(t *testing.T) {
 
 	t.Run("on their own", func(t *testing.T) {
 		iptablesLog, _, _ := installFakeNetfilter(t)
-		rules := &Redirector{f: ipv4, bypassCidrs: []string{"10.0.0.0/8"}, bypassPorts: []int{67}}
-		if err := rules.Redirect(spec.Ports{UDP: 1081}); err != nil {
+		rules := &Redirector{f: ipv4}
+		if err := rules.Redirect(bypassed([]string{"10.0.0.0/8"}, testRules(0, 1081, 0, 67))); err != nil {
 			t.Fatalf("Redirect: %v", err)
 		}
 		defer rules.Close()
@@ -345,8 +500,8 @@ func TestIPTablesUDP(t *testing.T) {
 
 	t.Run("the bypassed ports without the relay", func(t *testing.T) {
 		iptablesLog, _, _ := installFakeNetfilter(t)
-		rules := &Redirector{f: ipv4, bypassPorts: []int{67}}
-		if err := rules.Redirect(spec.Ports{TCP: 1080, DNS: 1053}); err != nil {
+		rules := &Redirector{f: ipv4}
+		if err := rules.Redirect(testRules(1080, 0, 1053, 67)); err != nil {
 			t.Fatalf("Redirect: %v", err)
 		}
 		// Only the queries are redirected, no other datagram enters the chain.
@@ -373,7 +528,7 @@ func TestIPTablesUDPUnsupported(t *testing.T) {
 			useOpenFlows(t, kernel)
 			rules := &Redirector{f: ipv4}
 
-			err := rules.Redirect(spec.Ports{TCP: 1080, UDP: 1081})
+			err := rules.Redirect(testRules(1080, 1081, 0))
 			if !errors.Is(err, errors.ErrUnsupported) {
 				t.Fatalf("Redirect returned %v, want an error that wraps errors.ErrUnsupported", err)
 			}
@@ -386,7 +541,7 @@ func TestIPTablesUDPUnsupported(t *testing.T) {
 			}
 
 			// The connections can still be redirected.
-			if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+			if err := rules.Redirect(testRules(1080, 0, 0)); err != nil {
 				t.Fatalf("Redirect without UDP: %v", err)
 			}
 		})
@@ -411,7 +566,7 @@ func TestIPTablesPacketFlow(t *testing.T) {
 	if _, _, err := rules.PacketFlow(local, udpAddr("192.168.1.5:40000")); err == nil {
 		t.Fatal("a datagram was placed before the UDP traffic was redirected")
 	}
-	if err := rules.Redirect(spec.Ports{UDP: int(relay.Port())}); err != nil {
+	if err := rules.Redirect(testRules(0, int(relay.Port()), 0)); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 
@@ -484,7 +639,7 @@ func TestIPTablesForgetsFlows(t *testing.T) {
 
 	// The relay of the datagrams is the same again, its flows go on.
 	rules := &Redirector{f: ipv4}
-	if err := rules.Redirect(spec.Ports{TCP: 1080, UDP: 1081}); err != nil {
+	if err := rules.Redirect(testRules(1080, 1081, 0)); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	if got := forgotten(); !slices.Equal(got, []flowTuple{toDNS}) {
@@ -603,6 +758,8 @@ func installFakeNetfilter(t *testing.T) (iptablesLog, ipsetLog, restoreLog strin
 	ipsetScript := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$*\" >> \"$TPROXY_IPSET_LOG\"\n" +
 		"if [ \"$1\" = \"restore\" ]; then cat >> \"$TPROXY_IPSET_RESTORE_LOG\"; fi\n" +
+		// The sets that were ever created are listed, whether they were taken or not.
+		"if [ \"$1\" = \"list\" ] && [ -f \"$TPROXY_IPSET_RESTORE_LOG\" ]; then sed -n 's/^create \\([^ ]*\\) .*/\\1/p' \"$TPROXY_IPSET_RESTORE_LOG\" | sort -u; fi\n" +
 		"if [ -n \"$TPROXY_IPSET_BROKEN\" ] && [ \"$1\" = \"restore\" ]; then exit 1; fi\n"
 	for name, script := range map[string]string{
 		"iptables":         iptablesScript,
@@ -682,14 +839,9 @@ func installFakeIP6Tables(t *testing.T) string {
 func TestIPTablesIPv6(t *testing.T) {
 	iptablesLog, _, restoreLog := installFakeNetfilter(t)
 	ip6tablesLog := installFakeIP6Tables(t)
-	rules := &Redirector{
-		bypassCidrs: []string{"10.0.0.0/8", "2001:db8::/32"},
-		bypassPorts: []int{5353},
-		ipset:       true,
-		f:           ipv6Family,
-	}
+	rules := &Redirector{ipset: true, f: ipv6Family}
 	useFakeKernel(t, map[flowTuple]flowTuple{})
-	if err := rules.Redirect(spec.Ports{TCP: 1080, UDP: 1081}); err != nil {
+	if err := rules.Redirect(bypassed([]string{"2001:db8::/32", "fd00::/8"}, testRules(1080, 1081, 0, 5353))); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	if err := rules.Close(); err != nil {
@@ -699,8 +851,8 @@ func TestIPTablesIPv6(t *testing.T) {
 	ip6tables := readTestLog(t, ip6tablesLog)
 	for _, want := range []string{
 		"-w -t nat -N TPROXY_OUTPUT",
-		"-t nat -A TPROXY_OUTPUT -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
-		"-t nat -A TPROXY_OUTPUT -m set --match-set TPROXY_BYPASS6 dst -j RETURN -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -p tcp -m addrtype --dst-type LOCAL -j RETURN -m comment --comment tproxy",
+		"-t nat -A TPROXY_OUTPUT -p tcp -m set --match-set TPROXY6_DST0 dst -j RETURN -m comment --comment tproxy",
 		"-t nat -A TPROXY_OUTPUT -m mark --mark 0x2e -j RETURN -m comment --comment tproxy",
 		"-t nat -A TPROXY_OUTPUT -p udp --dport 5353 -j RETURN -m comment --comment tproxy",
 		"-t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
@@ -718,15 +870,16 @@ func TestIPTablesIPv6(t *testing.T) {
 	}
 	restore := readTestLog(t, restoreLog)
 	for _, want := range []string{
-		"create TPROXY_BYPASS6 hash:net family inet6 hashsize 1024 maxelem 65536 -exist",
-		"add TPROXY_BYPASS6 2001:db8::/32 -exist",
+		"create TPROXY6_DST0 hash:net family inet6 hashsize 1024 maxelem 65536 -exist",
+		"add TPROXY6_DST0 2001:db8::/32 -exist",
+		"add TPROXY6_DST0 fd00::/8 -exist",
 	} {
 		if !strings.Contains(restore, want) {
 			t.Errorf("ipset restore is missing %q:\n%s", want, restore)
 		}
 	}
-	if strings.Contains(restore, "10.0.0.0/8") || strings.Contains(restore, "TPROXY_BYPASS ") {
-		t.Errorf("the IPv4 set or network was restored:\n%s", restore)
+	if strings.Contains(restore, "TPROXY_DST") {
+		t.Errorf("the IPv4 set was restored:\n%s", restore)
 	}
 }
 
@@ -734,12 +887,12 @@ func TestIPTablesIPv6(t *testing.T) {
 func TestIPTablesIPv6WithoutIPSet(t *testing.T) {
 	iptablesLog, _, _ := installFakeNetfilter(t)
 	ip6tablesLog := installFakeIP6Tables(t)
-	rules := &Redirector{bypassCidrs: []string{"10.0.0.0/8", "2001:db8::/32"}, f: ipv6Family}
-	if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+	rules := &Redirector{f: ipv6Family}
+	if err := rules.Redirect(bypassed([]string{"2001:db8::/32", "fd00::/8"}, testRules(1080, 0, 0))); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	ip6tables := readTestLog(t, ip6tablesLog)
-	if !strings.Contains(ip6tables, "-t nat -A TPROXY_OUTPUT -d 2001:db8::/32 -j RETURN") || strings.Contains(ip6tables, "10.0.0.0/8") {
+	if !strings.Contains(ip6tables, "-t nat -A TPROXY_OUTPUT -p tcp -d 2001:db8::/32 -j RETURN") || !strings.Contains(ip6tables, "-t nat -A TPROXY_OUTPUT -p tcp -d fd00::/8 -j RETURN") {
 		t.Errorf("unexpected IPv6 exceptions:\n%s", ip6tables)
 	}
 	if iptables := readTestLog(t, iptablesLog); iptables != "" {
@@ -752,7 +905,7 @@ func TestIPTablesFamiliesApart(t *testing.T) {
 	installFakeNetfilter(t)
 	ip6tablesLog := installFakeIP6Tables(t)
 	rules := &Redirector{f: ipv4}
-	if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+	if err := rules.Redirect(testRules(1080, 0, 0)); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	if err := rules.Close(); err != nil {
@@ -787,10 +940,10 @@ func TestNewIPv6WithoutIP6Tables(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", dir)
-	if _, err := New(spec.IPv4, nil, nil); err != nil {
+	if _, err := New(spec.IPv4, mark.Mark{}); err != nil {
 		t.Fatalf("New(IPv4) = %v", err)
 	}
-	if _, err := New(spec.IPv6, nil, nil); !errors.Is(err, errors.ErrUnsupported) {
+	if _, err := New(spec.IPv6, mark.Mark{}); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("New(IPv6) = %v, want an error that wraps errors.ErrUnsupported", err)
 	}
 }
@@ -805,7 +958,7 @@ func TestIPTablesIPv6PacketFlow(t *testing.T) {
 		udpTuple("[::1]:1081", "[::1]:50000"):         udpTuple("[::1]:50000", "[::1]:1081"),
 	})
 	rules := &Redirector{f: ipv6Family}
-	if err := rules.Redirect(spec.Ports{UDP: int(relay.Port())}); err != nil {
+	if err := rules.Redirect(testRules(0, int(relay.Port()), 0)); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	defer rules.Close()
@@ -836,7 +989,7 @@ func TestIPTablesRemovesLegacyChain(t *testing.T) {
 	}
 
 	rules := &Redirector{f: ipv4, ipset: true}
-	if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+	if err := rules.Redirect(testRules(1080, 0, 0)); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	iptables := readTestLog(t, iptablesLog)
@@ -869,7 +1022,7 @@ func TestIPTablesLeavesForeignLegacyChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	rules := &Redirector{f: ipv4}
-	if err := rules.Redirect(spec.Ports{TCP: 1080}); err != nil {
+	if err := rules.Redirect(testRules(1080, 0, 0)); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	if err := rules.Close(); err != nil {
@@ -881,5 +1034,11 @@ func TestIPTablesLeavesForeignLegacyChain(t *testing.T) {
 	}
 	if _, err := os.Stat(chain); err != nil {
 		t.Fatalf("the chain of the system is gone: %v", err)
+	}
+}
+
+func TestMarkRule(t *testing.T) {
+	if got, want := strings.Join(markRule(mark.Mark{Value: 0x1234}), " "), "-m mark --mark 0x1234 -j RETURN"; got != want {
+		t.Fatalf("markRule = %q, want %q", got, want)
 	}
 }

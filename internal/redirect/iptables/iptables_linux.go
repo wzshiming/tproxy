@@ -3,8 +3,9 @@ package iptables
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os/exec"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,13 +20,13 @@ import (
 //
 // The nat table only sees the packet that opens a flow, the rest of the flow follows what the connection tracking of the kernel remembers of it. What the machine answers to a flow another machine opened never reaches the rules and stays the way it is, and so does a connection that is older than the rules. A UDP flow that is older is left alone when the kernel was tracking it by then, which a machine with a firewall does, and is redirected from its next datagram on otherwise: nothing tells the first datagram of a flow from the others.
 type Redirector struct {
-	mut         sync.Mutex
-	bypassCidrs []string
-	bypassPorts []int
-	// ipset keeps the bypassed networks in a single rule, it is optional because the ipset command is not installed everywhere.
+	mut sync.Mutex
+	// ipset keeps the destinations of a rule in a single rule, it is optional because the ipset command is not installed everywhere.
 	ipset bool
 	// f is the family whose traffic is redirected, its rules are installed by its own command.
 	f *family
+	// mark is the mark of the traffic of the proxy, which the rules let out.
+	mark mark.Mark
 
 	// flows tells where the datagrams that were redirected to the UDP relay were meant to go, it is opened with the first rules that redirect them.
 	flows atomic.Pointer[conntrack]
@@ -34,7 +35,7 @@ type Redirector struct {
 }
 
 // New returns the redirector of the traffic of a family, it needs iptables for the IPv4 traffic and ip6tables for the IPv6 traffic, and uses ipset when installed. Without ip6tables the error wraps errors.ErrUnsupported.
-func New(family spec.Family, bypassRoutes []string, bypassPorts []int) (*Redirector, error) {
+func New(family spec.Family, m mark.Mark) (*Redirector, error) {
 	f := ipv4
 	if family == spec.IPv6 {
 		f = ipv6Family
@@ -46,180 +47,132 @@ func New(family spec.Family, bypassRoutes []string, bypassPorts []int) (*Redirec
 		return nil, fmt.Errorf("%s is required to redirect the %s traffic: %w", f.command, family, err)
 	}
 	_, err := exec.LookPath("ipset")
-	return &Redirector{bypassCidrs: bypassRoutes, bypassPorts: bypassPorts, ipset: err == nil, f: f}, nil
+	return &Redirector{ipset: err == nil, f: f, mark: m}, nil
 }
 
 // Redirect installs the rules that send the traffic of the machine to the proxy.
-func (r *Redirector) Redirect(ports spec.Ports) error {
+func (r *Redirector) Redirect(rules spec.Rules) error {
 	r.mut.Lock()
 	defer r.mut.Unlock()
 
-	if ports.UDP != 0 {
-		// Nothing is changed when the datagrams could not be forwarded.
-		if err := r.trackFlows(ports.UDP); err != nil {
+	if udp := rules.Ports(spec.UDP); len(udp) != 0 {
+		// Nothing is changed when the datagrams could not be forwarded. A relay of the datagrams of a rule of a single port knows where they were sent but for the address: it reads the address from the connection tracking where it can, and answers on its own where it cannot.
+		if err := r.trackFlows(udp[0]); err != nil && !singlePorts(rules.Of(spec.UDP)) {
 			return err
 		}
-	} else if ports.DNS != 0 {
-		// The DNS relay reads the server a query was sent to from the connection tracking where it can, and answers from the servers it is configured with where it cannot.
-		_ = r.trackFlows(ports.DNS)
 	}
 
 	if err := r.cleanup(); err != nil {
 		return err
 	}
-	if err := r.install(ports); err != nil {
+	if err := r.install(rules); err != nil {
 		return err
 	}
 
 	// A flow that was redirected to a relay that is gone goes by the new rules from its next datagram on, the flows of a relay that stays go on.
-	r.forgetFlows(ports.UDP, ports.DNS)
+	r.forgetFlows(rules.Ports(spec.UDP)...)
 	return nil
 }
 
-// install installs the rules, the REDIRECT target sends the traffic to the loopback address of the family. They go in with a single run of iptables-restore where it can, which installs all of them or none, the traffic of the machine never meets half of them. They go in one after the other otherwise.
-func (r *Redirector) install(ports spec.Ports) error {
-	if r.installAtOnce(ports) {
-		return nil
+// singlePorts reports whether every rule of rules that redirects matches a single port, see spec.Rule.Single.
+func singlePorts(rules spec.Rules) bool {
+	for _, rule := range rules {
+		if rule.To != 0 && rule.Single() == 0 {
+			return false
+		}
 	}
-	return r.installEach(ports)
+	return true
 }
 
-// installAtOnce installs the rules with a single run of iptables-restore and reports whether it did. Matches that are not built into every kernel make the whole batch fail: the batch goes in again without the rule of the addresses of the machine, and with a rule for every bypassed network in place of the set of them, until it is taken. Nothing is installed when it never is.
-func (r *Redirector) installAtOnce(ports spec.Ports) bool {
+// install installs the rules, the REDIRECT target sends the traffic to the loopback address of the family. They go in with a single run of iptables-restore where it can, which installs all of them or none, the traffic of the machine never meets half of them. They go in one after the other otherwise.
+func (r *Redirector) install(rules spec.Rules) error {
+	if r.installAtOnce(rules) {
+		return nil
+	}
+	return r.installEach(rules)
+}
+
+// installAtOnce installs the rules with a single run of iptables-restore and reports whether it did. Matches that are not built into every kernel make the whole batch fail: the batch goes in again without the matches of the addresses of the machine, and with a rule for every destination in place of the sets of them, until it is taken. Nothing is installed when it never is.
+func (r *Redirector) installAtOnce(rules spec.Rules) bool {
 	f := r.f
 	if _, err := exec.LookPath(f.restoreCommand); err != nil {
 		return false
 	}
-	sets := []bool{false}
-	if r.ipset && r.restoreIPSet() == nil {
-		sets = []bool{true, false}
+	attempts := []map[int]string{nil}
+	if r.ipset {
+		names, sets := planSets(f, rules)
+		if len(sets) != 0 && restoreIPSets(f, sets) == nil {
+			attempts = []map[int]string{names, nil}
+		}
 	}
 	for _, local := range []bool{true, false} {
-		for _, set := range sets {
-			bypass := r.networkRules()
-			if set {
-				bypass = [][]string{r.setRule()}
-			}
-			if f.restore(batch(r.rules(ports, local, bypass), jumpRules(ports))) == nil {
-				if r.ipset && !set {
-					_ = exec.Command("ipset", "destroy", f.setName).Run()
+		for _, sets := range attempts {
+			if f.restore(batch(chainRules(r.mark, rules, sets, local), jumpRules(rules))) == nil {
+				if r.ipset && sets == nil {
+					destroyIPSets(f)
 				}
 				return true
 			}
 		}
 	}
 	if r.ipset {
-		_ = exec.Command("ipset", "destroy", f.setName).Run()
+		destroyIPSets(f)
 	}
 	return false
 }
 
-// installEach installs the rules one after the other, those of the matches the kernel may not have are left out when they are refused.
-func (r *Redirector) installEach(ports spec.Ports) error {
+// installEach installs the rules one after the other, those of the matches the kernel may not have are left out when they are refused: the match of the addresses of the machine, and a set of destinations, which a rule for every destination stands in for.
+func (r *Redirector) installEach(rules spec.Rules) error {
 	f := r.f
 	if err := f.run("-t", "nat", "-N", chainName); err != nil {
 		return err
 	}
-	appendRules := func(rules [][]string) error {
-		for _, args := range rules {
-			if err := f.run(rule([]string{"-t", "nat", "-A", chainName}, args)...); err != nil {
+	add := func(args []string) error {
+		return f.run(rule([]string{"-t", "nat", "-A", chainName}, args)...)
+	}
+	if err := add(markRule(r.mark)); err != nil {
+		return err
+	}
+	var names map[int]string
+	if r.ipset {
+		var sets map[string][]netip.Prefix
+		// The command being installed does not mean the kernel has the set module, or the match that goes with it, a container often has neither. Plain rules do the same work, only slower.
+		if names, sets = planSets(f, rules); restoreIPSets(f, sets) != nil {
+			names = nil
+		}
+	}
+	for i, rl := range rules {
+		set := names[i]
+		for _, dst := range destinationMatches(rl, set, true) {
+			matched := matchRules(rl, [][]string{dst})
+			err := add(matched[0])
+			switch {
+			case err != nil && slices.Equal(dst, localMatch):
+				// The rule matches the other destinations alone.
+				continue
+			case err != nil && set != "":
+				for _, args := range matchRules(rl, destinationMatches(rl, "", false)) {
+					if err := add(args); err != nil {
+						return err
+					}
+				}
+				continue
+			case err != nil:
 				return err
 			}
+			for _, args := range matched[1:] {
+				if err := add(args); err != nil {
+					return err
+				}
+			}
 		}
-		return nil
 	}
-	if err := appendRules(headRules(ports)); err != nil {
-		return err
-	}
-	// The match of the addresses of the machine is not built into every kernel, the rule is left out when it is refused.
-	_ = f.run(rule([]string{"-t", "nat", "-A", chainName}, localRule)...)
-
-	if err := appendRules(r.bypassRules()); err != nil {
-		return err
-	}
-	if err := appendRules(r.tailRules(ports)); err != nil {
-		return err
-	}
-	for _, args := range jumpRules(ports) {
+	for _, args := range jumpRules(rules) {
 		if err := f.run(rule([]string{"-t", "nat", "-A", "OUTPUT"}, args)...); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-// localRule lets what the machine sends to an address of its own through. A public address of its own is in none of the bypassed networks, and what the machine says to itself has no business on the other side of a proxy.
-var localRule = []string{"-m", "addrtype", "--dst-type", "LOCAL", "-j", "RETURN"}
-
-// rules returns the rules of the chain of this package, in the order they are evaluated in: headRules, then the traffic that must reach its destination untouched, the addresses of the machine itself when local is set and the bypassed networks, whose rules are bypass, and then tailRules.
-func (r *Redirector) rules(ports spec.Ports, local bool, bypass [][]string) [][]string {
-	rules := headRules(ports)
-	if local {
-		rules = append(rules, localRule)
-	}
-	rules = append(rules, bypass...)
-	return append(rules, r.tailRules(ports)...)
-}
-
-// headRules are the rules that come before those that let the addresses of the machine and the bypassed networks through.
-func headRules(ports spec.Ports) [][]string {
-	// The proxy marks its own traffic, without this rule its outgoing connections would be redirected to the proxy again. It comes before the DNS rule: the queries the DNS relay sends on must leave directly.
-	rules := [][]string{{"-m", "mark", "--mark", fmt.Sprintf("0x%x", mark.SocketMark), "-j", "RETURN"}}
-	if ports.DNS != 0 {
-		// The DNS queries are captured whatever server they are sent to, the usual one is on the local network or on the machine itself, such as the stub resolver on 127.0.0.53, in the reserved ranges the bypass lets through.
-		rules = append(rules, []string{"-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.DNS)})
-	}
-	return rules
-}
-
-// tailRules are the rules that come after those that let the addresses of the machine and the bypassed networks through.
-func (r *Redirector) tailRules(ports spec.Ports) [][]string {
-	var rules [][]string
-	if ports.UDP != 0 {
-		// The bypassed ports carry the traffic the machine needs to find its way around the local network, it has to leave directly.
-		for _, port := range r.bypassPorts {
-			rules = append(rules, []string{"-p", "udp", "--dport", strconv.Itoa(port), "-j", "RETURN"})
-		}
-	}
-	if ports.TCP != 0 {
-		// Only the packet that opens a connection starts a redirection. The kernel keeps track of the connections for as long as a rule asks for it, on a machine without a firewall it starts with these rules, and takes the next packet of a connection that was open before for a new flow. Redirecting it would hand the proxy the middle of a connection, which it could only reset.
-		rules = append(rules, []string{"-p", "tcp", "--syn", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.TCP)})
-	}
-	if ports.UDP != 0 {
-		rules = append(rules, []string{"-p", "udp", "-j", "REDIRECT", "--to-ports", strconv.Itoa(ports.UDP)})
-	}
-	return rules
-}
-
-// bypassRules returns the rules that let the bypassed networks of the family through, installed one after the other. They are a single rule when the networks fit into an ipset, it is already installed then, at the end of the chain, and none is returned, and a rule for every network otherwise.
-func (r *Redirector) bypassRules() [][]string {
-	f := r.f
-	if r.ipset {
-		// The command being installed does not mean the kernel has the set module, or the match that goes with it, a container often has neither. Plain rules do the same work, only slower.
-		err := r.restoreIPSet()
-		if err == nil {
-			err = f.run(rule([]string{"-t", "nat", "-A", chainName}, r.setRule())...)
-		}
-		if err == nil {
-			return nil
-		}
-		_ = exec.Command("ipset", "destroy", f.setName).Run()
-	}
-	return r.networkRules()
-}
-
-// setRule lets the networks of the set of the family through.
-func (r *Redirector) setRule() []string {
-	return []string{"-m", "set", "--match-set", r.f.setName, "dst", "-j", "RETURN"}
-}
-
-// networkRules let the bypassed networks of the family through, a rule for every network.
-func (r *Redirector) networkRules() [][]string {
-	rules := [][]string{}
-	for _, network := range r.f.networks(r.bypassCidrs) {
-		rules = append(rules, []string{"-d", network, "-j", "RETURN"})
-	}
-	return rules
 }
 
 // Close removes the rules, whatever is left over from an earlier run is removed as well.
@@ -277,8 +230,7 @@ func (r *Redirector) cleanup() error {
 		_ = f.run("-t", "nat", "-X", chain)
 	}
 	if r.ipset {
-		_ = exec.Command("ipset", "destroy", f.setName).Run()
-		_ = exec.Command("ipset", "destroy", f.legacySetName).Run()
+		destroyIPSets(f)
 	}
 
 	// A rule that could not be removed keeps sending the traffic of the machine to a proxy that is gone, the caller has to know.

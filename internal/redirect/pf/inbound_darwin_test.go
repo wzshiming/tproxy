@@ -13,10 +13,6 @@ import (
 	"testing"
 	"time"
 	"unsafe"
-
-	"github.com/wzshiming/tproxy/internal/cidr"
-	"github.com/wzshiming/tproxy/internal/redirect/spec"
-	"github.com/wzshiming/tproxy/internal/reserved"
 )
 
 // The test of this file needs a network that another machine sends from, a utun interface is one: what the machine routes to it is read from the socket the interface was opened with, and what is written to that socket comes in on the interface, as if a machine behind it had sent it. The rules are loaded for this interface instead of the one of the default route, the traffic of the machine is left alone.
@@ -45,7 +41,7 @@ func TestInboundAnswer(t *testing.T) {
 		t.Fatalf("failed to open the relay: %v", err)
 	}
 	defer relay.Close()
-	ports := spec.Ports{UDP: relay.LocalAddr().(*net.UDPAddr).Port}
+	rules := bypassed(ipv4, testRules(0, relay.LocalAddr().(*net.UDPAddr).Port, 0))
 
 	server, err := net.ListenPacket("udp4", tunServer)
 	if err != nil {
@@ -65,8 +61,8 @@ func TestInboundAnswer(t *testing.T) {
 		}
 	}()
 
-	pf := &Redirector{f: ipv4, bypassCidrs: cidr.Strings(reserved.Prefixes()), eni: tun.name}
-	if err := pf.Redirect(ports); err != nil {
+	pf := &Redirector{f: ipv4}
+	if err := pf.Redirect(rules); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	t.Cleanup(func() {
@@ -74,7 +70,7 @@ func TestInboundAnswer(t *testing.T) {
 			t.Errorf("Close: %v", err)
 		}
 	})
-	t.Logf("the rules are loaded for %s:\n%s%s", tun.name, pf.inboundRuleset(ports), pf.anchorRuleset(ports))
+	t.Logf("the rules are loaded for %s:\n%s%s", tun.name, pf.inboundRuleset(rules), pf.anchorRuleset(rules))
 	t.Cleanup(func() {
 		if !t.Failed() {
 			return
@@ -110,7 +106,7 @@ func TestInboundAnswer(t *testing.T) {
 	expectAtRelay(t, relay, "answer:control")
 
 	// With it, the answer leaves through the interface.
-	if err := pf.Redirect(ports); err != nil {
+	if err := pf.Redirect(rules); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	client := netip.MustParseAddrPort(tunClient + ":9053")

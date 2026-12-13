@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,13 +26,14 @@ import (
 
 // testOptions are the options of a test: the left side, what tproxy captures, and the right side, where the flows go, which assemble turns into a netflow.Handler the way the command does.
 type testOptions struct {
-	Backend        string
-	Listen         string
-	UDP            bool
-	Bypass         []netip.Prefix
-	Include        []netip.Prefix
-	UDPBypassPorts []int
-	Logger         *log.Logger
+	Backend string
+	Listen  string
+	// Rules are the rules of the capture. They come after the rule that captures the DNS queries with DNS, and the one that lets every IPv6 address but testDestination6 through: the IPv6 traffic of the machine has to keep flowing while a test runs. Without them, every address but testDestination and those of the machine are let through, and the TCP traffic to it is captured, with UDP its UDP traffic as well.
+	Rules []tproxy.Rule
+	// Sets are the sets the Rules name.
+	Sets   tproxy.Sets
+	UDP    bool
+	Logger *log.Logger
 
 	// Dialer dials every flow, nil dials directly through package bypass.
 	Dialer netflow.Dialer
@@ -72,17 +74,15 @@ func (o testOptions) assemble() (h netflow.Handler, cfg tproxy.Config, opts tpro
 	m := netflow.NewServeMux()
 	m.Handle("tcp", "", &tcp.Handler{DialContext: dialOf(dialer)})
 	m.Handle("udp", "", &udp.Handler{DialContext: dialOf(dialer), ListenPacket: listenOf(listen)})
+	rules := o.rules()
 	cfg = tproxy.Config{
-		Backend:        o.Backend,
-		Listen:         o.Listen,
-		UDP:            o.UDP,
-		DNS:            o.DNS != "",
-		Bypass:         withIPv6Bypass(o.Bypass),
-		Include:        o.Include,
-		UDPBypassPorts: o.UDPBypassPorts,
+		Backend: o.Backend,
+		Listen:  o.Listen,
+		Rules:   rules,
+		Sets:    o.Sets,
 	}
 	if o.DNS != "" {
-		mirror := &dns.Handler{DialContext: dialOf(dialer), Upstreams: []string{o.DNS}, Middleware: []dns.Middleware{refuseBypassedQueries(cfg.Bypass, cfg.Include)}}
+		mirror := &dns.Handler{DialContext: dialOf(dialer), Upstreams: []string{o.DNS}, Middleware: []dns.Middleware{refusePassedQueries(rules[1:])}}
 		m.Handle("udp", ":53", mirror)
 		m.Handle("tcp", ":53", mirror)
 	}
@@ -93,19 +93,35 @@ func (o testOptions) assemble() (h netflow.Handler, cfg tproxy.Config, opts tpro
 	return h, cfg, tproxy.Options{Logger: o.Logger}
 }
 
-// refuseBypassedQueries refuses the queries to the servers of the bypassed networks at once, and leaves the rest to the mirror. The queries are captured whatever server they are sent to, those of the machine itself as well, to the servers it is configured with, while a test only sends its own to the test destination: the ones it did not send never reach the Dialer of the test, nor keep the handler busy. A query whose server the backend could not tell is the mirror's.
-func refuseBypassedQueries(bypassed, include []netip.Prefix) dns.Middleware {
-	contains := func(prefixes []netip.Prefix, addr netip.Addr) bool {
-		return slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Contains(addr) })
+// rules returns the rules of the capture, see testOptions.Rules.
+func (o testOptions) rules() []tproxy.Rule {
+	var rules []tproxy.Rule
+	if o.DNS != "" {
+		// The DNS queries are captured whatever server they are sent to.
+		rules = parseRules("udp:53")
 	}
+	rules = append(rules, parseRules(passOutside(testDestination6+"/128"))...)
+	if o.Rules != nil {
+		return append(rules, o.Rules...)
+	}
+	rules = append(rules, parseRules(passOutside(testDestination+"/32")+",local", "tcp")...)
+	if o.UDP {
+		rules = append(rules, parseRules("udp")...)
+	}
+	return rules
+}
+
+// refusePassedQueries refuses the queries to the servers the rules let through, and leaves the rest to the mirror. The queries are captured whatever server they are sent to, those of the machine itself as well, to the servers it is configured with, while a test only sends its own to the test destination: the ones it did not send never reach the Dialer of the test, nor keep the handler busy. A query whose server the backend could not tell is the mirror's.
+func refusePassedQueries(rules []tproxy.Rule) dns.Middleware {
 	return func(next dns.Resolver) dns.Resolver {
 		return dns.ResolverFunc(func(ctx context.Context, q *dns.Query) ([]byte, error) {
 			server, err := netip.ParseAddrPort(q.Server)
-			if err != nil {
+			if err != nil || server.Addr().Unmap().IsUnspecified() {
 				return next.Resolve(ctx, q)
 			}
-			addr := server.Addr().Unmap()
-			if addr.IsUnspecified() || !contains(bypassed, addr) || contains(include, addr) {
+			traffic := tproxy.Traffic{Network: tproxy.UDP, Dst: server}
+			i := slices.IndexFunc(rules, func(r tproxy.Rule) bool { return r.Matches(traffic) })
+			if i < 0 || rules[i].Action != tproxy.ActionPass {
 				return next.Resolve(ctx, q)
 			}
 			return q.Reply(dnsmessage.RCodeRefused)
@@ -117,6 +133,13 @@ func refuseBypassedQueries(bypassed, include []netip.Prefix) dns.Middleware {
 func (o testOptions) open(ctx context.Context) (*tproxy.Capture, error) {
 	_, cfg, _ := o.assemble()
 	return tproxy.Open(ctx, cfg)
+}
+
+// config is the Config of the options with rules and sets in place of their own, for Capture.Update.
+func (o testOptions) config(rules []tproxy.Rule, sets tproxy.Sets) tproxy.Config {
+	o.Rules, o.Sets = rules, sets
+	_, cfg, _ := o.assemble()
+	return cfg
 }
 
 // serve is tproxy.Serve of c with the options.
@@ -290,12 +313,24 @@ func expectDNSAnswer(t *testing.T, name string) {
 	}
 }
 
-// withIPv6Bypass adds the networks that cover every IPv6 address but testDestination6 to a list without IPv6 networks: the IPv6 traffic is captured as well, and the traffic of the machine has to keep flowing while a test runs.
-func withIPv6Bypass(bypass []netip.Prefix) []netip.Prefix {
-	for _, p := range bypass {
-		if p.Addr().Is6() {
-			return bypass
+// parseRules returns the rules written in the form of tproxy.ParseRule, it panics on a rule it cannot read.
+func parseRules(rules ...string) []tproxy.Rule {
+	parsed := make([]tproxy.Rule, len(rules))
+	for i, s := range rules {
+		r, err := tproxy.ParseRule(s)
+		if err != nil {
+			panic(err)
 		}
+		parsed[i] = r
 	}
-	return append(slices.Clone(bypass), siblings(netip.MustParseAddr(testDestination6))...)
+	return parsed
+}
+
+// passOutside returns the rule, in the form of tproxy.ParseRule, that lets every address of the family of the network through but the network's own.
+func passOutside(network string, more ...netip.Prefix) string {
+	dsts := []string{}
+	for _, p := range append(outside(netip.MustParsePrefix(network)), more...) {
+		dsts = append(dsts, p.String())
+	}
+	return "pass@" + strings.Join(dsts, ",")
 }

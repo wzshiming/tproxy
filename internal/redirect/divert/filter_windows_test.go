@@ -4,10 +4,13 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
-	"github.com/wzshiming/tproxy/internal/cidr"
+	"github.com/wzshiming/netflow/netset"
+	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 	"github.com/wzshiming/tproxy/internal/reserved"
 )
@@ -15,50 +18,123 @@ import (
 // testDestination is the only address the filter tests redirect.
 const testDestination = "1.2.3.4"
 
-func TestBypassExpr(t *testing.T) {
+// testRules returns the rules that redirect the TCP traffic to tcp, the UDP traffic to udp and the DNS queries, whatever server they are sent to, to dns, a port of 0 redirecting nothing, and that let the UDP traffic to the ports of passed through, in the order the backends get them.
+func testRules(tcp, udp, dns int, passed ...int) spec.Rules {
+	var rules spec.Rules
+	if dns != 0 {
+		rules = append(rules, spec.Rule{Network: spec.UDP, Ports: []spec.PortRange{{First: 53, Last: 53}}, To: dns})
+	}
+	if len(passed) != 0 {
+		rule := spec.Rule{Network: spec.UDP}
+		for _, port := range passed {
+			rule.Ports = append(rule.Ports, spec.PortRange{First: uint16(port), Last: uint16(port)})
+		}
+		rules = append(rules, rule)
+	}
+	if tcp != 0 {
+		rules = append(rules, spec.Rule{Network: spec.TCP, To: tcp})
+	}
+	if udp != 0 {
+		rules = append(rules, spec.Rule{Network: spec.UDP, To: udp})
+	}
+	return rules.Trim()
+}
+
+// bypassed returns rules with the rules that let the traffic of both networks to the addresses of the machine and to cidrs through, after the rule of the DNS queries and before the others.
+func bypassed(cidrs []string, rules spec.Rules) spec.Rules {
+	var dsts []netip.Prefix
+	for _, c := range cidrs {
+		dsts = append(dsts, netip.MustParsePrefix(c))
+	}
+	at := 0
+	for at < len(rules) && rules[at].To != 0 && rules[at].Single() == 53 {
+		at++
+	}
+	var pass spec.Rules
+	for _, network := range spec.Networks {
+		pass = append(pass, spec.Rule{Network: network, Destinations: dsts, Local: true})
+	}
+	return slices.Concat(rules[:at], pass, rules[at:]).Trim()
+}
+
+// reservedOf returns the reserved networks of a family.
+func reservedOf(ipv6 bool) []string {
+	var cidrs []string
+	for _, p := range reserved.Prefixes() {
+		if p.Addr().Is6() == ipv6 {
+			cidrs = append(cidrs, p.String())
+		}
+	}
+	return cidrs
+}
+
+func TestRangeExprs(t *testing.T) {
 	for _, test := range []struct {
-		name  string
-		cidrs []string
-		want  string
+		name            string
+		cidrs           []string
+		inside, outside string
 	}{
 		{
-			name:  "overlapping and following networks are merged",
-			cidrs: []string{"10.0.0.0/8", "1.2.3.4/32", "fd00::/8", "10.1.0.0/16", "11.0.0.0/8"},
-			want: "(ip.DstAddr < 1.2.3.4 or ip.DstAddr > 1.2.3.4) and " +
-				"(ip.DstAddr < 10.0.0.0 or ip.DstAddr > 11.255.255.255)",
+			name:    "overlapping and following networks are merged",
+			cidrs:   []string{"10.0.0.0/8", "1.2.3.4/32", "10.1.0.0/16", "11.0.0.0/8"},
+			inside:  "(ip.DstAddr == 1.2.3.4 or (ip.DstAddr >= 10.0.0.0 and ip.DstAddr <= 11.255.255.255))",
+			outside: "(ip.DstAddr != 1.2.3.4 and (ip.DstAddr < 10.0.0.0 or ip.DstAddr > 11.255.255.255))",
 		},
 		{
-			name:  "everything but one address",
-			cidrs: append(bypassAllExcept(t, testDestination), cidr.Strings(reserved.Prefixes())...),
-			want: "(ip.DstAddr < 0.0.0.0 or ip.DstAddr > 1.2.3.3) and " +
-				"(ip.DstAddr < 1.2.3.5 or ip.DstAddr > 255.255.255.255)",
+			name:    "everything but one address",
+			cidrs:   append(bypassAllExcept(t, testDestination), reservedOf(false)...),
+			inside:  "((ip.DstAddr >= 0.0.0.0 and ip.DstAddr <= 1.2.3.3) or (ip.DstAddr >= 1.2.3.5 and ip.DstAddr <= 255.255.255.255))",
+			outside: "((ip.DstAddr < 0.0.0.0 or ip.DstAddr > 1.2.3.3) and (ip.DstAddr < 1.2.3.5 or ip.DstAddr > 255.255.255.255))",
 		},
 		{
-			name:  "nothing to bypass",
-			cidrs: []string{"fd00::/8"},
-			want:  "true",
+			name:    "one network",
+			cidrs:   []string{"fd00::/8"},
+			inside:  "(ip.DstAddr >= fd00:: and ip.DstAddr <= fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff)",
+			outside: "(ip.DstAddr < fd00:: or ip.DstAddr > fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff)",
+		},
+		{
+			name:    "nothing",
+			inside:  "false",
+			outside: "true",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			ranges, err := cidr.Merge(test.cidrs)
-			if err != nil {
-				t.Fatalf("Merge: %v", err)
+			var prefixes []netip.Prefix
+			for _, c := range test.cidrs {
+				prefixes = append(prefixes, netip.MustParsePrefix(c))
 			}
-			if got := bypassExpr("ip.DstAddr", ranges); got != test.want {
-				t.Fatalf("bypassExpr = %q, want %q", got, test.want)
+			set := netset.PrefixesOf(prefixes...)
+			ranges := rangesOf(set)
+			if got := insideExpr("ip.DstAddr", ranges); got != test.inside {
+				t.Errorf("insideExpr = %q, want %q", got, test.inside)
+			}
+			if got := outsideExpr("ip.DstAddr", ranges); got != test.outside {
+				t.Errorf("outsideExpr = %q, want %q", got, test.outside)
+			}
+			for _, p := range prefixes {
+				if !set.Contains(p.Addr()) {
+					t.Errorf("%s is not in the set %v", p.Addr(), set)
+				}
+			}
+			if len(test.cidrs) != 0 && test.cidrs[0] == "10.0.0.0/8" {
+				for addr, want := range map[string]bool{"1.2.3.3": false, "1.2.3.5": false, "9.255.255.255": false, "11.1.2.3": true, "12.0.0.0": false} {
+					if got := set.Contains(netip.MustParseAddr(addr)); got != want {
+						t.Errorf("Contains(%s) = %v, want %v", addr, got, want)
+					}
+				}
 			}
 		})
 	}
 }
 
 func TestFilter(t *testing.T) {
-	w := &Redirector{bypassPorts: []int{67, 68, 5353}}
-	bypass, err := cidr.Merge(cidr.Strings(reserved.Prefixes()))
-	if err != nil {
-		t.Fatalf("Merge: %v", err)
+	passed := []int{67, 68, 5353}
+	w := &Redirector{}
+	rules := func(tcp, udp, dns int) ruleSet {
+		return newRuleSet(bypassed(reservedOf(false), testRules(tcp, udp, dns, passed...)))
 	}
 
-	tcpOnly := w.filter(spec.Ports{TCP: 1080}, bypassRanges{v4: bypass})
+	tcpOnly := w.filter(rules(1080, 0, 0), true)
 	if strings.Contains(tcpOnly, "udp") {
 		t.Fatalf("the filter should not mention udp without a dns relay:\n%s", tcpOnly)
 	}
@@ -66,60 +142,65 @@ func TestFilter(t *testing.T) {
 		t.Fatalf("the filter should not capture anything that comes in without a UDP relay:\n%s", tcpOnly)
 	}
 
-	withDNS := w.filter(spec.Ports{TCP: 1080, DNS: 1053}, bypassRanges{v4: bypass})
+	withDNS := w.filter(rules(1080, 0, 1053), true)
 	for _, want := range []string{"tcp.SrcPort == 1080", "udp.SrcPort == 1053", "udp.DstPort == 53"} {
 		if !strings.Contains(withDNS, want) {
 			t.Fatalf("the filter is missing %s:\n%s", want, withDNS)
 		}
 	}
-	// The queries of the relay leave from a port of the reserved range like the rest of the traffic of the proxy, no single server is left out of the redirection.
-	if strings.Contains(withDNS, "ip.DstAddr !=") {
-		t.Fatalf("the filter leaves a single address out of the redirection:\n%s", withDNS)
-	}
 	if got := strings.Count(withDNS, "udp.SrcPort < 40000 or udp.SrcPort > 44999"); got != 1 {
 		t.Fatalf("the filter lets the queries of the relay out %d times, want 1:\n%s", got, withDNS)
 	}
-	if strings.Contains(withDNS, "inbound") {
-		t.Fatalf("the filter should not capture anything that comes in without a UDP relay:\n%s", withDNS)
-	}
-	// The queries are captured whatever server they are sent to, even one of the networks that are never redirected otherwise.
-	query := "(udp and udp.DstPort == 53 and (udp.SrcPort < 40000 or udp.SrcPort > 44999))"
+	// The queries are captured whatever server they are sent to, their rule comes before the one that lets the reserved networks through.
+	query := "(udp and (udp.SrcPort < 40000 or udp.SrcPort > 44999) and udp.DstPort == 53)"
 	if !strings.Contains(withDNS, query) {
 		t.Fatalf("the filter leaves the queries to some servers alone, want %s:\n%s", query, withDNS)
 	}
+	// The TCP traffic to the reserved networks is let through.
+	if !strings.Contains(withDNS, "(tcp and (tcp.SrcPort < 40000 or tcp.SrcPort > 44999) and ((ip.DstAddr < 0.0.0.0 or ip.DstAddr > 0.255.255.255) and ") {
+		t.Fatalf("the filter redirects the TCP traffic to the reserved networks:\n%s", withDNS)
+	}
+	// Only the datagrams from port 53 are looked at as they come in, an answer to the rest is never redirected.
+	if inbound := "(inbound and (udp and (udp.DstPort < 40000 or udp.DstPort > 44999) and udp.SrcPort == 53)))"; !strings.HasSuffix(withDNS, inbound) {
+		t.Errorf("the filter looks at more datagrams that come in than those from port 53, want %s:\n%s", inbound, withDNS)
+	}
+	// The rest of the UDP traffic is never redirected, the rules that let it through are left out.
+	if strings.Contains(withDNS, "udp.DstPort != 67") || strings.Contains(withDNS, "udp and (udp.SrcPort < 40000 or udp.SrcPort > 44999) and ((ip.DstAddr") {
+		t.Fatalf("the filter looks at more UDP traffic than the queries:\n%s", withDNS)
+	}
 
-	withUDP := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, bypassRanges{v4: bypass})
+	withUDP := w.filter(rules(1080, 1081, 1053), true)
 	for _, want := range []string{
 		"udp.SrcPort == 1053",
 		"udp.SrcPort == 1081",
 		"udp.DstPort != 67 and udp.DstPort != 68 and udp.DstPort != 5353",
-		// The datagrams of another machine are looked at, but for the ones the sockets of the proxy receive and the ones of a bypassed network.
-		"(inbound and (udp and (udp.DstPort < 40000 or udp.DstPort > 44999) and (ip.SrcAddr < 0.0.0.0 or ip.SrcAddr > 0.255.255.255) and ",
+		// The datagrams of another machine are looked at, but for the ones the sockets of the proxy receive, and those whose answer would not be redirected: an answer to port 53 is, wherever it goes, the rest only away from the reserved networks and the ports that are let through.
+		"(inbound and (udp and (udp.DstPort < 40000 or udp.DstPort > 44999) and (udp.SrcPort == 53 or (((ip.SrcAddr < 0.0.0.0 or ip.SrcAddr > 0.255.255.255) and ",
+		"and (udp.SrcPort != 67 and udp.SrcPort != 68 and udp.SrcPort != 5353))))))",
+		// The queries are redirected wherever they go, before the rule that lets the reserved networks through.
+		"(udp and (udp.SrcPort < 40000 or udp.SrcPort > 44999) and (udp.DstPort == 53 or (((ip.DstAddr < 0.0.0.0 ",
 	} {
 		if !strings.Contains(withUDP, want) {
 			t.Fatalf("the filter is missing %s:\n%s", want, withUDP)
 		}
 	}
-	// The queries are captured on their own as well, the rest of the UDP traffic leaves the bypassed networks alone.
-	if !strings.Contains(withUDP, query) {
-		t.Fatalf("the filter leaves the queries to some servers alone, want %s:\n%s", query, withUDP)
-	}
 
 	// Without a proxy for it the TCP traffic of the machine is left alone.
-	udpOnly := w.filter(spec.Ports{UDP: 1081}, bypassRanges{v4: bypass})
+	udpOnly := w.filter(rules(0, 1081, 0), true)
 	if strings.Contains(udpOnly, "tcp") {
 		t.Fatalf("the filter captures TCP without a proxy for it:\n%s", udpOnly)
 	}
-	for _, want := range []string{"udp.SrcPort == 1081", "(inbound and (udp and "} {
+	// Nothing is redirected to the reserved networks, the datagrams they send are none of the business of the loop.
+	for _, want := range []string{"udp.SrcPort == 1081", "(inbound and (udp and (udp.DstPort < 40000 or udp.DstPort > 44999) and (((ip.SrcAddr < 0.0.0.0 or ip.SrcAddr > 0.255.255.255) and "} {
 		if !strings.Contains(udpOnly, want) {
 			t.Fatalf("the filter is missing %s:\n%s", want, udpOnly)
 		}
 	}
 
-	// Without the networks the filter names no address at all, the loop leaves their traffic alone itself.
-	plain := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, bypassRanges{})
+	// Without the destinations the filter names no address at all, the loop leaves their traffic alone itself.
+	plain := w.filter(rules(1080, 1081, 1053), false)
 	if strings.Contains(plain, "Addr") {
-		t.Fatalf("the filter without networks still names an address:\n%s", plain)
+		t.Fatalf("the filter without destinations still names an address:\n%s", plain)
 	}
 	if want := "ip and !loopback and ((outbound and ("; !strings.HasPrefix(plain, want) {
 		t.Fatalf("the filter does not start with %q:\n%s", want, plain)
@@ -145,19 +226,61 @@ func bypassAllExcept(t *testing.T, address string) []string {
 	return routes
 }
 
+// TestFilterRuleOrder checks that the filter takes the traffic the rules redirect, evaluated in order: what a rule lets through is left out of every rule after it.
+func TestFilterRuleOrder(t *testing.T) {
+	w := &Redirector{}
+	lan := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.168.0.0/16")}
+	rules := newRuleSet(spec.Rules{
+		{Network: spec.TCP, Ports: []spec.PortRange{{First: 22, Last: 22}}},
+		{Network: spec.TCP, Ports: []spec.PortRange{{First: 443, Last: 443}}, Destinations: lan},
+		{Network: spec.TCP, Local: true},
+		{Network: spec.TCP, Ports: []spec.PortRange{{First: 80, Last: 80}, {First: 8000, Last: 8999}}, To: 1080},
+		{Network: spec.TCP, Destinations: lan[1:], To: 1082},
+		{Network: spec.TCP, To: 1081},
+	})
+	notPassed := "tcp.DstPort != 22 and (tcp.DstPort != 443 or ((ip.DstAddr < 10.0.0.0 or ip.DstAddr > 10.255.255.255) and (ip.DstAddr < 192.168.0.0 or ip.DstAddr > 192.168.255.255)))"
+	want := "ip and !loopback and (outbound and ((tcp and tcp.SrcPort == 1080) or (tcp and tcp.SrcPort == 1081) or (tcp and tcp.SrcPort == 1082) or " +
+		"(tcp and (tcp.SrcPort < 40000 or tcp.SrcPort > 44999) and (((tcp.DstPort == 80 or (tcp.DstPort >= 8000 and tcp.DstPort <= 8999)) and " + notPassed + ") or " +
+		"((ip.DstAddr >= 192.168.0.0 and ip.DstAddr <= 192.168.255.255) and " + notPassed + ") or " +
+		"(" + notPassed + ")))))"
+	if got := w.filter(rules, true); got != want {
+		t.Errorf("the filter is\n%s\nwant\n%s", got, want)
+	}
+	// Without the destinations the rule that lets some of them through is left to the loop.
+	want = "ip and !loopback and (outbound and ((tcp and tcp.SrcPort == 1080) or (tcp and tcp.SrcPort == 1081) or (tcp and tcp.SrcPort == 1082) or " +
+		"(tcp and (tcp.SrcPort < 40000 or tcp.SrcPort > 44999) and (((tcp.DstPort == 80 or (tcp.DstPort >= 8000 and tcp.DstPort <= 8999)) and tcp.DstPort != 22) or tcp.DstPort != 22))))"
+	if got := w.filter(rules, false); got != want {
+		t.Errorf("the filter without destinations is\n%s\nwant\n%s", got, want)
+	}
+
+	for _, test := range []struct {
+		dst  string
+		port uint16
+		want int
+	}{
+		{"1.2.3.4", 22, 0},
+		{"10.1.2.3", 443, 0},
+		{"1.2.3.4", 443, 1081},
+		{"10.1.2.3", 8080, 1080},
+		{"192.168.1.1", 444, 1082},
+		{"1.2.3.4", 444, 1081},
+	} {
+		if got := rules.decide(spec.TCP, netip.MustParseAddr(test.dst), test.port); got != test.want {
+			t.Errorf("the traffic to %s port %d goes to %d, want %d", test.dst, test.port, got, test.want)
+		}
+	}
+}
+
 // TestFilterIPv6 checks the filter of the IPv6 traffic: the IPv6 packets alone, tested with the IPv6 networks.
 func TestFilterIPv6(t *testing.T) {
-	w := &Redirector{bypassPorts: []int{67, 68, 5353}, ipv6: true}
-	bypass6, err := cidr.Merge6(cidr.Strings(reserved.Prefixes()))
-	if err != nil {
-		t.Fatalf("Merge6: %v", err)
-	}
-	filter := w.filter(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, bypassRanges{v6: bypass6})
+	passed := []int{67, 68, 5353}
+	w := &Redirector{ipv6: true}
+	filter := w.filter(newRuleSet(bypassed(reservedOf(true), testRules(1080, 1081, 0, passed...))), true)
 	for _, want := range []string{
 		"ipv6 and !loopback and ",
 		"(ipv6.DstAddr < :: or ipv6.DstAddr > ::1) and ",
 		"(ipv6.DstAddr < fc00:: or ipv6.DstAddr > fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff)",
-		"(ipv6.SrcAddr < :: or ipv6.SrcAddr > ::1) and ",
+		"((ipv6.SrcAddr < :: or ipv6.SrcAddr > ::1) and ",
 	} {
 		if !strings.Contains(filter, want) {
 			t.Errorf("the filter is missing %s:\n%s", want, filter)
@@ -165,5 +288,19 @@ func TestFilterIPv6(t *testing.T) {
 	}
 	if strings.Contains(filter, "ip.") || strings.Contains(filter, "ip and") {
 		t.Errorf("the IPv6 filter tests the IPv4 packets:\n%s", filter)
+	}
+}
+
+// TestFilterMark checks that the filter leaves out the reserved ports of the Mark of the Redirector.
+func TestFilterMark(t *testing.T) {
+	w := &Redirector{mark: mark.Mark{Ports: netset.PortRange{First: 30000, Last: 30999}}}
+	filter := w.filter(newRuleSet(testRules(1080, 1081, 0)), true)
+	for _, want := range []string{"(tcp.SrcPort < 30000 or tcp.SrcPort > 30999)", "(udp.DstPort < 30000 or udp.DstPort > 30999)"} {
+		if !strings.Contains(filter, want) {
+			t.Errorf("the filter does not have %q:\n%s", want, filter)
+		}
+	}
+	if strings.Contains(filter, "40000") {
+		t.Errorf("the filter has the default reserved ports:\n%s", filter)
 	}
 }
