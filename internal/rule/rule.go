@@ -94,21 +94,47 @@ func (r Rule) Matches(t Traffic) bool {
 	return r.matches(t, nil)
 }
 
-// matches is Matches with the sets of sets known: those it does not have match nothing.
+// matches is Matches with the sets of sets known: those it does not have match nothing. It merges nothing and allocates nothing, the prefixes are tried one by one: a list of rules matched many times is a Matcher.
 func (r Rule) matches(t Traffic, sets Sets) bool {
-	if !r.Network.Matches(t.Network) {
-		return false
-	}
-	if len(r.Ports) != 0 && !netset.PortsOf(r.Ports...).Contains(t.Dst.Port()) {
+	if !r.Network.Matches(t.Network) || !r.matchesPort(t.Dst.Port()) {
 		return false
 	}
 	if r.AnyDestination() || (r.Local && t.Local) {
 		return true
 	}
-	resolved, _ := resolve(r, sets)
-	dsts, _ := destinationSet(resolved.Destinations)
-	return dsts.Contains(t.Dst.Addr().Unmap())
+	addr := t.Dst.Addr().Unmap()
+	if containsAddr(r.Destinations, addr) {
+		return true
+	}
+	for _, name := range r.Sets {
+		set := sets[name]
+		if name == Reserved {
+			set = reservedPrefixes
+		}
+		if containsAddr(set, addr) {
+			return true
+		}
+	}
+	return false
 }
+
+// matchesPort reports whether port is one of the Ports of r, every port when it has none.
+func (r Rule) matchesPort(port uint16) bool {
+	return len(r.Ports) == 0 || slices.ContainsFunc(r.Ports, func(p PortRange) bool { return p.Contains(port) })
+}
+
+// containsAddr reports whether addr, which is unmapped, is in one of dsts, those of IPv4 mapped into IPv6 taken for IPv4, as destinationSet takes them: a prefix that set leaves out holds nothing.
+func containsAddr(dsts []netip.Prefix, addr netip.Addr) bool {
+	for _, p := range dsts {
+		if p, ok := cidr.Unmap(p); ok && p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// reservedPrefixes are the networks of Reserved, parsed once; they are only read.
+var reservedPrefixes = reserved.Prefixes()
 
 // destinationSet returns the set of the addresses of dsts, those of IPv4 mapped into IPv6 taken for IPv4, and whether it holds every prefix of dsts: a prefix of mapped addresses shorter than /96, which is not all IPv4, and an invalid one are left out of it.
 func destinationSet(dsts []netip.Prefix) (netset.Prefixes, bool) {
@@ -189,7 +215,7 @@ func resolve(r Rule, sets Sets) (Rule, error) {
 	r.Destinations = slices.Clone(r.Destinations)
 	for _, name := range r.Sets {
 		if name == Reserved {
-			r.Destinations = append(r.Destinations, reserved.Prefixes()...)
+			r.Destinations = append(r.Destinations, reservedPrefixes...)
 			continue
 		}
 		set, ok := sets[name]
