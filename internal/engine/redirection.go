@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect"
 )
 
@@ -14,25 +15,25 @@ var machine = &redirection{newRedirector: redirect.New}
 // redirection holds the rules that redirect the traffic of the machine: a machine has one set for each address family, so one Capture at a time holds them.
 type redirection struct {
 	// newRedirector is redirect.New, a test puts a fake in its place.
-	newRedirector func(backend string, family redirect.Family, bypassRoutes []string, bypassPorts []int) (redirect.Redirector, error)
+	newRedirector func(backend string, family redirect.Family, m mark.Mark) (redirect.Redirector, error)
 
 	mut sync.Mutex
 	// rules are the rules installed for each family, nil while nothing of the family is redirected.
 	rules map[redirect.Family]redirect.Redirector
 }
 
-// install creates the rules of cfg for the traffic of family and redirects that traffic to ports with them, unless rules are installed for it already. The error wraps errors.ErrUnsupported when the backend cannot redirect the family.
-func (m *redirection) install(cfg Config, family redirect.Family, ports redirect.Ports) (redirect.Redirector, error) {
+// install creates the rules of cfg for the traffic of family and redirects that traffic with rules, unless rules are installed for it already. The error wraps errors.ErrUnsupported when the backend cannot redirect the family.
+func (m *redirection) install(cfg Config, family redirect.Family, redirects redirect.Rules) (redirect.Redirector, error) {
 	m.mut.Lock()
 	defer m.mut.Unlock()
 	if m.rules[family] != nil {
 		return nil, errors.New("tproxy: the traffic of the machine is already redirected by another Capture")
 	}
-	rules, err := m.newRedirector(cfg.Backend, family, cfg.bypassRoutes(), cfg.UDPBypassPorts)
+	rules, err := m.newRedirector(cfg.Backend, family, cfg.Mark)
 	if err != nil {
 		return nil, fmt.Errorf("tproxy: %w", err)
 	}
-	if err := rules.Redirect(ports); err != nil {
+	if err := rules.Redirect(redirects); err != nil {
 		// Rules may have been installed before the failure.
 		_ = rules.Close()
 		return nil, fmt.Errorf("tproxy: %w", err)

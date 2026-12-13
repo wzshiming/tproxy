@@ -2,50 +2,95 @@ package divert
 
 import (
 	"fmt"
+	"net/netip"
+	"slices"
 	"strings"
 
-	"github.com/wzshiming/tproxy/internal/cidr"
+	"github.com/wzshiming/netflow/netset"
 	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
-const dnsPortNumber = 53
+// addrRange is a range of addresses of one family, both ends included.
+type addrRange struct {
+	first, last netip.Addr
+}
 
-// filter is the WinDivert filter of the packets of the family of w the reflection loop has to see, the traffic that does not match it keeps flowing as usual. bypass are the networks that are never redirected, without them the loop has to leave their traffic alone itself.
-func (w *Redirector) filter(ports spec.Ports, bypass bypassRanges) string {
-	// notBypassed is the test that fails for the networks that are never redirected, end is the address of the packet it looks at, Src or Dst.
-	notBypassed := func(end string) string {
-		if w.ipv6 {
-			return bypassExpr6("ipv6."+end+"Addr", bypass.v6)
+// rangesOf returns the addresses of set as few ranges as possible, in order: the prefixes of its simplest form, those next to one another joined.
+func rangesOf(set netset.Prefixes) []addrRange {
+	ranges := []addrRange{}
+	for _, p := range set.Prefixes() {
+		first := p.Addr()
+		raw := first.AsSlice()
+		for bit := p.Bits(); bit < len(raw)*8; bit++ {
+			raw[bit/8] |= 0x80 >> (bit % 8)
 		}
-		return bypassExpr("ip."+end+"Addr", bypass.v4)
+		last, _ := netip.AddrFromSlice(raw)
+		if n := len(ranges) - 1; n >= 0 && ranges[n].last.Next() == first {
+			ranges[n].last = last
+			continue
+		}
+		ranges = append(ranges, addrRange{first, last})
+	}
+	return ranges
+}
+
+// ruleSet are the rules of a Redirector, with the destinations of every rule as a set and as ranges of addresses, see Redirector.filter.
+type ruleSet struct {
+	rules spec.Rules
+	// sets are the destinations of every rule, the decisions of the loop look in them.
+	sets []netset.Prefixes
+	// dsts are the destinations of every rule as ranges, which the filter names, nil for a rule of every destination. A rule of the addresses of the machine alone has none: that traffic is loopback traffic for WinDivert, which never sees it.
+	dsts [][]addrRange
+}
+
+// newRuleSet merges the destinations of the rules.
+func newRuleSet(rules spec.Rules) ruleSet {
+	set := ruleSet{rules: rules, sets: make([]netset.Prefixes, len(rules)), dsts: make([][]addrRange, len(rules))}
+	for i, r := range rules {
+		if !r.AnyDestination() {
+			set.sets[i] = netset.PrefixesOf(r.Destinations...)
+			set.dsts[i] = rangesOf(set.sets[i])
+		}
+	}
+	return set
+}
+
+// decide returns the local port the traffic of network to port of dst is redirected to, 0 when it is let through, like spec.Rules.Decide does for the traffic WinDivert sees.
+func (s ruleSet) decide(network string, dst netip.Addr, port uint16) int {
+	for i, r := range s.rules {
+		if r.Network != network || len(r.Ports) != 0 && !netset.PortsOf(r.Ports...).Contains(port) {
+			continue
+		}
+		if r.AnyDestination() || s.sets[i].Contains(dst) {
+			return r.To
+		}
+	}
+	return 0
+}
+
+// filter is the WinDivert filter of the packets of the family of w the reflection loop has to see, the traffic that does not match it keeps flowing as usual. Without withDsts the filter names no address: it is the filter of the rules as if they had no destinations, which takes more than the rules redirect, and the loop has to let what they do not through itself.
+func (w *Redirector) filter(rules ruleSet, withDsts bool) string {
+	addr := "ip."
+	if w.ipv6 {
+		addr = "ipv6."
 	}
 	var outbound []string
-	if ports.TCP != 0 {
-		outbound = append(outbound,
-			// The answers of the proxy, they are reflected again so the client sees them coming from the address it asked for.
-			fmt.Sprintf("(tcp and tcp.SrcPort == %d)", ports.TCP),
-			// The traffic of a client. The connections the proxy opens on behalf of a client leave from a port of the reserved range, see the bypass package, they must never be redirected again.
-			fmt.Sprintf("(tcp and %s and %s)", notReservedPort("tcp", "Src"), notBypassed("Dst")),
-		)
-	}
-	if ports.DNS != 0 {
-		outbound = append(outbound,
-			fmt.Sprintf("(udp and udp.SrcPort == %d)", ports.DNS),
-			// The queries are captured whatever server they are sent to, the usual one is on the local network, in the networks that are never redirected otherwise. The relay sends them on from a port of the reserved range.
-			fmt.Sprintf("(udp and udp.DstPort == %d and %s)", dnsPortNumber, notReservedPort("udp", "Src")),
-		)
+	for _, network := range spec.Networks {
+		if !rules.rules.Redirects(network) {
+			continue
+		}
+		// The answers of the relays, they are reflected again so the client sees them coming from the address it asked for.
+		for _, port := range rules.rules.Ports(network) {
+			outbound = append(outbound, fmt.Sprintf("(%s and %s.SrcPort == %d)", network, network, port))
+		}
+		// The traffic of a client. The connections and the datagrams the proxy sends on behalf of a client leave from one of the reserved ports of w.mark, they must never be redirected again.
+		outbound = append(outbound, clause(network, notReservedPort(w.mark, network, "Src"), redirectedExpr(network, rules, addr+"DstAddr", network+".DstPort", withDsts)))
 	}
 	var inbound string
-	if ports.UDP != 0 {
-		outbound = append(outbound,
-			fmt.Sprintf("(udp and udp.SrcPort == %d)", ports.UDP),
-			fmt.Sprintf("(udp and %s and %s and %s)",
-				notReservedPort("udp", "Src"), notBypassed("Dst"), notBypassPort(w.bypassPorts)),
-		)
-		// A datagram tells nothing about who started the conversation it belongs to. The ones another machine sends are looked at as well, so what this machine answers is not taken for the flow of a client. The sockets of the proxy are left out, what they receive is the traffic of the relay and there is a lot of it.
-		inbound = fmt.Sprintf("(udp and %s and %s)",
-			notReservedPort("udp", "Dst"), notBypassed("Src"))
+	if rules.rules.Redirects(spec.UDP) {
+		// A datagram tells nothing about who started the conversation it belongs to. The ones another machine sends are looked at as well, so what this machine answers is not taken for the flow of a client. Only those whose answer the rules would redirect are: the ones from an address and a port the rules redirect the datagrams to. The sockets of the proxy are left out, what they receive is the traffic of the relay and there is a lot of it.
+		inbound = clause("udp", notReservedPort(w.mark, "udp", "Dst"), redirectedExpr(spec.UDP, rules, addr+"SrcAddr", "udp.SrcPort", withDsts))
 	}
 
 	directions := "(outbound and (" + strings.Join(outbound, " or ") + "))"
@@ -58,45 +103,158 @@ func (w *Redirector) filter(ports spec.Ports, bypass bypassRanges) string {
 	return "ip and !loopback and " + directions
 }
 
-// bypassExpr is the test that fails for the addresses that are never redirected, field is the address of the packet it looks at. The filter language has no notion of a network, and it can only negate a single test, so the networks come merged into as few ranges of addresses as possible and every range is turned into a pair of tests.
-func bypassExpr(field string, ranges []cidr.Range) string {
-	if len(ranges) == 0 {
+// clause joins the tests of a clause of the filter, those that always hold are left out.
+func clause(tests ...string) string {
+	kept := tests[:0:0]
+	for _, test := range tests {
+		if test != "true" {
+			kept = append(kept, test)
+		}
+	}
+	return "(" + strings.Join(kept, " and ") + ")"
+}
+
+// redirectedExpr is the test that holds for the traffic of network that rules, evaluated in order, redirect: the traffic of a rule that redirects and of no rule that lets it through before it. field and port are the address and the port of a packet the rules decide by, see Redirector.filter for withDsts.
+func redirectedExpr(network string, rules ruleSet, field, port string, withDsts bool) string {
+	var alternatives, passed []string
+	for i, r := range rules.rules {
+		if r.Network != network {
+			continue
+		}
+		dsts := rules.dsts[i]
+		if dsts != nil && len(dsts) == 0 {
+			// The rule matches nothing WinDivert sees.
+			continue
+		}
+		if r.To == 0 {
+			if dsts == nil && len(r.Ports) == 0 {
+				// Nothing after it is redirected.
+				break
+			}
+			if dsts != nil && !withDsts {
+				// The traffic the rule lets through cannot be told apart, the loop lets it through.
+				continue
+			}
+			var unmatched []string
+			if len(r.Ports) != 0 {
+				unmatched = append(unmatched, notPortsExpr(port, r.Ports))
+			}
+			if dsts != nil {
+				unmatched = append(unmatched, outsideExpr(field, dsts))
+			}
+			passed = append(passed, either(unmatched, "false"))
+			continue
+		}
+		var tests []string
+		if len(r.Ports) != 0 {
+			tests = append(tests, portsExpr(port, r.Ports))
+		}
+		if dsts != nil && withDsts {
+			tests = append(tests, insideExpr(field, dsts))
+		}
+		tests = append(tests, passed...)
+		var test string
+		switch len(tests) {
+		case 0:
+			// Everything the rules before let through is redirected.
+			return either(alternatives, "true")
+		case 1:
+			test = tests[0]
+		default:
+			test = "(" + strings.Join(tests, " and ") + ")"
+		}
+		// Without their destinations two rules may take the same traffic.
+		if !slices.Contains(alternatives, test) {
+			alternatives = append(alternatives, test)
+		}
+	}
+	return either(alternatives, "false")
+}
+
+// either is the test that holds when one of alternatives does, or last does.
+func either(alternatives []string, last string) string {
+	if last == "true" {
 		return "true"
 	}
-
-	tests := make([]string, 0, len(ranges))
-	for _, r := range ranges {
-		tests = append(tests, fmt.Sprintf("(%s < %s or %s > %s)", field, cidr.AddrString(r.First), field, cidr.AddrString(r.Last)))
+	switch len(alternatives) {
+	case 0:
+		return last
+	case 1:
+		return alternatives[0]
 	}
-	return strings.Join(tests, " and ")
+	return "(" + strings.Join(alternatives, " or ") + ")"
 }
 
-// bypassExpr6 is bypassExpr for the IPv6 ranges.
-func bypassExpr6(field string, ranges []cidr.Range6) string {
-	if len(ranges) == 0 {
-		return "true"
-	}
-	tests := make([]string, 0, len(ranges))
-	for _, r := range ranges {
-		tests = append(tests, fmt.Sprintf("(%s < %s or %s > %s)", field, r.First, field, r.Last))
-	}
-	return strings.Join(tests, " and ")
-}
-
-// notReservedPort is the test that fails for the ports the proxy binds its own sockets to, end is the end of the packet the port is looked for, Src or Dst.
-func notReservedPort(proto, end string) string {
-	return fmt.Sprintf("(%s.%sPort < %d or %s.%sPort > %d)",
-		proto, end, mark.ReservedPortLow, proto, end, mark.ReservedPortHigh)
-}
-
-// notBypassPort is the test that fails for the UDP ports that are never redirected.
-func notBypassPort(ports []int) string {
+// portsExpr is the test that holds for the ports of field in ports, every port when there is none.
+func portsExpr(field string, ports []spec.PortRange) string {
 	if len(ports) == 0 {
 		return "true"
 	}
 	tests := make([]string, 0, len(ports))
-	for _, port := range ports {
-		tests = append(tests, fmt.Sprintf("udp.DstPort != %d", port))
+	for _, p := range ports {
+		if p.First == p.Last {
+			tests = append(tests, fmt.Sprintf("%s == %d", field, p.First))
+		} else {
+			tests = append(tests, fmt.Sprintf("(%s >= %d and %s <= %d)", field, p.First, field, p.Last))
+		}
+	}
+	if len(tests) == 1 {
+		return tests[0]
+	}
+	return "(" + strings.Join(tests, " or ") + ")"
+}
+
+// notPortsExpr is the test that fails for the ports of field in ports, which are not empty. The filter language can only negate a single test, so every range is turned into a pair of tests.
+func notPortsExpr(field string, ports []spec.PortRange) string {
+	tests := make([]string, 0, len(ports))
+	for _, p := range ports {
+		if p.First == p.Last {
+			tests = append(tests, fmt.Sprintf("%s != %d", field, p.First))
+		} else {
+			tests = append(tests, fmt.Sprintf("(%s < %d or %s > %d)", field, p.First, field, p.Last))
+		}
+	}
+	if len(tests) == 1 {
+		return tests[0]
 	}
 	return "(" + strings.Join(tests, " and ") + ")"
+}
+
+// insideExpr is the test that holds for the addresses in ranges, field is the address of the packet it looks at. The filter language has no notion of a network, so the networks come merged into as few ranges of addresses as possible.
+func insideExpr(field string, ranges []addrRange) string {
+	tests := make([]string, 0, len(ranges))
+	for _, r := range ranges {
+		if r.first == r.last {
+			tests = append(tests, fmt.Sprintf("%s == %s", field, r.first))
+		} else {
+			tests = append(tests, fmt.Sprintf("(%s >= %s and %s <= %s)", field, r.first, field, r.last))
+		}
+	}
+	return either(tests, "false")
+}
+
+// outsideExpr is the test that fails for the addresses in ranges, see insideExpr. It can only negate a single test, so every range is turned into a pair of tests.
+func outsideExpr(field string, ranges []addrRange) string {
+	tests := make([]string, 0, len(ranges))
+	for _, r := range ranges {
+		if r.first == r.last {
+			tests = append(tests, fmt.Sprintf("%s != %s", field, r.first))
+		} else {
+			tests = append(tests, fmt.Sprintf("(%s < %s or %s > %s)", field, r.first, field, r.last))
+		}
+	}
+	switch len(tests) {
+	case 0:
+		return "true"
+	case 1:
+		return tests[0]
+	}
+	return "(" + strings.Join(tests, " and ") + ")"
+}
+
+// notReservedPort is the test that fails for the reserved ports of m, the ones the proxy binds its own sockets to, end is the end of the packet the port is looked for, Src or Dst.
+func notReservedPort(m mark.Mark, proto, end string) string {
+	ports := m.OrDefault().Ports
+	return fmt.Sprintf("(%s.%sPort < %d or %s.%sPort > %d)",
+		proto, end, ports.First, proto, end, ports.Last)
 }

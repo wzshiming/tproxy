@@ -1,18 +1,167 @@
 // Package spec carries the arguments of a redirection between the redirect package and the backends that implement it, a package of its own keeps the backends from importing the package that drives them.
 package spec
 
-// Ports are the local ports the traffic of the machine is redirected to.
-type Ports struct {
-	// TCP is the port of the transparent proxy, every outgoing TCP connection is sent to it, 0 leaves the TCP traffic of the machine alone.
-	TCP int
+import (
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
 
-	// UDP is the port of the transparent UDP relay, 0 leaves the UDP traffic of the machine alone.
-	UDP int
+	"github.com/wzshiming/netflow/netset"
+)
 
-	// DNS is the port of the DNS relay, 0 leaves the DNS traffic of the machine alone. It takes precedence over UDP for port 53.
-	//
-	// The queries the relay sends on are kept out of the redirection like the rest of the traffic of the proxy, by the sockets of the bypass package, so the queries a client sends to the server of the relay itself are relayed like the queries to any other server.
-	DNS int
+// The networks a Rule may match.
+const (
+	TCP = "tcp"
+	UDP = "udp"
+)
+
+// Networks are the networks a Rule may match, in the order the backends handle them.
+var Networks = []string{TCP, UDP}
+
+// PortRange is the range of ports from First to Last, both included.
+type PortRange = netset.PortRange
+
+// Rule decides what becomes of the outgoing traffic it matches: the traffic of Network to a destination of Destinations, or of the machine itself with Local, and to a destination port of Ports.
+type Rule struct {
+	// Network is TCP or UDP.
+	Network string
+	// Ports are the destination ports the rule matches, empty matches every port.
+	Ports []PortRange
+	// Destinations are the networks of the family of the Redirector the rule matches, valid and masked. Without them and without Local the rule matches every destination.
+	Destinations []netip.Prefix
+	// Local matches the addresses of the machine itself as well.
+	Local bool
+	// To is the local port the traffic the rule matches is redirected to, 0 lets it reach its destination.
+	To int
+}
+
+// AnyDestination reports whether the rule matches every destination.
+func (r Rule) AnyDestination() bool {
+	return len(r.Destinations) == 0 && !r.Local
+}
+
+// Matches reports whether the rule matches the traffic of network to port of dst, local telling whether dst is an address of the machine itself.
+func (r Rule) Matches(network string, dst netip.AddrPort, local bool) bool {
+	if r.Network != network {
+		return false
+	}
+	if len(r.Ports) != 0 && !slices.ContainsFunc(r.Ports, func(p PortRange) bool { return p.Contains(dst.Port()) }) {
+		return false
+	}
+	if r.AnyDestination() || r.Local && local {
+		return true
+	}
+	addr := dst.Addr().Unmap()
+	return slices.ContainsFunc(r.Destinations, func(p netip.Prefix) bool { return p.Contains(addr) })
+}
+
+// Single returns the port of a rule that matches one port and nothing else, 0 for any other rule. A datagram that was redirected by such a rule is known to have been sent to that port even where the system cannot tell where it was sent.
+func (r Rule) Single() uint16 {
+	if len(r.Ports) == 0 {
+		return 0
+	}
+	port := r.Ports[0].First
+	for _, p := range r.Ports {
+		if p.First != port || p.Last != port {
+			return 0
+		}
+	}
+	return port
+}
+
+func (r Rule) String() string {
+	var b strings.Builder
+	if r.To == 0 {
+		b.WriteString("pass ")
+	} else {
+		b.WriteString("redirect ")
+	}
+	b.WriteString(r.Network)
+	var dsts []string
+	for _, p := range r.Destinations {
+		dsts = append(dsts, p.String())
+	}
+	if r.Local {
+		dsts = append(dsts, "local")
+	}
+	if len(dsts) != 0 {
+		b.WriteString(" to " + strings.Join(dsts, ","))
+	}
+	if len(r.Ports) != 0 {
+		ports := make([]string, len(r.Ports))
+		for i, p := range r.Ports {
+			ports[i] = p.String()
+		}
+		b.WriteString(" port " + strings.Join(ports, ","))
+	}
+	if r.To != 0 {
+		b.WriteString(" -> " + strconv.Itoa(r.To))
+	}
+	return b.String()
+}
+
+// Rules are the rules of a redirection, evaluated in order: the first rule that matches the traffic decides what becomes of it, the traffic no rule matches reaches its destination.
+type Rules []Rule
+
+// Of returns the rules of network, in order.
+func (rs Rules) Of(network string) Rules {
+	var kept Rules
+	for _, r := range rs {
+		if r.Network == network {
+			kept = append(kept, r)
+		}
+	}
+	return kept
+}
+
+// Redirects reports whether a rule redirects traffic of network.
+func (rs Rules) Redirects(network string) bool {
+	return slices.ContainsFunc(rs, func(r Rule) bool { return r.Network == network && r.To != 0 })
+}
+
+// Ports returns the local ports the rules redirect the traffic of network to, sorted and free of duplicates.
+func (rs Rules) Ports(network string) []int {
+	var ports []int
+	for _, r := range rs {
+		if r.Network == network && r.To != 0 {
+			ports = append(ports, r.To)
+		}
+	}
+	slices.Sort(ports)
+	return slices.Compact(ports)
+}
+
+// Decide returns the local port the traffic of network to dst is redirected to, 0 when it reaches its destination. local tells whether dst is an address of the machine itself.
+func (rs Rules) Decide(network string, dst netip.AddrPort, local bool) int {
+	for _, r := range rs {
+		if r.Matches(network, dst, local) {
+			return r.To
+		}
+	}
+	return 0
+}
+
+// Relays reports whether port is a local port the rules redirect the traffic of network to.
+func (rs Rules) Relays(network string, port uint16) bool {
+	return port != 0 && slices.ContainsFunc(rs, func(r Rule) bool { return r.Network == network && r.To == int(port) })
+}
+
+// Trim returns the rules that decide anything, in order: the rules that let traffic through after the last rule of their network that redirects it change nothing, the traffic no rule matches reaches its destination as well.
+func (rs Rules) Trim() Rules {
+	last := map[string]int{}
+	for i, r := range rs {
+		if r.To != 0 {
+			last[r.Network] = i
+		}
+	}
+	var kept Rules
+	for i, r := range rs {
+		if l, ok := last[r.Network]; ok && i <= l {
+			kept = append(kept, r)
+		}
+	}
+	return kept
 }
 
 // Family is the address family a Redirector redirects the traffic of, each family has a Redirector of its own.

@@ -63,7 +63,7 @@ func watchRoutes(changed func()) (stop func(), err error) {
 	return sync.OnceFunc(func() { sock.Close() }), nil
 }
 
-// routeChange reports whether a message of the routing socket, of the type of its header, may move the default route.
+// routeChange reports whether a message of the routing socket, of the type of its header, may change the addresses of the interfaces.
 func routeChange(typ byte) bool {
 	switch typ {
 	case syscall.RTM_ADD, syscall.RTM_DELETE, syscall.RTM_CHANGE, syscall.RTM_IFINFO, syscall.RTM_NEWADDR, syscall.RTM_DELADDR:

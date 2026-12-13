@@ -8,13 +8,14 @@ import (
 	"time"
 
 	"github.com/wzshiming/tproxy/bypass"
+	"github.com/wzshiming/tproxy/internal/mark"
 )
 
 // TestRedirect checks that a connection to an address that is not bypassed ends up at the local proxy, and that the proxy can tell where the client wanted to go.
 func TestRedirect(t *testing.T) {
 	requirePrivileges(t)
 
-	r, err := New("", IPv4, bypassAllExcept(t, testDestination), nil)
+	r, err := New("", IPv4, mark.Mark{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -23,7 +24,7 @@ func TestRedirect(t *testing.T) {
 	destinations := make(chan string, 1)
 	proxy := startRedirectedProxy(t, r, destinations)
 
-	if err := r.Redirect(Ports{TCP: testPortOf(t, proxy.Addr())}); err != nil {
+	if err := r.Redirect(onlyTestDestination(t, testPortOf(t, proxy.Addr()))); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 
@@ -52,7 +53,7 @@ func TestRedirect(t *testing.T) {
 func TestBypass(t *testing.T) {
 	requirePrivileges(t)
 
-	r, err := New("", IPv4, bypassAllExcept(t, testDestination), nil)
+	r, err := New("", IPv4, mark.Mark{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -62,7 +63,7 @@ func TestBypass(t *testing.T) {
 	proxy := startRedirectedProxy(t, r, destinations)
 	server := startEchoServer(t, "127.0.0.1:0")
 
-	if err := r.Redirect(Ports{TCP: testPortOf(t, proxy.Addr())}); err != nil {
+	if err := r.Redirect(onlyTestDestination(t, testPortOf(t, proxy.Addr()))); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 
@@ -87,7 +88,7 @@ func TestBypass(t *testing.T) {
 func TestDialerBypass(t *testing.T) {
 	requirePrivileges(t)
 
-	r, err := New("", IPv4, bypassAllExcept(t, testDestination), nil)
+	r, err := New("", IPv4, mark.Mark{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -96,7 +97,7 @@ func TestDialerBypass(t *testing.T) {
 	destinations := make(chan string, 1)
 	proxy := startRedirectedProxy(t, r, destinations)
 
-	if err := r.Redirect(Ports{TCP: testPortOf(t, proxy.Addr())}); err != nil {
+	if err := r.Redirect(onlyTestDestination(t, testPortOf(t, proxy.Addr()))); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 
@@ -118,7 +119,7 @@ func TestDialerBypass(t *testing.T) {
 func TestLifecycle(t *testing.T) {
 	requirePrivileges(t)
 
-	r, err := New("", IPv4, bypassAllExcept(t, testDestination), nil)
+	r, err := New("", IPv4, mark.Mark{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -129,7 +130,7 @@ func TestLifecycle(t *testing.T) {
 	}
 	defer ln.Close()
 
-	if err := r.Redirect(Ports{TCP: testPortOf(t, ln.Addr())}); err != nil {
+	if err := r.Redirect(onlyTestDestination(t, testPortOf(t, ln.Addr()))); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	if err := r.Close(); err != nil {

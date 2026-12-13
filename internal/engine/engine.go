@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"slices"
@@ -16,20 +17,66 @@ import (
 
 	"github.com/wzshiming/netflow"
 	"github.com/wzshiming/netflow/flowlog"
-	"github.com/wzshiming/netflow/prefixes"
 	"github.com/wzshiming/tproxy/internal/capture"
+	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect"
+	"github.com/wzshiming/tproxy/internal/rule"
 )
 
-// Config is tproxy.Config, which converts to it, see there.
+// Config is tproxy.Config, see there.
 type Config struct {
-	Backend        string
-	Listen         string
-	UDP            bool
-	DNS            bool
-	Bypass         []netip.Prefix
-	Include        []netip.Prefix
-	UDPBypassPorts []int
+	Backend string
+	Listen  string
+	Rules   []rule.Rule
+	Sets    rule.Sets
+	Mark    mark.Mark
+}
+
+// resolved returns cfg with the sets its rules name resolved, see rule.Resolve, and no Sets; it reports why cfg cannot be opened.
+func (cfg Config) resolved() (Config, error) {
+	if err := rule.Check(cfg.Rules, cfg.Sets); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.Mark.Check(); err != nil {
+		return Config{}, fmt.Errorf("tproxy: %w", err)
+	}
+	rules, err := rule.Resolve(cfg.Rules, cfg.Sets)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Rules, cfg.Sets = rules, nil
+	return cfg, nil
+}
+
+// captures reports whether a rule of cfg captures the traffic of network.
+func (cfg Config) captures(network rule.Network) bool {
+	return rule.Captures(cfg.Rules, network)
+}
+
+// packetTargets returns the destination ports the UDP sockets of cfg are opened for, one socket for each: the port of the rules that capture the datagrams to a single port, whose destination is known by that port where the backend cannot tell it, and 0 for the other rules, which come first.
+func (cfg Config) packetTargets() []uint16 {
+	var targets []uint16
+	for _, r := range cfg.Rules {
+		if !r.Network.Matches(rule.UDP) || r.Action != rule.Capture {
+			continue
+		}
+		target := r.Single()
+		if slices.Contains(targets, target) {
+			continue
+		}
+		if target == 0 {
+			targets = slices.Insert(targets, 0, 0)
+		} else {
+			targets = append(targets, target)
+		}
+	}
+	return targets
+}
+
+// of returns cfg for the traffic of family, see rule.Of.
+func (cfg Config) of(family redirect.Family) Config {
+	cfg.Rules = rule.Of(cfg.Rules, family)
+	return cfg
 }
 
 func (cfg Config) listenAddr() string {
@@ -39,53 +86,70 @@ func (cfg Config) listenAddr() string {
 	return cfg.Listen
 }
 
-// bypassRoutes returns Bypass less Include in the form of the redirect backends, Bypass itself without Include.
-// The backends refuse a prefix that is not valid, so one of either list is kept for them to.
-func (cfg Config) bypassRoutes() []string {
-	bypass := cfg.Bypass
-	if len(cfg.Include) != 0 {
-		bypass = prefixes.Difference(cfg.Bypass, cfg.Include)
-		for _, p := range slices.Concat(cfg.Bypass, cfg.Include) {
-			if !p.IsValid() {
-				bypass = append(bypass, p)
-			}
-		}
-	}
-	routes := make([]string, len(bypass))
-	for i, p := range bypass {
-		routes[i] = p.String()
-	}
-	return routes
-}
-
 // Capture is an open capture: until it is closed, the rules of the machine redirect its traffic to the listener and sockets of the Capture, those of the family of the traffic.
 type Capture struct {
 	// Backend is the name of the redirect backend that captures the traffic.
 	Backend string
 
-	// v4 captures the IPv4 traffic and v6 the IPv6 traffic, v6 is nil where the machine or the backend has no IPv6.
+	// mut guards what follows: Update and Close change it while Serve serves.
+	mut sync.Mutex
+	// cfg is the Config of the rules that are installed, resolved, see Config.resolved.
+	cfg Config
+	// v4 captures the IPv4 traffic and v6 the IPv6 traffic, either is nil when no rule captures the traffic of its family, and v6 where the machine or the backend has no IPv6.
 	v4, v6 *familyCapture
+	// noIPv6 is set when the IPv6 traffic would be captured but the machine or the backend has no IPv6.
+	noIPv6 bool
+	// serving is what Serve serves the sockets with, nil until it starts: the sockets an Update opens are served with it as well.
+	serving  *serving
+	closed   bool
+	closeErr error
 
-	served    atomic.Bool
-	closeOnce sync.Once
-	closeErr  error
+	served atomic.Bool
+}
+
+// serving is what the sockets of a Capture are served with.
+type serving struct {
+	relays  *relayGroup
+	handler netflow.Handler
+	opts    Options
 }
 
 // familyCapture is the listener, the sockets and the rules of the traffic of one address family.
 type familyCapture struct {
 	family redirect.Family
-	ln     net.Listener
-	// pc is the socket of the UDP traffic, nil without Config.UDP.
-	pc net.PacketConn
-	// dns is the socket of the DNS queries, nil without Config.DNS. With Config.UDP as well it takes the queries pc would otherwise take, whatever server they are sent to.
-	dns   net.PacketConn
+	sockets
 	rules redirect.Redirector
+	// installed are the rules rules redirect with.
+	installed redirect.Rules
+	// named are the rules of the family, see Config.of, when one of them has a name the flows carry; nil otherwise. An Update changes them while the flows are served.
+	named atomic.Pointer[[]rule.Rule]
+	// stops ends the captures of the sockets that are served, by socket.
+	stops map[io.Closer]func()
+}
+
+// sockets are the listener and the sockets of the traffic of a family.
+type sockets struct {
+	// ln is the listener of the TCP traffic, nil when no rule captures it.
+	ln net.Listener
+	// packets are the sockets of the UDP traffic, one for each of Config.packetTargets.
+	packets []packetSocket
+}
+
+// packetSocket is a socket of the UDP traffic.
+type packetSocket struct {
+	pc net.PacketConn
+	// target is the destination port of every datagram the socket receives, 0 when they are sent to any port.
+	target uint16
 }
 
 // Open redirects the traffic of the machine that cfg describes to a listener and sockets of its own, which wait for Serve to serve their flows.
 // A machine has one set of rules, so Open fails while another Capture is open.
 // Close, or Serve, removes the rules; those of a process that died without either are removed by Clean, or by the next Open.
 func Open(ctx context.Context, cfg Config) (*Capture, error) {
+	// A Config that cannot be opened is refused before the privileges are needed.
+	if _, err := cfg.resolved(); err != nil {
+		return nil, err
+	}
 	if err := redirect.CheckPrivileges(); err != nil {
 		return nil, fmt.Errorf("tproxy: %w", err)
 	}
@@ -94,8 +158,11 @@ func Open(ctx context.Context, cfg Config) (*Capture, error) {
 
 // open is Open without the check of the privileges, which tests of fake rules do not need.
 func open(ctx context.Context, cfg Config) (*Capture, error) {
-	c := &Capture{Backend: redirect.Name(cfg.Backend)}
-	var err error
+	cfg, err := cfg.resolved()
+	if err != nil {
+		return nil, err
+	}
+	c := &Capture{Backend: redirect.Name(cfg.Backend), cfg: cfg}
 	if c.v4, err = openFamily(ctx, cfg, redirect.IPv4); err != nil {
 		return nil, err
 	}
@@ -104,74 +171,140 @@ func open(ctx context.Context, cfg Config) (*Capture, error) {
 			c.Close()
 			return nil, err
 		}
-		c.v6 = nil
+		c.v6, c.noIPv6 = nil, true
+	}
+	if len(c.families()) == 0 {
+		return nil, errNothingCaptured
 	}
 	return c, nil
 }
+
+// errNothingCaptured is why rules that capture none of the traffic the machine has are refused.
+var errNothingCaptured = errors.New("tproxy: no rule captures the traffic of a family the machine has")
 
 // noIPv6 reports whether err is why the IPv6 traffic cannot be captured at all: a machine without IPv6, or with it turned off, cannot open a socket on it, and a backend may not redirect it.
 func noIPv6(err error) bool {
 	return errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.EPROTONOSUPPORT)
 }
 
-// openFamily opens the listener and sockets of cfg for the traffic of family, and redirects that traffic to them.
+// openFamily opens the listener and sockets of cfg for the traffic of family, and redirects that traffic to them. It opens nothing and returns nil when no rule captures the traffic of family.
 func openFamily(ctx context.Context, cfg Config, family redirect.Family) (*familyCapture, error) {
+	cfg = cfg.of(family)
+	if !cfg.captures(rule.TCP) && !cfg.captures(rule.UDP) {
+		return nil, nil
+	}
 	f := &familyCapture{family: family}
-	if err := f.openSockets(ctx, cfg); err != nil {
-		f.closeSockets()
+	s, opened, err := openSockets(ctx, cfg, family, sockets{})
+	if err != nil {
+		closeAll(opened)
 		return nil, err
 	}
+	f.sockets = s
+	f.setNamed(cfg.Rules)
+	f.installed = s.redirectRules(cfg, family)
 	// Every socket is open by now: what is redirected from here on waits in them for Serve.
-	ports := redirect.Ports{TCP: portOf(f.ln.Addr())}
-	if f.pc != nil {
-		ports.UDP = portOf(f.pc.LocalAddr())
-	}
-	if f.dns != nil {
-		ports.DNS = portOf(f.dns.LocalAddr())
-	}
-	var err error
-	if f.rules, err = machine.install(cfg, family, ports); err != nil {
-		f.closeSockets()
+	if f.rules, err = machine.install(cfg, family, f.installed); err != nil {
+		closeAll(opened)
 		return nil, err
 	}
 	return f, nil
 }
 
-// openSockets opens the listener and sockets of cfg on the addresses of the family.
-func (f *familyCapture) openSockets(ctx context.Context, cfg Config) (err error) {
+// redirectRules returns the rules of the backends of cfg for the traffic of f, see Config.of, which redirect to the listener and the sockets of f.
+func (f *familyCapture) redirectRules(cfg Config) redirect.Rules {
+	return f.sockets.redirectRules(cfg, f.family)
+}
+
+// redirectRules returns the rules of the backends of cfg for the traffic of family, see Config.of, which redirect to the listener and the sockets of s.
+func (s sockets) redirectRules(cfg Config, family redirect.Family) redirect.Rules {
+	cfg = cfg.of(family)
+	rules := make(redirect.Rules, 0, len(cfg.Rules))
+	for _, r := range cfg.Rules {
+		for _, network := range r.Network.Networks() {
+			to := 0
+			switch {
+			case r.Action == rule.Pass:
+			case network == rule.TCP:
+				to = portOf(s.ln.Addr())
+			case network == rule.UDP:
+				target := r.Single()
+				for _, p := range s.packets {
+					if p.target == target {
+						to = portOf(p.pc.LocalAddr())
+					}
+				}
+			}
+			rules = append(rules, redirect.Rule{Network: string(network), Ports: r.Ports, Destinations: r.Destinations, Local: r.Local, To: to})
+		}
+	}
+	return rules
+}
+
+// openSockets returns the listener and sockets of cfg, see Config.of, on the addresses of family: those of reuse that cfg needs, and new ones for the rest, which opened holds, the ones that are open when it fails as well.
+func openSockets(ctx context.Context, cfg Config, family redirect.Family, reuse sockets) (s sockets, opened []io.Closer, err error) {
 	var lc net.ListenConfig
 	// Each family has sockets of its own, those of the other family must not take its traffic.
 	suffix := "4"
-	if f.family == redirect.IPv6 {
+	if family == redirect.IPv6 {
 		suffix = "6"
 	}
-	listen, dns := f.addr(cfg.listenAddr()), f.addr(redirect.ListenAddr)
-	if f.ln, err = lc.Listen(ctx, "tcp"+suffix, listen); err != nil {
-		return fmt.Errorf("tproxy: listen on %s: %w", listen, err)
-	}
-	if err := redirect.CheckListenAddr(f.family, f.ln.Addr()); err != nil {
-		return fmt.Errorf("tproxy: %w", err)
-	}
-	if cfg.UDP {
-		if f.pc, err = lc.ListenPacket(ctx, "udp"+suffix, listen); err != nil {
-			return fmt.Errorf("tproxy: listen for UDP on %s: %w", listen, err)
-		}
-		if err := redirect.CheckPacketAddr(f.family, f.pc.LocalAddr()); err != nil {
-			return fmt.Errorf("tproxy: %w", err)
+	listen := familyAddr(family, cfg.listenAddr())
+	if cfg.captures(rule.TCP) {
+		s.ln = reuse.ln
+		if s.ln == nil {
+			if s.ln, err = lc.Listen(ctx, "tcp"+suffix, listen); err != nil {
+				return s, opened, fmt.Errorf("tproxy: listen on %s: %w", listen, err)
+			}
+			opened = append(opened, s.ln)
+			if err := redirect.CheckListenAddr(family, s.ln.Addr()); err != nil {
+				return s, opened, fmt.Errorf("tproxy: %w", err)
+			}
 		}
 	}
-	// The DNS queries get a socket of their own even with the rest of the UDP traffic: their rules come before those of the bypassed networks, where the server of the machine, of the local network or of a VPN such as the 100.100.100.100 of Tailscale usually is.
-	if cfg.DNS {
-		if f.dns, err = lc.ListenPacket(ctx, "udp"+suffix, dns); err != nil {
-			return fmt.Errorf("tproxy: listen for DNS on %s: %w", dns, err)
+	for _, target := range cfg.packetTargets() {
+		if i := slices.IndexFunc(reuse.packets, func(p packetSocket) bool { return p.target == target }); i >= 0 {
+			s.packets = append(s.packets, reuse.packets[i])
+			continue
+		}
+		if target != 0 {
+			// The datagrams to a single port get a socket of their own even with the rest of the UDP traffic, on a port the system picks: the destination of what it receives is known by that port where the backend cannot tell it. A rule of the DNS queries usually comes before the rules that let the local networks through, where the server of the machine, of the local network or of a VPN such as the 100.100.100.100 of Tailscale usually is.
+			addr := familyAddr(family, redirect.ListenAddr)
+			pc, err := lc.ListenPacket(ctx, "udp"+suffix, addr)
+			if err != nil {
+				return s, opened, fmt.Errorf("tproxy: listen for UDP to port %d on %s: %w", target, addr, err)
+			}
+			opened = append(opened, pc)
+			s.packets = append(s.packets, packetSocket{pc: pc, target: target})
+			continue
+		}
+		pc, err := lc.ListenPacket(ctx, "udp"+suffix, listen)
+		if err != nil {
+			return s, opened, fmt.Errorf("tproxy: listen for UDP on %s: %w", listen, err)
+		}
+		opened = append(opened, pc)
+		s.packets = append(s.packets, packetSocket{pc: pc})
+		if err := redirect.CheckPacketAddr(family, pc.LocalAddr()); err != nil {
+			return s, opened, fmt.Errorf("tproxy: %w", err)
 		}
 	}
-	return nil
+	return s, opened, nil
 }
 
-// addr returns the address the sockets of the family are opened on for addr, an IPv4 address with its port. The IPv6 sockets are opened on every address for every address, and on the IPv6 loopback address, ::1, otherwise.
+// closeAll closes every socket of sockets.
+func closeAll(sockets []io.Closer) {
+	for _, s := range sockets {
+		s.Close()
+	}
+}
+
+// addr returns the address the sockets of the family of f are opened on for addr, see familyAddr.
 func (f *familyCapture) addr(addr string) string {
-	if f.family != redirect.IPv6 {
+	return familyAddr(f.family, addr)
+}
+
+// familyAddr returns the address the sockets of family are opened on for addr, an IPv4 address with its port. The IPv6 sockets are opened on every address for every address, and on the IPv6 loopback address, ::1, otherwise.
+func familyAddr(family redirect.Family, addr string) string {
+	if family != redirect.IPv6 {
 		return addr
 	}
 	host, port, err := net.SplitHostPort(addr)
@@ -187,14 +320,18 @@ func (f *familyCapture) addr(addr string) string {
 
 // Close removes the rules, putting the system back the way it was, and closes the listener and sockets of c, ending a Serve of c; it reports the rules it could not remove, and is safe to call more than once.
 func (c *Capture) Close() error {
-	c.closeOnce.Do(func() {
-		var errs []error
-		for _, f := range c.families() {
-			errs = append(errs, machine.remove(f.rules))
-			f.closeSockets()
-		}
-		c.closeErr = errors.Join(errs...)
-	})
+	c.mut.Lock()
+	defer c.mut.Unlock()
+	if c.closed {
+		return c.closeErr
+	}
+	c.closed = true
+	var errs []error
+	for _, f := range c.families() {
+		errs = append(errs, machine.remove(f.rules))
+		f.closeSockets()
+	}
+	c.closeErr = errors.Join(errs...)
 	return c.closeErr
 }
 
@@ -209,23 +346,102 @@ func (c *Capture) families() []*familyCapture {
 	return families
 }
 
+// setNamed keeps the rules of f for the names of its flows when one of them has a name, see ruleName.
+func (f *familyCapture) setNamed(rules []rule.Rule) {
+	if rule.Named(rules) {
+		f.named.Store(&rules)
+	} else {
+		f.named.Store(nil)
+	}
+}
+
+// nameFlows returns h with the ctx of each flow carrying the name of the rule that captured it, see rule.WithName.
+func (f *familyCapture) nameFlows(h netflow.Handler) netflow.Handler {
+	return netflow.HandlerFunc(func(ctx context.Context, flow netflow.Flow) {
+		if name := f.ruleName(flow); name != "" {
+			ctx = rule.WithName(ctx, name)
+		}
+		h.ServeFlow(ctx, flow)
+	})
+}
+
+// ruleName returns the name of the rule of f that captured flow, empty when it has none.
+// The rules are matched again with the target of the flow, as the redirection did. A flow whose target the backend could not tell, an unspecified address with the port of its socket, was captured by a rule of that port whatever its destinations: the first one that captures it is taken.
+// A flow that was captured just before an Update is named by the rules of the Update.
+func (f *familyCapture) ruleName(flow netflow.Flow) string {
+	p := f.named.Load()
+	if p == nil {
+		return ""
+	}
+	named := *p
+	t := rule.Traffic{Network: rule.Network(flow.Network()), Dst: flow.Target()}
+	if t.Dst.Addr().IsUnspecified() {
+		for _, r := range named {
+			r.Destinations, r.Local = nil, false
+			if r.Action == rule.Capture && r.Matches(t) {
+				return r.Name
+			}
+		}
+		return ""
+	}
+	if slices.ContainsFunc(named, func(r rule.Rule) bool { return r.Local }) {
+		t.Local = isLocal(t.Dst.Addr())
+	}
+	if r, ok := rule.First(named, t); ok && r.Action == rule.Capture {
+		return r.Name
+	}
+	return ""
+}
+
+// isLocal reports whether addr is an address of the machine, which a Local rule matches. A test puts a fake in its place.
+var isLocal = func(addr netip.Addr) bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return slices.ContainsFunc(addrs, func(a net.Addr) bool {
+		p, err := netip.ParsePrefix(a.String())
+		return err == nil && p.Addr().Unmap() == addr
+	})
+}
+
+// closeSockets closes the listener and the sockets of f, the captures that serve them stop with an error that wraps net.ErrClosed.
 func (f *familyCapture) closeSockets() {
 	if f.ln != nil {
 		f.ln.Close()
 	}
-	for _, pc := range []net.PacketConn{f.pc, f.dns} {
-		if pc != nil {
-			pc.Close()
-		}
+	for _, s := range f.packets {
+		s.pc.Close()
 	}
 }
 
-// Clean removes the rules left over by a run of cfg.Backend that did not shut down cleanly.
-func Clean(cfg Config) error {
+// stop closes socket, a socket of f, and ends its capture if it is served without counting it as a capture that failed. The TCP connections that capture accepted go on.
+func (f *familyCapture) stop(socket io.Closer) {
+	if stop, ok := f.stops[socket]; ok {
+		delete(f.stops, socket)
+		stop()
+		return
+	}
+	socket.Close()
+}
+
+// stopSockets stops every socket of f, see stop.
+func (f *familyCapture) stopSockets() {
+	if f.ln != nil {
+		f.stop(f.ln)
+	}
+	for _, s := range f.packets {
+		f.stop(s.pc)
+	}
+}
+
+// Clean removes the rules left over by a run of the backend that did not shut down cleanly.
+func Clean(backend string) error {
 	if err := redirect.CheckPrivileges(); err != nil {
 		return fmt.Errorf("tproxy: %w", err)
 	}
-	if err := redirect.Clean(cfg.Backend, cfg.bypassRoutes()); err != nil {
+	if err := redirect.Clean(backend); err != nil {
 		return fmt.Errorf("tproxy: %w", err)
 	}
 	return nil
@@ -271,16 +487,27 @@ func Serve(ctx context.Context, c *Capture, handler netflow.Handler, opts Option
 		}
 	}()
 
+	c.mut.Lock()
+	if c.closed {
+		c.mut.Unlock()
+		return fmt.Errorf("tproxy: the Capture is closed: %w", net.ErrClosed)
+	}
 	opts.logf("using the %s redirect backend", c.Backend)
-	if c.v6 == nil {
+	if c.noIPv6 {
 		opts.logf("only the IPv4 traffic is captured, the machine or the %s redirect backend has no IPv6", c.Backend)
 	}
+	c.serving = &serving{relays: relays, handler: handler, opts: opts}
 	var listeners []string
 	for _, f := range c.families() {
-		f.serve(relays, handler, opts)
-		listeners = append(listeners, f.ln.Addr().String())
+		f.serve(c.serving)
+		if f.ln != nil {
+			listeners = append(listeners, f.ln.Addr().String())
+		}
 	}
-	opts.logf("all traffic is redirected to %s", strings.Join(listeners, " and "))
+	c.mut.Unlock()
+	if len(listeners) != 0 {
+		opts.logf("the TCP traffic is redirected to %s", strings.Join(listeners, " and "))
+	}
 
 	select {
 	case <-ctx.Done():
@@ -298,39 +525,60 @@ func Serve(ctx context.Context, c *Capture, handler netflow.Handler, opts Option
 }
 
 // serve starts the captures of the listener and sockets of f.
-func (f *familyCapture) serve(relays *relayGroup, handler netflow.Handler, opts Options) {
-	// The captures of the IPv4 traffic keep the names they had before there was IPv6.
-	prefix := ""
+func (f *familyCapture) serve(s *serving) {
+	if f.ln != nil {
+		f.serveListener(s)
+	}
+	for _, p := range f.packets {
+		f.servePacket(s, p)
+	}
+}
+
+// prefix starts the names of the captures of f: those of the IPv4 traffic keep the names they had before there was IPv6.
+func (f *familyCapture) prefix() string {
 	if f.family == redirect.IPv6 {
-		prefix = "IPv6 "
+		return "IPv6 "
 	}
+	return ""
+}
+
+// serveListener starts the capture of the listener of f.
+func (f *familyCapture) serveListener(s *serving) {
 	tcp := &capture.TCP{
-		Handler:             handler,
+		Handler:             f.nameFlows(s.handler),
 		OriginalDestination: f.rules.OriginalDestination,
-		AnswerTimeout:       opts.AnswerTimeout,
-		Logger:              opts.Logger,
+		AnswerTimeout:       s.opts.AnswerTimeout,
+		Logger:              s.opts.Logger,
 	}
-	relays.start(prefix+"TCP", func(ctx context.Context) error { return tcp.Serve(ctx, f.ln) })
-	for _, s := range []struct {
-		name     string
-		pc       net.PacketConn
-		fallback uint16
-	}{{"UDP", f.pc, 0}, {"DNS", f.dns, 53}} {
-		if s.pc == nil {
-			continue
-		}
-		udp := &capture.Packet{
-			Handler:      handler,
-			Flow:         f.rules.PacketFlow,
-			FallbackPort: s.fallback,
-			MaxSessions:  opts.MaxUDPSessions,
-			QueueLen:     opts.SessionQueueLen,
-			Logger:       opts.Logger,
-		}
-		pc := s.pc
-		relays.start(prefix+s.name, func(ctx context.Context) error { return udp.Serve(ctx, pc) })
-		opts.logf("capturing %s%s on %s", prefix, s.name, pc.LocalAddr())
+	ln := f.ln
+	f.track(ln, s.relays.start(f.prefix()+"TCP", ln, func(ctx context.Context) error { return tcp.Serve(ctx, ln) }))
+}
+
+// servePacket starts the capture of p, a socket of f.
+func (f *familyCapture) servePacket(s *serving, p packetSocket) {
+	udp := &capture.Packet{
+		Handler:      f.nameFlows(s.handler),
+		Flow:         f.rules.PacketFlow,
+		FallbackPort: p.target,
+		MaxSessions:  s.opts.MaxUDPSessions,
+		QueueLen:     s.opts.SessionQueueLen,
+		Logger:       s.opts.Logger,
 	}
+	name := f.prefix() + "UDP"
+	if p.target != 0 {
+		name += fmt.Sprintf(" to port %d", p.target)
+	}
+	pc := p.pc
+	f.track(pc, s.relays.start(name, pc, func(ctx context.Context) error { return udp.Serve(ctx, pc) }))
+	s.opts.logf("capturing %s on %s", name, pc.LocalAddr())
+}
+
+// track keeps stop, which ends the capture of socket, see stop.
+func (f *familyCapture) track(socket io.Closer, stop func()) {
+	if f.stops == nil {
+		f.stops = map[io.Closer]func(){}
+	}
+	f.stops[socket] = stop
 }
 
 // relayGroup runs the captures of a call and reports the first one that stops on its own.
@@ -346,18 +594,24 @@ func (g *relayGroup) wait() {
 	g.running.Wait()
 }
 
-func (g *relayGroup) start(name string, serve func(ctx context.Context) error) {
+// start runs serve, the capture of socket, and returns what stops it: it closes socket, and the capture that stops over it did not stop on its own.
+func (g *relayGroup) start(name string, socket io.Closer, serve func(ctx context.Context) error) (stop func()) {
+	var stopped atomic.Bool
 	g.running.Add(1)
 	go func() {
 		defer g.running.Done()
 		// A capture returns nil when it stops because its context is done.
-		if err := serve(g.ctx); err != nil {
+		if err := serve(g.ctx); err != nil && !stopped.Load() {
 			select {
 			case g.failed <- fmt.Errorf("tproxy: the %s capture stopped: %w", name, err):
 			default:
 			}
 		}
 	}()
+	return func() {
+		stopped.Store(true)
+		socket.Close()
+	}
 }
 
 func portOf(addr net.Addr) int {

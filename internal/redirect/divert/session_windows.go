@@ -6,11 +6,12 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 
-	"github.com/wzshiming/tproxy/internal/cidr"
+	"github.com/wzshiming/tproxy/internal/redirect/spec"
 	"github.com/wzshiming/windivert"
 	"golang.org/x/sys/windows"
 )
@@ -21,14 +22,13 @@ type divertSession struct {
 	// priority is the priority of the handle, the loop that replaces this one starts right below it, see Redirector.Redirect.
 	priority int16
 
-	snetPort uint16
-	udpPort  uint16
-	dnsPort  uint16
-
-	// bypass are the networks that are never redirected when the loop has to tell them apart itself, empty when the filter of the handle does, see Redirector.open.
-	bypass bypassRanges
+	// rules decide which flows are reflected, and to which relay. The loop decides with all of them, the filter of the handle may take more than they redirect, see Redirector.open.
+	rules ruleSet
 	// ipv6 reflects the IPv6 traffic, the IPv4 traffic otherwise.
 	ipv6 bool
+	// draining is set once a loop with other rules replaced this one while flows it redirected were going on that the rules of the new loop do not redirect: the loop only reflects those flows then, until they are over, see Redirector.Redirect. latest are the rules of the loop that replaced it, or of the one after.
+	draining atomic.Bool
+	latest   *atomic.Pointer[ruleSet]
 
 	wg     sync.WaitGroup
 	mut    sync.Mutex
@@ -191,8 +191,8 @@ func (s *divertSession) rewriteTransport(proto uint8, src, dst, header []byte, a
 	}
 
 	if !addr.Outbound() {
-		// The filter only lets the datagrams in that another machine sent, to tell what this machine answers apart from what its clients start.
-		if proto == syscall.IPPROTO_UDP && !s.bypassed(src) {
+		// The filter only lets the datagrams in that another machine sent, to tell what this machine answers apart from what its clients start. Only those whose answer the rules redirect matter, the filter may take more when it could not test the addresses.
+		if proto == syscall.IPPROTO_UDP && s.rules.decide(spec.UDP, addrOf(src), srcPort) != 0 {
 			redirected.receive(src, srcPort, dstPort, now)
 		}
 		return actionPass
@@ -211,9 +211,12 @@ func (s *divertSession) rewriteTransport(proto uint8, src, dst, header []byte, a
 		return actionReflect
 	}
 
-	localPort := s.localPort(proto, dstPort)
-	// A DNS query is redirected whatever server it is sent to, see Redirector.filter.
-	if localPort == 0 || (s.bypassed(dst) && !s.isQuery(proto, dstPort)) {
+	if s.draining.Load() {
+		return s.rewriteKept(proto, src, dst, header, srcPort, dstPort, flags, addr, now)
+	}
+
+	localPort := s.localPort(proto, dst, dstPort)
+	if localPort == 0 {
 		return actionPass
 	}
 
@@ -221,8 +224,8 @@ func (s *divertSession) rewriteTransport(proto uint8, src, dst, header []byte, a
 	var seen uint16
 	if proto == syscall.IPPROTO_TCP && flags&(tcpSYN|tcpACK) == tcpSYN {
 		// A client opens a connection, this is where its redirection starts.
-		seen = redirected.open(proto, dst, srcPort, dstPort, now)
-	} else if port, ok := redirected.forward(proto, dst, srcPort, dstPort, flags, now); ok {
+		seen = redirected.open(proto, dst, srcPort, dstPort, localPort, now)
+	} else if port, ok := redirected.forward(proto, dst, srcPort, dstPort, flags, localPort, now); ok {
 		seen = port
 	} else if proto == syscall.IPPROTO_TCP {
 		// The connection was not opened by a client while the redirection was active. The packet answers a connection another machine opened to this one, or it belongs to a connection that is older than the redirection.
@@ -232,7 +235,7 @@ func (s *divertSession) rewriteTransport(proto uint8, src, dst, header []byte, a
 		return actionPass
 	} else {
 		// The first datagram of a flow of a client.
-		seen = redirected.open(proto, dst, srcPort, dstPort, now)
+		seen = redirected.open(proto, dst, srcPort, dstPort, localPort, now)
 	}
 
 	// The destination the client asked for is kept so the proxy can read it back, only the port has to be remembered, the table does that.
@@ -242,42 +245,57 @@ func (s *divertSession) rewriteTransport(proto uint8, src, dst, header []byte, a
 	return actionReflect
 }
 
-// bypassed reports whether the address, of 4 or 16 bytes, is in one of the networks the loop has to leave alone itself.
-func (s *divertSession) bypassed(addr []byte) bool {
-	if len(addr) == net.IPv6len {
-		return s.bypass.v6 != nil && cidr.Contains6(s.bypass.v6, netip.AddrFrom16([16]byte(addr)))
+// rewriteKept is rewriteTransport of a packet a client sends for a loop that is draining: it reflects the packets of the flows that were redirected and that the latest rules do not redirect, to the relay they were redirected to, and lets the rest through, to the loop of the latest rules below.
+func (s *divertSession) rewriteKept(proto uint8, src, dst, header []byte, srcPort, dstPort uint16, flags uint8, addr *windivert.Address, now time.Time) action {
+	network := networkOf(proto)
+	if network == "" {
+		return actionPass
 	}
-	return s.bypass.v4 != nil && cidr.Contains(s.bypass.v4, binary.BigEndian.Uint32(addr))
+	if latest := s.latest.Load(); latest != nil && latest.decide(network, addrOf(dst), dstPort) != 0 {
+		return actionPass
+	}
+	seen, relay, ok := redirected.forwardKept(proto, dst, srcPort, dstPort, flags, now)
+	if !ok {
+		return actionPass
+	}
+	reflect(src, dst, addr)
+	binary.BigEndian.PutUint16(header[0:2], seen)
+	binary.BigEndian.PutUint16(header[2:4], relay)
+	return actionReflect
+}
+
+// addrOf returns the address of 4 or 16 bytes.
+func addrOf(addr []byte) netip.Addr {
+	if len(addr) == net.IPv6len {
+		return netip.AddrFrom16([16]byte(addr))
+	}
+	return netip.AddrFrom4([4]byte(addr))
 }
 
 // isAnswer reports whether the packet was sent by one of the local relays.
 func (s *divertSession) isAnswer(proto uint8, srcPort uint16) bool {
-	switch proto {
-	case syscall.IPPROTO_TCP:
-		return srcPort != 0 && srcPort == s.snetPort
-	case syscall.IPPROTO_UDP:
-		return srcPort != 0 && (srcPort == s.udpPort || srcPort == s.dnsPort)
-	}
-	return false
+	network := networkOf(proto)
+	return network != "" && s.rules.rules.Relays(network, srcPort)
 }
 
-// isQuery reports whether the packet is a DNS query the DNS relay takes.
-func (s *divertSession) isQuery(proto uint8, dstPort uint16) bool {
-	return proto == syscall.IPPROTO_UDP && dstPort == dnsPortNumber && s.dnsPort != 0
+// localPort is the relay a packet of a client to dst and dstPort has to be reflected to, 0 when the rules let it through.
+func (s *divertSession) localPort(proto uint8, dst []byte, dstPort uint16) uint16 {
+	network := networkOf(proto)
+	if network == "" {
+		return 0
+	}
+	return uint16(s.rules.decide(network, addrOf(dst), dstPort))
 }
 
-// localPort is the relay a packet of a client has to be reflected to, 0 when the protocol is not redirected.
-func (s *divertSession) localPort(proto uint8, dstPort uint16) uint16 {
+// networkOf returns the network of the rules of a protocol, empty for one no rule matches.
+func networkOf(proto uint8) string {
 	switch proto {
 	case syscall.IPPROTO_TCP:
-		return s.snetPort
+		return spec.TCP
 	case syscall.IPPROTO_UDP:
-		if s.isQuery(proto, dstPort) {
-			return s.dnsPort
-		}
-		return s.udpPort
+		return spec.UDP
 	}
-	return 0
+	return ""
 }
 
 // reflect swaps the addresses of a packet and turns it into an inbound one, so the machine receives what it was about to send.

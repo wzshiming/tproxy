@@ -4,16 +4,16 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/wzshiming/tproxy/internal/cidr"
+	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
-	"github.com/wzshiming/tproxy/internal/reserved"
 )
 
-// TestOpenWithManyNetworks opens a handle with more bypassed networks than fit into a filter of the driver, it has to open either way. The test says which way it went, the limit is the one of the driver that is installed.
+// TestOpenWithManyNetworks opens a handle with more destinations than fit into a filter of the driver, it has to open either way. The test says which way it went, the limit is the one of the driver that is installed.
 func TestOpenWithManyNetworks(t *testing.T) {
 	if err := CheckPrivileges(); err != nil {
 		t.Skipf("skipping, %v", err)
@@ -21,25 +21,26 @@ func TestOpenWithManyNetworks(t *testing.T) {
 
 	// Single addresses with a gap between each of them, they cannot be merged.
 	const networks = 2000
-	w := &Redirector{bypassPorts: []int{67, 68}}
+	passed := []int{67, 68}
+	w := &Redirector{}
+	var cidrs []string
 	for i := range networks {
-		w.bypassCidrs = append(w.bypassCidrs, fmt.Sprintf("11.0.%d.%d/32", i/128, i%128*2))
+		cidrs = append(cidrs, fmt.Sprintf("11.0.%d.%d/32", i/128, i%128*2))
 	}
+	rules := newRuleSet(bypassed(cidrs, testRules(1080, 1081, 1053, passed...)))
 
-	handle, bypass, err := w.open(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, defaultPriority)
+	handle, err := w.open(rules, defaultPriority)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
 	// Nothing reads the handle, it must not hold on to the traffic of the machine.
 	_ = handle.Close()
 
-	switch len(bypass.v4) {
-	case 0:
+	if full, err := openHandle(w.filter(rules, true), defaultPriority); err == nil {
+		_ = full.Close()
 		t.Logf("the filter of the driver took all %d networks", networks)
-	case networks:
-		t.Logf("the filter of the driver did not take %d networks, the loop tells them apart", networks)
-	default:
-		t.Fatalf("open returned %d networks for the loop, want all %d or none", len(bypass.v4), networks)
+	} else {
+		t.Logf("the filter of the driver did not take %d networks, the loop tells them apart: %v", networks, err)
 	}
 }
 
@@ -51,22 +52,23 @@ func TestRedirectReplacesTheLoop(t *testing.T) {
 
 	// Only the traffic to an address nothing is sent to is captured, the traffic of the machine keeps flowing while the test runs.
 	destination := net.IPv4(1, 2, 3, 4).To4()
-	w, err := New(spec.IPv4, everyNetworkBut(destination), nil)
+	w, err := New(spec.IPv4, mark.Mark{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	defer w.Close()
+	elsewhere := everyNetworkBut(destination)
 
-	if err := w.Redirect(spec.Ports{TCP: 1080}); err != nil {
+	if err := w.Redirect(bypassed(elsewhere, testRules(1080, 0, 0))); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	first := w.session
 	if first == nil || first.priority != defaultPriority {
 		t.Fatalf("the first loop runs on %+v, want a handle of the default priority", first)
 	}
-	redirected.open(syscall.IPPROTO_TCP, destination, 50000, 443, time.Now())
+	redirected.open(syscall.IPPROTO_TCP, destination, 50000, 443, 0, time.Now())
 
-	if err := w.Redirect(spec.Ports{TCP: 1080, UDP: 1081}); err != nil {
+	if err := w.Redirect(bypassed(elsewhere, testRules(1080, 1081, 0))); err != nil {
 		t.Fatalf("the second Redirect: %v", err)
 	}
 	second := w.session
@@ -85,7 +87,7 @@ func TestRedirectReplacesTheLoop(t *testing.T) {
 
 	// No handle fits below the last one, the loop is stopped before the next one starts then.
 	second.priority = lowestPriority
-	if err := w.Redirect(spec.Ports{UDP: 1081}); err != nil {
+	if err := w.Redirect(bypassed(elsewhere, testRules(0, 1081, 0))); err != nil {
 		t.Fatalf("the third Redirect: %v", err)
 	}
 	third := w.session
@@ -96,11 +98,39 @@ func TestRedirectReplacesTheLoop(t *testing.T) {
 		t.Fatal("the loop that was replaced is still running")
 	}
 
+	// A flow the next rules do not redirect keeps the loop that redirected it running above the next one, draining, until the flow is over.
+	redirected.open(syscall.IPPROTO_TCP, destination, 50001, 443, 1080, time.Now())
+	if err := w.Redirect(bypassed(everyNetworkBut(net.IPv4(1, 2, 3, 5).To4()), testRules(1080, 0, 0))); err != nil {
+		t.Fatalf("the fourth Redirect: %v", err)
+	}
+	fourth := w.session
+	if stopped(third) || !third.draining.Load() || !slices.Contains(w.draining, third) {
+		t.Fatal("the loop of a flow the new rules do not redirect is not draining")
+	}
+	if stopped(fourth) || fourth.draining.Load() || fourth.priority != third.priority-1 {
+		t.Fatalf("the loop of the new rules runs with priority %d, draining %v, want it right below the one that drains", fourth.priority, fourth.draining.Load())
+	}
+	// The flow is over, the loop that drains stops at the next check.
+	redirected.forget(false)
+	w.mut.Lock()
+	w.checkDraining()
+	w.mut.Unlock()
+	if !stopped(third) || len(w.draining) != 0 {
+		t.Fatal("the loop that drains is still running without a flow to reflect")
+	}
+
+	redirected.open(syscall.IPPROTO_TCP, destination, 50002, 443, 1080, time.Now())
+	if err := w.Redirect(bypassed(everyNetworkBut(net.IPv4(1, 2, 3, 6).To4()), testRules(1080, 0, 0))); err != nil {
+		t.Fatalf("the fifth Redirect: %v", err)
+	}
+	if !fourth.draining.Load() {
+		t.Fatal("the loop of a flow the new rules do not redirect is not draining")
+	}
 	if err := w.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if !stopped(third) || w.session != nil {
-		t.Fatal("the loop is still running after Close")
+	if !stopped(fourth) || w.session != nil || len(w.draining) != 0 {
+		t.Fatal("the loops are still running after Close")
 	}
 	if _, _, ok := redirected.lookup(syscall.IPPROTO_TCP, destination, 50000); ok {
 		t.Fatal("the flows are still known after Close")
@@ -131,13 +161,11 @@ func TestOpenIPv6(t *testing.T) {
 	if err := CheckPrivileges(); err != nil {
 		t.Skipf("skipping, %v", err)
 	}
-	w := &Redirector{bypassPorts: []int{67, 68}, bypassCidrs: cidr.Strings(reserved.Prefixes()), ipv6: true}
-	handle, bypass, err := w.open(spec.Ports{TCP: 1080, UDP: 1081, DNS: 1053}, defaultPriority)
+	passed := []int{67, 68}
+	w := &Redirector{ipv6: true}
+	handle, err := openHandle(w.filter(newRuleSet(bypassed(reservedOf(true), testRules(1080, 1081, 1053, passed...))), true), defaultPriority)
 	if err != nil {
-		t.Fatalf("open: %v", err)
+		t.Fatalf("the driver did not take the filter of the reserved networks: %v", err)
 	}
 	_ = handle.Close()
-	if !bypass.empty() {
-		t.Fatalf("the driver did not take the filter of the reserved networks, the loop got %d of them", len(bypass.v6))
-	}
 }

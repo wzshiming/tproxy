@@ -21,7 +21,10 @@ import (
 	"github.com/wzshiming/netflow/flowlog"
 	"github.com/wzshiming/netflow/handler/tcp"
 	"github.com/wzshiming/netflow/handler/udp"
+	"github.com/wzshiming/netflow/netset"
+	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect"
+	"github.com/wzshiming/tproxy/internal/rule"
 )
 
 // The tests of this file run the calls of the proxy on rules that are not real, on every platform and without privileges. Nothing is redirected, the clients of the tests send straight to the sockets of the relays, and the rules tell the relays a destination of their own. What the packet filter of the system does with real rules is checked by the end to end tests.
@@ -92,13 +95,13 @@ func testHandler(dialer netflow.Dialer, listen netflow.PacketListener, dns chan<
 }
 
 // waitRedirects returns the ports of the n-th call of Redirect of the last rules of the IPv4 traffic, once it was made.
-func (f *fakeMachine) waitRedirects(t *testing.T, n int) redirect.Ports {
+func (f *fakeMachine) waitRedirects(t *testing.T, n int) testPorts {
 	t.Helper()
 	return f.waitRedirectsOf(t, redirect.IPv4, n)
 }
 
 // waitRedirectsOf is waitRedirects for the rules of family.
-func (f *fakeMachine) waitRedirectsOf(t *testing.T, family redirect.Family, n int) redirect.Ports {
+func (f *fakeMachine) waitRedirectsOf(t *testing.T, family redirect.Family, n int) testPorts {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -286,7 +289,7 @@ func testOptions(t *testing.T) Options {
 func TestServe(t *testing.T) {
 	fake := useFakeMachine(t)
 	dialer := startEchoDialer(t)
-	call := startServe(t, testHandler(dialer, nil, dialer.asked), Config{DNS: true}, testOptions(t))
+	call := startServe(t, testHandler(dialer, nil, dialer.asked), Config{Rules: testRules(false, true)}, testOptions(t))
 	ports := fake.waitRedirects(t, 1)
 	if ports.TCP == 0 || ports.UDP != 0 || ports.DNS == 0 {
 		t.Fatalf("the rules redirect to %+v, want the listener and a DNS relay", ports)
@@ -312,7 +315,7 @@ func TestServe(t *testing.T) {
 func TestServeClosed(t *testing.T) {
 	fake := useFakeMachine(t)
 	dialer := startEchoDialer(t)
-	call := startServe(t, testHandler(dialer, nil, dialer.asked), Config{UDP: true}, testOptions(t))
+	call := startServe(t, testHandler(dialer, nil, dialer.asked), Config{Rules: testRules(true, false)}, testOptions(t))
 	ports := fake.waitRedirects(t, 1)
 
 	if err := call.capture.Close(); err != nil {
@@ -327,7 +330,7 @@ func TestServeClosed(t *testing.T) {
 // TestServeNilHandler checks that a nil handler refuses the connections.
 func TestServeNilHandler(t *testing.T) {
 	fake := useFakeMachine(t)
-	startServe(t, nil, Config{}, testOptions(t))
+	startServe(t, nil, Config{Rules: testRules(false, false)}, testOptions(t))
 	ports := fake.waitRedirects(t, 1)
 
 	// The reset may come before the dial returns, as on macOS, or after.
@@ -350,7 +353,7 @@ func TestServeOnce(t *testing.T) {
 	fake := useFakeMachine(t)
 	dialer := startEchoDialer(t)
 	h := testHandler(dialer, nil, dialer.asked)
-	call := startServe(t, h, Config{}, testOptions(t))
+	call := startServe(t, h, Config{Rules: testRules(false, false)}, testOptions(t))
 	ports := fake.waitRedirects(t, 1)
 
 	// The first Serve serves once a connection gets through.
@@ -367,11 +370,11 @@ func TestServeOnce(t *testing.T) {
 // TestOpenOneAtATime checks that a machine has one Capture open at a time, and that closing it lets another open.
 func TestOpenOneAtATime(t *testing.T) {
 	fake := useFakeMachine(t)
-	first, err := open(context.Background(), Config{})
+	first, err := open(context.Background(), Config{Rules: testRules(false, false)})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	if second, err := open(context.Background(), Config{UDP: true}); err == nil {
+	if second, err := open(context.Background(), Config{Rules: testRules(true, false)}); err == nil {
 		second.Close()
 		t.Fatal("a second Capture opened while the first one is open")
 	}
@@ -382,9 +385,9 @@ func TestOpenOneAtATime(t *testing.T) {
 	if err := first.Close(); err != nil {
 		t.Fatalf("Close again: %v", err)
 	}
-	fake.rulesCreated(t, 1).expect(t, 1, redirect.Ports{TCP: portOf(first.v4.ln.Addr())})
+	fake.rulesCreated(t, 1).expect(t, 1, testPorts{TCP: portOf(first.v4.ln.Addr())})
 
-	again, err := open(context.Background(), Config{})
+	again, err := open(context.Background(), Config{Rules: testRules(false, false)})
 	if err != nil {
 		t.Fatalf("open after Close: %v", err)
 	}
@@ -396,7 +399,7 @@ func TestOpenFails(t *testing.T) {
 	fake := useFakeMachine(t)
 	failed := errors.New("the packet filter said no")
 	fake.next = &fakeRules{failures: []error{failed}}
-	if c, err := open(context.Background(), Config{UDP: true}); !errors.Is(err, failed) {
+	if c, err := open(context.Background(), Config{Rules: testRules(true, false)}); !errors.Is(err, failed) {
 		if c != nil {
 			c.Close()
 		}
@@ -417,33 +420,16 @@ func TestOpenFails(t *testing.T) {
 	}
 	ln.Close()
 
-	c, err := open(context.Background(), Config{})
+	c, err := open(context.Background(), Config{Rules: testRules(false, false)})
 	if err != nil {
 		t.Fatalf("open after the failure: %v", err)
 	}
 	c.Close()
 }
 
-// TestOpenBypass checks that the rules are created with the bypass lists of the Config.
-func TestOpenBypass(t *testing.T) {
-	fake := useFakeMachine(t)
-	cfg := Config{Backend: "other", Bypass: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("1.2.3.4/32")}, UDPBypassPorts: []int{4500}}
-	c, err := open(context.Background(), cfg)
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	defer c.Close()
-	if want := []string{"10.0.0.0/8", "1.2.3.4/32"}; !slices.Equal(fake.bypassRoutes, want) || !slices.Equal(fake.bypassPorts, cfg.UDPBypassPorts) {
-		t.Fatalf("the rules were created with %v and %v, want %v and %v", fake.bypassRoutes, fake.bypassPorts, want, cfg.UDPBypassPorts)
-	}
-	if c.Backend != "other" {
-		t.Fatalf("Backend = %q, want other", c.Backend)
-	}
-}
-
-// TestOpenInclude checks that the rules are created to bypass Bypass less Include, and that a prefix of either that is not valid still reaches the backend, which refuses it.
-func TestOpenInclude(t *testing.T) {
-	fake := useFakeMachine(t)
+// TestOpenDestinations checks the rules of the backends of each family: a rule of both networks becomes one of each, the destinations of a rule are those of the family in the simplest form, sorted, those of IPv4 mapped into IPv6 taken for IPv4, and a rule of destinations of the other family alone is left out.
+func TestOpenDestinations(t *testing.T) {
+	useFakeMachine(t)
 	prefixes := func(s ...string) []netip.Prefix {
 		out := make([]netip.Prefix, len(s))
 		for i, p := range s {
@@ -451,36 +437,77 @@ func TestOpenInclude(t *testing.T) {
 		}
 		return out
 	}
-	cfg := Config{Backend: "other", Bypass: prefixes("10.0.0.0/8", "fc00::/7", "192.0.2.0/24"), Include: prefixes("10.128.0.0/9", "fd00::/8", "198.51.100.0/24")}
+	cfg := Config{Backend: "other", Rules: []rule.Rule{
+		{Destinations: prefixes("10.1.2.3/8", "fc00::/7", "::ffff:192.0.2.0/120", "::/64"), Local: true, Action: rule.Pass},
+		{Network: rule.TCP, Destinations: prefixes("2001:db8::/32"), Action: rule.Pass},
+		{Network: rule.TCP},
+	}}
 	c, err := open(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
 	defer c.Close()
-	if want := []string{"10.0.0.0/9", "192.0.2.0/24", "fc00::/8"}; !slices.Equal(fake.bypassRoutes, want) {
-		t.Fatalf("the rules were created to bypass %v, want %v: Bypass less Include", fake.bypassRoutes, want)
+	if c.Backend != "other" {
+		t.Fatalf("Backend = %q, want other", c.Backend)
+	}
+	to := portOf(c.v4.ln.Addr())
+	want := redirect.Rules{
+		{Network: redirect.TCP, Destinations: prefixes("10.0.0.0/8", "192.0.2.0/24"), Local: true},
+		{Network: redirect.UDP, Destinations: prefixes("10.0.0.0/8", "192.0.2.0/24"), Local: true},
+		{Network: redirect.TCP, To: to},
+	}
+	if got := c.v4.redirectRules(cfg); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("the IPv4 rules of the backend are\n%v\nwant\n%v", got, want)
+	}
+	want = redirect.Rules{
+		{Network: redirect.TCP, Destinations: prefixes("::/64", "fc00::/7"), Local: true},
+		{Network: redirect.UDP, Destinations: prefixes("::/64", "fc00::/7"), Local: true},
+		{Network: redirect.TCP, Destinations: prefixes("2001:db8::/32")},
+		{Network: redirect.TCP, To: to},
+	}
+	if got := c.v4.sockets.redirectRules(cfg, redirect.IPv6); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("the IPv6 rules of the backend are\n%v\nwant\n%v", got, want)
 	}
 
-	for _, cfg := range []Config{
-		{Bypass: []netip.Prefix{{}}, Include: prefixes("10.0.0.0/8")},
-		{Bypass: prefixes("10.0.0.0/8"), Include: []netip.Prefix{{}}},
-	} {
-		if routes := cfg.bypassRoutes(); !slices.Contains(routes, netip.Prefix{}.String()) {
-			t.Errorf("the bypass routes of Bypass %v and Include %v are %v, want the invalid prefix kept for the backend to refuse", cfg.Bypass, cfg.Include, routes)
-		}
+	// A rule of both networks that captures opens the sockets of both.
+	both := Config{Rules: []rule.Rule{{Ports: []rule.PortRange{{First: 443, Last: 443}}}}}
+	if !both.captures(rule.TCP) || !both.captures(rule.UDP) || !slices.Equal(both.packetTargets(), []uint16{443}) {
+		t.Fatalf("a rule of both networks captures TCP %v, UDP %v to %v", both.captures(rule.TCP), both.captures(rule.UDP), both.packetTargets())
 	}
 }
 
-// TestZeroConfigBypassesNothing checks that the bypass lists are all a Config leaves alone: a zero Config bypasses nothing.
-func TestZeroConfigBypassesNothing(t *testing.T) {
-	fake := useFakeMachine(t)
-	c, err := open(context.Background(), Config{Backend: "other"})
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	defer c.Close()
-	if len(fake.bypassRoutes) != 0 || len(fake.bypassPorts) != 0 {
-		t.Fatalf("the rules of a zero Config were created with %v and %v, want nothing bypassed", fake.bypassRoutes, fake.bypassPorts)
+// TestOpenOneFamily checks that the family no rule captures the traffic of is left alone: no socket is opened for it and no rule installed, whether the rules capture the traffic to destinations of the other family alone or let it through.
+func TestOpenOneFamily(t *testing.T) {
+	useFakeMachine(t)
+	for _, test := range []struct {
+		name   string
+		rules  []rule.Rule
+		v4, v6 bool
+	}{
+		{"IPv4 destinations", []rule.Rule{{Network: rule.TCP, Destinations: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}}}, true, false},
+		{"IPv6 destinations", []rule.Rule{{Network: rule.UDP, Destinations: []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")}}}, false, true},
+		{"IPv6 let through", []rule.Rule{{Destinations: []netip.Prefix{netip.MustParsePrefix("::/0")}, Action: rule.Pass}, {Network: rule.TCP}}, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if !test.v4 {
+				ln, err := net.Listen("tcp6", "[::1]:0")
+				if err != nil {
+					t.Skipf("skipping, the machine has no IPv6: %v", err)
+				}
+				ln.Close()
+			}
+			c, err := open(context.Background(), Config{Rules: test.rules})
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer c.Close()
+			if (c.v4 != nil) != test.v4 || (c.v6 != nil) != test.v6 {
+				t.Fatalf("IPv4 captured %v, IPv6 %v, want %v and %v", c.v4 != nil, c.v6 != nil, test.v4, test.v6)
+			}
+			if c.noIPv6 {
+				t.Fatal("the IPv6 traffic that no rule captures is taken for a machine without IPv6")
+			}
+		})
 	}
 }
 
@@ -548,7 +575,7 @@ func TestServeListenConfig(t *testing.T) {
 	fake := useFakeMachine(t)
 	dialer := startEchoDialer(t)
 	listen := &echoListen{asked: make(chan string, 64)}
-	call := startServe(t, testHandler(dialer, listen, dialer.asked), Config{UDP: true, DNS: true}, testOptions(t))
+	call := startServe(t, testHandler(dialer, listen, dialer.asked), Config{Rules: testRules(true, true)}, testOptions(t))
 	ports := fake.waitRedirects(t, 1)
 
 	socket := dialLoopback(t, "udp", ports.UDP)
@@ -600,7 +627,8 @@ func TestServeIPv6(t *testing.T) {
 	if !hasIPv6() {
 		t.Skip("no IPv6 loopback address")
 	}
-	for _, cfg := range []Config{{DNS: true}, {UDP: true}} {
+	for _, dns := range []bool{true, false} {
+		cfg := Config{Rules: testRules(!dns, dns)}
 		fake := useFakeMachine(t)
 		dialer := startEchoDialer(t)
 		call := startServe(t, testHandler(dialer, nil, dialer.asked), cfg, testOptions(t))
@@ -624,7 +652,7 @@ func TestServeIPv6(t *testing.T) {
 		// The IPv4 listener still serves the IPv4 traffic.
 		echoed(t, dialLoopback(t, "tcp", ports.TCP), "hello-stream-4")
 		dialer.expect(t, "tcp "+fakeDestination)
-		if cfg.DNS {
+		if dns {
 			echoed(t, dial6("udp6", ports6.DNS), "who-is-example")
 			dialer.expect(t, "dns [::]:53")
 		} else {
@@ -673,15 +701,15 @@ func TestOpenIPv6Unsupported(t *testing.T) {
 	fake := useFakeMachine(t)
 	newRules := fake.newRedirector
 	var asked []redirect.Family
-	fake.newRedirector = func(backend string, family redirect.Family, bypassRoutes []string, bypassPorts []int) (redirect.Redirector, error) {
+	fake.newRedirector = func(backend string, family redirect.Family, m mark.Mark) (redirect.Redirector, error) {
 		asked = append(asked, family)
 		if family == redirect.IPv6 {
 			return nil, fmt.Errorf("no IPv6 here: %w", errors.ErrUnsupported)
 		}
-		return newRules(backend, family, bypassRoutes, bypassPorts)
+		return newRules(backend, family, m)
 	}
 	logged := &syncBuffer{}
-	call := startServe(t, nil, Config{UDP: true}, Options{Logger: log.New(logged, "", 0)})
+	call := startServe(t, nil, Config{Rules: testRules(true, false)}, Options{Logger: log.New(logged, "", 0)})
 	fake.waitRedirects(t, 1)
 	if !slices.Equal(asked, []redirect.Family{redirect.IPv4, redirect.IPv6}) {
 		t.Fatalf("the rules were asked for %v, want [IPv4 IPv6]", asked)
@@ -703,18 +731,18 @@ func TestOpenIPv6Fails(t *testing.T) {
 	}
 	fake := useFakeMachine(t)
 	newRules := fake.newRedirector
-	fake.newRedirector = func(backend string, family redirect.Family, bypassRoutes []string, bypassPorts []int) (redirect.Redirector, error) {
+	fake.newRedirector = func(backend string, family redirect.Family, m mark.Mark) (redirect.Redirector, error) {
 		if family == redirect.IPv6 {
 			return nil, errors.New("broken")
 		}
-		return newRules(backend, family, bypassRoutes, bypassPorts)
+		return newRules(backend, family, m)
 	}
-	if c, err := open(context.Background(), Config{}); err == nil {
+	if c, err := open(context.Background(), Config{Rules: testRules(false, false)}); err == nil {
 		c.Close()
 		t.Fatal("open succeeded with broken IPv6 rules")
 	}
 	fake.rulesCreated(t, 1).expect(t, 1, fake.waitRedirects(t, 1))
-	if _, err := open(context.Background(), Config{}); err == nil || !strings.Contains(err.Error(), "broken") {
+	if _, err := open(context.Background(), Config{Rules: testRules(false, false)}); err == nil || !strings.Contains(err.Error(), "broken") {
 		t.Fatalf("open = %v, want the error of the IPv6 rules again, not rules left behind", err)
 	}
 }
@@ -726,7 +754,7 @@ func TestOpenWithoutIPv6(t *testing.T) {
 	}
 	fake := useFakeMachine(t)
 	logged := &syncBuffer{}
-	call := startServe(t, nil, Config{}, Options{Logger: log.New(logged, "", 0)})
+	call := startServe(t, nil, Config{Rules: testRules(false, false)}, Options{Logger: log.New(logged, "", 0)})
 	fake.waitRedirects(t, 1)
 	if call.capture.v6 != nil {
 		t.Fatal("the IPv6 traffic is captured on a machine without IPv6")
@@ -779,5 +807,153 @@ func TestOptionsLogfOfANilLoggerIsLogDefault(t *testing.T) {
 		if got := captured.String(); got != "3 flows\n" {
 			t.Errorf("Options{Logger: %#v}.logf logged %q to log.Default, want \"3 flows\\n\"", logger, got)
 		}
+	}
+}
+
+// TestOpenChecksTheRules checks that a Config whose rules capture nothing, or that names what no backend matches, opens nothing.
+func TestOpenChecksTheRules(t *testing.T) {
+	fake := useFakeMachine(t)
+	for _, rules := range [][]rule.Rule{
+		nil,
+		{{Network: rule.TCP, Action: rule.Pass}},
+		{{Network: "icmp"}},
+		{{Network: rule.TCP, Destinations: []netip.Prefix{{}}}},
+		{{Network: rule.TCP, Ports: []rule.PortRange{{First: 0, Last: 80}}}},
+		{{Network: rule.TCP, Ports: []rule.PortRange{{First: 443, Last: 80}}}},
+	} {
+		if c, err := open(context.Background(), Config{Rules: rules}); err == nil {
+			c.Close()
+			t.Errorf("open of the rules %+v succeeded, want it refused", rules)
+		}
+	}
+	fake.createdMut.Lock()
+	defer fake.createdMut.Unlock()
+	if len(fake.created) != 0 {
+		t.Fatalf("rules were created for a Config that was refused")
+	}
+}
+
+// TestOpenRules checks the listener and the sockets the rules get: a listener only with a rule that captures TCP, a socket for the datagrams to a single port of their own, shared by the rules of that port, and one for the rest, and the local ports the rules of the backend redirect to.
+func TestOpenRules(t *testing.T) {
+	useFakeMachine(t)
+	single := func(port uint16) []rule.PortRange { return []rule.PortRange{{First: port, Last: port}} }
+	cfg := Config{Rules: []rule.Rule{
+		{Network: rule.UDP, Ports: single(53), Destinations: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}},
+		{Network: rule.UDP, Ports: single(5353), Action: rule.Pass},
+		{Network: rule.UDP, Ports: []rule.PortRange{{First: 8000, Last: 8999}}},
+		{Network: rule.UDP, Ports: single(53)},
+		{Network: rule.UDP, Ports: single(443)},
+	}}
+	c, err := open(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer c.Close()
+	f := c.v4
+	if f.ln != nil {
+		t.Fatalf("a Config without a TCP rule listens on %s", f.ln.Addr())
+	}
+	var targets []uint16
+	for _, s := range f.packets {
+		targets = append(targets, s.target)
+	}
+	if want := []uint16{0, 53, 443}; !slices.Equal(targets, want) {
+		t.Fatalf("the sockets are for the ports %v, want %v", targets, want)
+	}
+	port := func(i int) int { return portOf(f.packets[i].pc.LocalAddr()) }
+	want := redirect.Rules{
+		{Network: redirect.UDP, Ports: single(53), Destinations: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}, To: port(1)},
+		{Network: redirect.UDP, Ports: single(5353)},
+		{Network: redirect.UDP, Ports: []redirect.PortRange{{First: 8000, Last: 8999}}, To: port(0)},
+		{Network: redirect.UDP, Ports: single(53), To: port(1)},
+		{Network: redirect.UDP, Ports: single(443), To: port(2)},
+	}
+	if got := f.redirectRules(cfg); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("the rules of the backend are %v, want %v", got, want)
+	}
+}
+
+// targetFlow is a flow of a network to a target, it serves nothing else.
+type targetFlow struct {
+	netflow.Flow
+	network string
+	target  netip.AddrPort
+}
+
+func (f targetFlow) Network() string        { return f.network }
+func (f targetFlow) Target() netip.AddrPort { return f.target }
+
+// TestRuleName checks the name of the rule a flow is told it was captured by: the first rule that matches its target, the addresses of the machine included, none for a rule without a name, and for a target the backend could not tell the first rule of its port.
+func TestRuleName(t *testing.T) {
+	parse := func(texts ...string) []rule.Rule {
+		var rules []rule.Rule
+		for _, text := range texts {
+			r, err := rule.Parse(text)
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", text, err)
+			}
+			rules = append(rules, r)
+		}
+		return rules
+	}
+	old := isLocal
+	isLocal = func(addr netip.Addr) bool { return addr == netip.MustParseAddr("192.168.1.5") }
+	t.Cleanup(func() { isLocal = old })
+
+	f := &familyCapture{family: redirect.IPv4}
+	f.setNamed(rule.Of(parse("udp:53@198.51.100.0/24#vpn-dns", "udp:53#dns", "pass@10.0.0.0/8", "tcp:8080@local#self", "tcp@192.0.2.0/24#office", "tcp"), redirect.IPv4))
+	for _, test := range []struct {
+		network, target, want string
+	}{
+		{"udp", "198.51.100.1:53", "vpn-dns"},
+		{"udp", "1.1.1.1:53", "dns"},
+		{"udp", "0.0.0.0:53", "vpn-dns"},
+		{"tcp", "192.168.1.5:8080", "self"},
+		{"tcp", "192.168.1.6:8080", ""},
+		{"tcp", "192.0.2.7:443", "office"},
+		{"tcp", "[::ffff:192.0.2.7]:443", "office"},
+		{"tcp", "10.1.2.3:443", ""},
+		{"tcp", "1.2.3.4:443", ""},
+	} {
+		flow := targetFlow{network: test.network, target: netip.MustParseAddrPort(test.target)}
+		if got := f.ruleName(flow); got != test.want {
+			t.Errorf("the rule of %s %s is named %q, want %q", test.network, test.target, got, test.want)
+		}
+	}
+
+	var got string
+	h := f.nameFlows(netflow.HandlerFunc(func(ctx context.Context, _ netflow.Flow) { got = rule.NameOf(ctx) }))
+	h.ServeFlow(context.Background(), targetFlow{network: "tcp", target: netip.MustParseAddrPort("192.0.2.7:443")})
+	if got != "office" {
+		t.Errorf("the handler was told the rule %q, want office", got)
+	}
+}
+
+// TestOpenMark checks that the rules are installed with the Mark of the Config, and that a Mark the platform cannot use is refused before any rule is.
+func TestOpenMark(t *testing.T) {
+	fake := useFakeMachine(t)
+	newRules := fake.newRedirector
+	var got []mark.Mark
+	fake.newRedirector = func(backend string, family redirect.Family, m mark.Mark) (redirect.Redirector, error) {
+		got = append(got, m)
+		return newRules(backend, family, m)
+	}
+	want := mark.Mark{Value: 0x10, Ports: netset.PortRange{First: 30000, Last: 30999}}
+	c, err := open(context.Background(), Config{Rules: testRules(false, false), Mark: want})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	if len(got) == 0 || slices.ContainsFunc(got, func(m mark.Mark) bool { return m != want }) {
+		t.Fatalf("the rules were installed with %+v, want %+v", got, want)
+	}
+
+	got = nil
+	if c, err := open(context.Background(), Config{Rules: testRules(false, false), Mark: mark.Mark{Ports: netset.PortRange{First: 50000, Last: 50100}}}); err == nil {
+		c.Close()
+		t.Fatal("open accepted reserved ports among the ephemeral ports")
+	}
+	if len(got) != 0 {
+		t.Fatalf("rules were installed for a Mark that was refused: %+v", got)
 	}
 }

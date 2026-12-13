@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/wzshiming/elevate"
+	"github.com/wzshiming/netflow/relay"
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/elevated"
 	ielevated "github.com/wzshiming/tproxy/internal/elevated"
@@ -40,6 +41,10 @@ func TestMain(m *testing.M) {
 		}
 		flag.BoolFunc(testStopFlag[1:], "exits the test child before main gets past flag parsing", func(string) error {
 			fmt.Fprintf(stderr, "main parsed up to %s; every argument before it was accepted\n", testStopFlag)
+			// In a child of elevated.Run, stderr is the connection to the parent: an exit with what it holds unsent may reset it on Windows, and the parent would never read it.
+			if c, ok := stderr.(io.Closer); ok && stderr != io.Writer(os.Stderr) {
+				c.Close()
+			}
 			os.Exit(testStopExitCode)
 			return nil
 		})
@@ -131,35 +136,99 @@ func TestMainHelpListsTheFlags(t *testing.T) {
 	if code != 0 {
 		t.Errorf("main -h exited %d, want 0", code)
 	}
-	for _, name := range []string{"-backend", "-listen", "-bypass", "-include", "-udp-bypass-port", "-dns"} {
+	for _, name := range []string{"-backend", "-listen", "-rule", "-dns"} {
 		if !strings.Contains(stderr, "\n  "+name+" ") {
 			t.Errorf("main -h printed %q, want it to list %s", stderr, name)
 		}
 	}
-	for _, name := range []string{"-udp", "-clean", "-reset-on-change"} {
+	for _, name := range []string{"-clean", "-reset-on-change"} {
 		if !strings.Contains(stderr, "\n  "+name+"\n") {
 			t.Errorf("main -h printed %q, want it to list %s", stderr, name)
 		}
 	}
 }
 
-func TestMainAcceptsTheBypassAndIncludeFlags(t *testing.T) {
+func TestMainAcceptsTheRuleFlags(t *testing.T) {
 	for _, args := range [][]string{
-		{"-bypass=default", "-bypass=10.0.0.0/8,192.168.0.1"},
-		{"-bypass="},
-		{"-include="},
-		{"-include=10.1.0.0/16,fd00::1"},
-		{"-udp-bypass-port="},
-		{"-udp-bypass-port=default,4500"},
+		{"-rule="},
+		{"-rule=udp:53", "-rule=default", "-rule=pass:udp:4500", "-rule=udp"},
+		{"-rule=tcp:80,443,8000-8999"},
+		{"-rule=tcp@10.1.0.0/16,fd00::1", "-rule=pass@reserved,local", "-rule=capture"},
 	} {
 		if code, stderr := testRunMain(t, args...); code != testStopExitCode {
 			t.Errorf("main %q exited %d with stderr %q, want the flags accepted", args, code, stderr)
 		}
 	}
-	for _, name := range []string{"-bypass", "-include"} {
-		code, stderr := testRunMain(t, name+"=10.0.0.0/8,example.com")
-		if want := "invalid value"; code == testStopExitCode || !strings.Contains(stderr, want) {
-			t.Errorf("main %s=10.0.0.0/8,example.com exited %d with stderr %q, want the value refused", name, code, stderr)
+	for _, arg := range []string{"-bypass=10.0.0.0/8", "-include=10.0.0.0/8", "-rule=tcp@10.0.0.0/8,example.com", "-rule=icmp", "-rule=udp:0", "-rule=tcp,udp"} {
+		code, stderr := testRunMain(t, arg)
+		if code == testStopExitCode || !strings.Contains(stderr, "invalid value") && !strings.Contains(stderr, "flag provided but not defined") {
+			t.Errorf("main %s exited %d with stderr %q, want the value refused", arg, code, stderr)
+		}
+	}
+}
+
+func TestMainSetFlags(t *testing.T) {
+	for _, args := range [][]string{
+		{"-set=office=10.1.0.0/16,192.0.2.7,fd00::/8", "-rule=tcp@office"},
+		{"-set=a=10.0.0.0/8", "-set=b_2-x=192.0.2.1", "-rule=tcp@a,b_2-x,reserved"},
+	} {
+		if code, stderr := testRunMain(t, args...); code != testStopExitCode {
+			t.Errorf("main %q exited %d with stderr %q, want the flags accepted", args, code, stderr)
+		}
+	}
+	for _, args := range [][]string{
+		{"-set=office"},
+		{"-set=office="},
+		{"-set=office=example.com"},
+		{"-set=1office=10.0.0.0/8"},
+		{"-set=office.lan=10.0.0.0/8"},
+		{"-set=reserved=10.0.0.0/8"},
+		{"-set=local=10.0.0.0/8"},
+		{"-set=office=10.0.0.0/8", "-set=office=192.0.2.0/24"},
+	} {
+		if code, stderr := testRunMainUnchecked(t, args...); code != 2 || !strings.Contains(stderr, "invalid value") {
+			t.Errorf("main %q exited %d with stderr %q, want the value refused", args, code, stderr)
+		}
+	}
+}
+
+func TestCheckSets(t *testing.T) {
+	office := tproxy.Sets{"office": testPrefixes("10.1.0.0/16")}
+	for _, test := range []struct {
+		rules []string
+		sets  tproxy.Sets
+		want  string
+	}{
+		{rules: []string{"tcp@office", "pass@reserved", "tcp"}, sets: office},
+		{rules: []string{"pass@reserved,local", "tcp"}},
+		{rules: []string{"tcp@office"}, want: `names the set "office", which no -set gives`},
+		{rules: []string{"tcp"}, sets: office, want: `no rule names the set "office"`},
+	} {
+		var cfg tproxy.Config
+		for _, s := range test.rules {
+			r, err := tproxy.ParseRule(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Rules = append(cfg.Rules, r)
+		}
+		cfg.Sets = test.sets
+		err := checkSets(cfg)
+		if test.want == "" && err != nil || test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want)) {
+			t.Errorf("checkSets(%q, %v) = %v, want %q", test.rules, test.sets, err, test.want)
+		}
+	}
+}
+
+func TestMainMarkFlags(t *testing.T) {
+	for _, args := range [][]string{{"-mark=0x10"}, {"-mark=200", "-reserved-ports=30000-30999"}, {"-reserved-ports=1-49151"}} {
+		if code, stderr := testRunMain(t, args...); code != testStopExitCode {
+			t.Errorf("main %q exited %d with stderr %q, want the flags accepted", args, code, stderr)
+		}
+	}
+	for _, arg := range []string{"-mark=0", "-mark=x", "-reserved-ports=1-2,5-6", "-reserved-ports=x", "-reserved-ports=0-10", "-reserved-ports=40000-50000"} {
+		if code, stderr := testRunMainUnchecked(t, arg); code != 2 || !strings.Contains(stderr, "invalid value") && !strings.Contains(stderr, "reserved ports") {
+			t.Errorf("main %s exited %d with stderr %q, want the value refused", arg, code, stderr)
 		}
 	}
 }
@@ -172,61 +241,59 @@ func testPrefixes(s ...string) []netip.Prefix {
 	return prefixes
 }
 
-func TestPortListDefaultsUntilAFlagSetsIt(t *testing.T) {
+func TestRuleListDefaultsUntilAFlagSetsIt(t *testing.T) {
+	defaults := []tproxy.Rule{{Network: tproxy.UDP, Ports: []tproxy.PortRange{{First: 5353, Last: 5353}}, Action: tproxy.ActionPass}, {Network: tproxy.TCP}}
 	for _, tc := range []struct {
 		name   string
 		values []string
 		want   string
 	}{
-		{"unset keeps the defaults", nil, "67,5353"},
-		{"a value replaces them", []string{"4500"}, "4500"},
-		{"a second value adds to the first", []string{"67", "65535"}, "67,65535"},
-		{"default adds them to others", []string{"default,4500"}, "67,5353,4500"},
+		{"unset keeps the defaults", nil, "pass:udp:5353 tcp"},
+		{"a value replaces them", []string{"udp"}, "udp"},
+		{"a second value adds to the first", []string{"udp:53", "capture:tcp:80,443@192.0.2.1/32"}, "udp:53 tcp:80,443@192.0.2.1/32"},
+		{"default adds them to others", []string{"default", "udp"}, "pass:udp:5353 tcp udp"},
 		{"an empty value alone leaves none", []string{""}, ""},
 	} {
-		p := newPortList([]int{67, 5353})
+		l := &ruleList{defaults: defaults}
 		for _, v := range tc.values {
-			if err := p.Set(v); err != nil {
+			if err := l.Set(v); err != nil {
 				t.Fatalf("%s: Set(%q) = %v", tc.name, v, err)
 			}
 		}
-		if got := p.String(); got != tc.want {
-			t.Errorf("%s: after Set %q the list is %q, want %q", tc.name, tc.values, got, tc.want)
+		if got := l.String(); got != tc.want {
+			t.Errorf("%s: after Set %q the rules are %q, want %q", tc.name, tc.values, got, tc.want)
 		}
 	}
-	for _, bad := range []string{"0", "65536", "-1", "dns", "67,0"} {
-		if err := newPortList(nil).Set(bad); err == nil {
+	for _, bad := range []string{"0", "dns", "udp:0", "udp:53:always", "udp:53:ignore-bypass", "tcp@example.com"} {
+		if err := (&ruleList{}).Set(bad); err == nil {
 			t.Errorf("Set(%q) took it", bad)
 		}
 	}
 	// The flag package asks a zero value for its default.
-	if (&list[int]{}).String() != "" {
-		t.Error("a zero value has a list")
+	if (&ruleList{}).String() != "" {
+		t.Error("a zero value has rules")
 	}
 }
 
-// TestReadyAddrs checks that the ready page leaves out an address that -bypass leaves to the system, as a connection to it never reaches the handler, unless -include captures it all the same, and that the defaults bypass neither.
+// TestReadyAddrs checks that the ready page leaves out an address a rule lets through, as a connection to it never reaches the handler, or whose port no -rule captures, and that the defaults capture both.
 func TestReadyAddrs(t *testing.T) {
-	if got := readyAddrs(tproxy.DefaultConfig()); !slices.Equal(got, defaultReadyAddrs) {
+	if got := readyAddrs(tproxy.DefaultConfig(), 80); !slices.Equal(got, defaultReadyAddrs) {
 		t.Errorf("readyAddrs of the default config = %v, want %v", got, defaultReadyAddrs)
 	}
-	cfg := tproxy.Config{Bypass: testPrefixes("192.0.0.0/24")}
-	if got, want := readyAddrs(cfg), []netip.Addr{netip.MustParseAddr("2001:2::8")}; !slices.Equal(got, want) {
-		t.Errorf("readyAddrs with 192.0.0.0/24 bypassed = %v, want %v", got, want)
+	cfg := tproxy.Config{Rules: append([]tproxy.Rule{{Destinations: testPrefixes("192.0.0.0/24"), Action: tproxy.ActionPass}}, tproxy.DefaultRules()...)}
+	if got, want := readyAddrs(cfg, 80), []netip.Addr{netip.MustParseAddr("2001:2::8")}; !slices.Equal(got, want) {
+		t.Errorf("readyAddrs with 192.0.0.0/24 let through = %v, want %v", got, want)
 	}
-	cfg.Include = testPrefixes("192.0.0.8/32")
-	if got := readyAddrs(cfg); !slices.Equal(got, defaultReadyAddrs) {
-		t.Errorf("readyAddrs with 192.0.0.8 included within the bypassed 192.0.0.0/24 = %v, want %v", got, defaultReadyAddrs)
+	cfg.Rules = append([]tproxy.Rule{{Network: tproxy.TCP, Destinations: testPrefixes("192.0.0.8/32")}}, cfg.Rules...)
+	if got := readyAddrs(cfg, 80); !slices.Equal(got, defaultReadyAddrs) {
+		t.Errorf("readyAddrs with 192.0.0.8 captured before 192.0.0.0/24 is let through = %v, want %v", got, defaultReadyAddrs)
 	}
-}
-
-// TestDefaultBypassLeavesNAT64Captured checks that the traffic an IPv6-only network sends to the IPv4 Internet, through the NAT64 prefix, is captured by default.
-func TestDefaultBypassLeavesNAT64Captured(t *testing.T) {
-	nat64 := netip.MustParseAddr("64:ff9b::c000:201")
-	for _, p := range tproxy.DefaultConfig().Bypass {
-		if p.Contains(nat64) {
-			t.Errorf("the default bypass holds %v, which leaves %v, an IPv4 host behind NAT64, uncaptured", p, nat64)
-		}
+	cfg.Rules = []tproxy.Rule{{Network: tproxy.TCP, Ports: []tproxy.PortRange{{First: 443, Last: 443}}}}
+	if got := readyAddrs(cfg, 80); len(got) != 0 {
+		t.Errorf("readyAddrs of rules that capture TCP to port 443 alone = %v, want none for port 80", got)
+	}
+	if got := readyAddrs(cfg, 443); !slices.Equal(got, defaultReadyAddrs) {
+		t.Errorf("readyAddrs of rules that capture TCP to port 443 = %v, want %v for port 443", got, defaultReadyAddrs)
 	}
 }
 
@@ -266,7 +333,7 @@ func TestMainAsTheChildReportsToItsParentAndExitsWithItsCode(t *testing.T) {
 
 	// Past its flags, here at the flag that stops a test child, main as the child says to its parent what it would say on its standard error.
 	out = &syncBuffer{}
-	err = elevated.Run(t.Context(), []string{"-bypass=", testStopFlag}, out, local)
+	err = elevated.Run(t.Context(), []string{"-rule=", testStopFlag}, out, local)
 	if exit, ok := errors.AsType[*elevated.ExitError](err); !ok || exit.Code != testStopExitCode {
 		t.Errorf("elevated.Run = %v for a child main stopped after its flags, want *elevated.ExitError (%d)", err, testStopExitCode)
 	}
@@ -284,4 +351,47 @@ type testProc struct {
 func (p *testProc) Wait() error {
 	<-p.done
 	return p.err
+}
+
+// TestCheckDNSFlags checks that a -dns flag is refused while no rule captures the DNS queries over UDP, and only then.
+func TestCheckDNSFlags(t *testing.T) {
+	rules := func(texts ...string) []tproxy.Rule {
+		var rules []tproxy.Rule
+		for _, text := range texts {
+			r, err := tproxy.ParseRule(text)
+			if err != nil {
+				t.Fatalf("ParseRule(%q): %v", text, err)
+			}
+			rules = append(rules, r)
+		}
+		return rules
+	}
+	for _, test := range []struct {
+		args  []string
+		rules []tproxy.Rule
+		ok    bool
+	}{
+		{nil, tproxy.DefaultRules(), true},
+		{[]string{"-udp-idle", "1s"}, tproxy.DefaultRules(), true},
+		{[]string{"-dns", "1.1.1.1:53"}, tproxy.DefaultRules(), false},
+		{[]string{"-dns-idle", "1s"}, tproxy.DefaultRules(), false},
+		{[]string{"-dns-filter-ipv6"}, tproxy.DefaultRules(), false},
+		{[]string{"-dns-filter-ipv4"}, rules("udp"), true},
+		{[]string{"-dns-cache-size", "0"}, rules("tcp:53"), false},
+		{[]string{"-dns", "1.1.1.1:53"}, rules("pass:udp:53", "tcp"), false},
+		{[]string{"-dns", "1.1.1.1:53"}, append(rules("udp:53"), tproxy.DefaultRules()...), true},
+		{[]string{"-dns-stale", "1h"}, rules("udp"), true},
+		{[]string{"-dns-stale", "1h"}, rules("50-60"), true},
+	} {
+		fs := flag.NewFlagSet("tproxy", flag.ContinueOnError)
+		var c relay.Config
+		relayFlags(fs, &c)
+		if err := fs.Parse(test.args); err != nil {
+			t.Fatalf("Parse(%q): %v", test.args, err)
+		}
+		err := checkDNSFlags(fs, test.rules)
+		if (err == nil) != test.ok {
+			t.Errorf("checkDNSFlags(%q, %v) = %v, want ok %v", test.args, test.rules, err, test.ok)
+		}
+	}
 }

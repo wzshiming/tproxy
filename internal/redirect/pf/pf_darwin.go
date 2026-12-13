@@ -3,17 +3,18 @@ package pf
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
+	"slices"
+	"strings"
 	"sync"
 
+	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
 const (
-	bypassTableName = "TPROXY_BYPASS"
-	// bypassTableName6 holds the bypassed IPv6 networks.
-	bypassTableName6 = "TPROXY_BYPASS6"
 	// anchorName and anchorName6 hold the rules of the IPv4 and of the IPv6 traffic.
 	anchorName  = "tproxy"
 	anchorName6 = "tproxy6"
@@ -35,20 +36,20 @@ const (
 //
 // All rules live in anchors of their own, a pair for each family, the main ruleset only gets the hooks of them so the rules the system installed at startup keep working.
 //
-// The rules redirect what leaves through the interface of the default route of the family. The machine may move to another one while they are loaded, from Wi-Fi to Ethernet or to a VPN: the routes of the machine are watched, and the rules are loaded again for the interface of the default route once it is another one.
+// The rules match the addresses of the machine with self, which pf turns into the addresses the interfaces have when the rules are loaded. The machine may get others while they are loaded, when it moves from Wi-Fi to Ethernet or to a VPN: the routes and the addresses of the machine are watched, and the rules are loaded again once the addresses are other ones.
 type Redirector struct {
-	mut         sync.Mutex
-	bypassCidrs []string
-	bypassPorts []int
-	// eni is the interface the rules are loaded for.
-	eni   string
+	mut sync.Mutex
+	// addrs are the addresses of the interfaces the rules are loaded with, see interfaceAddrs.
+	addrs string
 	token string
 	// f is the family whose traffic is redirected.
 	f *family
+	// mark is the mark of the traffic of the proxy, which the rules let out.
+	mark mark.Mark
 	// hooked is set while the main ruleset holds the hooks for this Redirector, see hooks.
 	hooked bool
-	// ports are the ports of the last Redirect, the rules are loaded again with them for another interface.
-	ports spec.Ports
+	// rules are the rules of the last Redirect, they are loaded again for other addresses.
+	rules spec.Rules
 	// stopWatch ends the watch of the routes, it is nil while no rule is loaded.
 	stopWatch func()
 }
@@ -59,8 +60,8 @@ var hooks struct {
 	count int
 }
 
-// New returns the redirector of the traffic of a family, it needs pfctl and a default route.
-func New(family spec.Family, bypassRoutes []string, bypassPorts []int) (*Redirector, error) {
+// New returns the redirector of the traffic of a family, it needs pfctl.
+func New(family spec.Family, m mark.Mark) (*Redirector, error) {
 	if _, err := exec.LookPath("pfctl"); err != nil {
 		return nil, fmt.Errorf("pfctl is required: %w", err)
 	}
@@ -68,22 +69,18 @@ func New(family spec.Family, bypassRoutes []string, bypassPorts []int) (*Redirec
 	if family == spec.IPv6 {
 		f = ipv6Family
 	}
-	eni, err := defaultInterface(f)
-	if err != nil {
-		return nil, err
-	}
-	return &Redirector{bypassCidrs: bypassRoutes, bypassPorts: bypassPorts, eni: eni, f: f}, nil
+	return &Redirector{f: f, mark: m}, nil
 }
 
 // Redirect loads the rules that send the traffic of the machine to the proxy.
-func (pf *Redirector) Redirect(ports spec.Ports) error {
+func (pf *Redirector) Redirect(rules spec.Rules) error {
 	pf.mut.Lock()
 	defer pf.mut.Unlock()
 
 	if err := pf.hook(); err != nil {
 		return err
 	}
-	if err := pf.load(ports); err != nil {
+	if err := pf.load(rules); err != nil {
 		return err
 	}
 	if pf.token == "" {
@@ -93,44 +90,54 @@ func (pf *Redirector) Redirect(ports spec.Ports) error {
 		}
 		pf.token = token
 	}
-	pf.ports = ports
+	pf.rules = rules
 	if pf.stopWatch == nil {
-		// Without the watch the rules stay with the interface they were loaded for, they work until the machine moves to another one.
-		if stop, err := watchRoutes(pf.followRoute); err == nil {
+		// Without the watch the rules stay with the addresses they were loaded with, they work until the machine gets others.
+		if stop, err := watchRoutes(pf.followAddresses); err == nil {
 			pf.stopWatch = stop
 		}
 	}
 	return nil
 }
 
-// load loads the anchors of the family with the rules that redirect to ports what leaves through pf.eni. The caller holds the lock of pf.
-func (pf *Redirector) load(ports spec.Ports) error {
-	if err := pfctl(pf.anchorRuleset(ports), "-a", pf.f.anchor, "-f", "-"); err != nil {
+// load loads the anchors of the family with rules. The caller holds the lock of pf.
+func (pf *Redirector) load(rules spec.Rules) error {
+	pf.addrs = interfaceAddrs()
+	if err := pfctl(pf.anchorRuleset(rules), "-a", pf.f.anchor, "-f", "-"); err != nil {
 		return fmt.Errorf("failed to load the %q anchor: %w", pf.f.anchor, err)
 	}
-	if err := pfctl(pf.inboundRuleset(ports), "-a", pf.f.inboundAnchor, "-f", "-"); err != nil {
+	if err := pfctl(pf.inboundRuleset(rules), "-a", pf.f.inboundAnchor, "-f", "-"); err != nil {
 		return fmt.Errorf("failed to load the %q anchor: %w", pf.f.inboundAnchor, err)
 	}
 	return nil
 }
 
-// followRoute loads the rules again when the default route of the family left the interface they were loaded for. A machine without a default route for now keeps them as they are, the next one may well be on the same interface.
-func (pf *Redirector) followRoute() {
-	eni, err := defaultInterface(pf.f)
-	if err != nil {
-		return
-	}
+// followAddresses loads the rules again when the addresses of the interfaces are not those they were loaded with. A change of the routes alone, such as the address of a neighbor the machine learns, leaves them as they are.
+func (pf *Redirector) followAddresses() {
 	pf.mut.Lock()
 	defer pf.mut.Unlock()
-	if pf.stopWatch == nil || eni == pf.eni {
+	if pf.stopWatch == nil || interfaceAddrs() == pf.addrs {
 		return
 	}
-	loaded := pf.eni
-	pf.eni = eni
-	// A ruleset that pfctl refused leaves the anchor as it was, the next change of the routes tries again.
-	if err := pf.load(pf.ports); err != nil {
-		pf.eni = loaded
+	loaded := pf.addrs
+	// A ruleset that pfctl refused leaves the anchor as it was, the next change tries again.
+	if err := pf.load(pf.rules); err != nil {
+		pf.addrs = loaded
 	}
+}
+
+// interfaceAddrs returns the addresses of the interfaces of the machine, in an order of their own, nothing when they cannot be told. A test puts a fake in its place.
+var interfaceAddrs = func() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ""
+	}
+	list := make([]string, len(addrs))
+	for i, a := range addrs {
+		list[i] = a.String()
+	}
+	slices.Sort(list)
+	return strings.Join(list, " ")
 }
 
 // hook loads the main ruleset with the hooks of the anchors, unless another Redirector did. The caller holds the lock of pf.

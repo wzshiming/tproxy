@@ -2,6 +2,7 @@ package divert
 
 import (
 	"net"
+	"net/netip"
 	"syscall"
 	"testing"
 	"time"
@@ -22,7 +23,7 @@ func TestFlowTableTCP(t *testing.T) {
 	}
 
 	// The connection that is not answered is forgotten soon.
-	table.open(tcp, addr, 40000, 443, now)
+	table.open(tcp, addr, 40000, 443, 0, now)
 	if !forwarded(table, tcp, addr, 40000, 443, tcpSYN, now.Add(handshakeTTL-time.Second)) {
 		t.Fatal("the first packet of a connection, sent again, is not redirected")
 	}
@@ -31,7 +32,7 @@ func TestFlowTableTCP(t *testing.T) {
 	}
 
 	// Once it is answered it is kept for as long as it may stay idle.
-	table.open(tcp, addr, 40000, 443, now)
+	table.open(tcp, addr, 40000, 443, 0, now)
 	if port, _, ok := table.answer(tcp, addr, 40000, tcpSYN|tcpACK, now); !ok || port != 443 {
 		t.Fatalf("answer = %d, %v, want 443, true", port, ok)
 	}
@@ -66,14 +67,14 @@ func TestFlowTableTCP(t *testing.T) {
 	}
 
 	// A reset ends it at once.
-	table.open(tcp, addr, 40001, 443, now)
+	table.open(tcp, addr, 40001, 443, 0, now)
 	table.answer(tcp, addr, 40001, tcpSYN|tcpACK, now)
 	forwarded(table, tcp, addr, 40001, 443, tcpRST, now)
 	if forwarded(table, tcp, addr, 40001, 443, tcpACK, now.Add(2*handshakeTTL)) {
 		t.Fatal("a connection that was reset is still remembered")
 	}
 
-	table.open(tcp, addr, 40002, 443, now)
+	table.open(tcp, addr, 40002, 443, 0, now)
 	table.reset()
 	if _, _, ok := table.lookup(tcp, addr, 40002); ok {
 		t.Fatal("reset left a flow behind")
@@ -106,7 +107,7 @@ func TestFlowTableUDP(t *testing.T) {
 	}
 
 	// The flow a client opened stays redirected when the other end sends a datagram straight to its port.
-	table.open(udp, addr, 6100, 5100, now)
+	table.open(udp, addr, 6100, 5100, 0, now)
 	table.receive(addr, 5100, 6100, now)
 	if table.answersReceived(addr, 5100, 6100, now) {
 		t.Fatal("a stray datagram took the flow of a client out of the redirection")
@@ -128,22 +129,22 @@ func TestFlowTableUDPSeveralPorts(t *testing.T) {
 	table := newFlowTable()
 
 	// The first flow keeps the port of the client, the second one cannot.
-	if seen := table.open(udp, addr, 50000, 3478, now); seen != 50000 {
+	if seen := table.open(udp, addr, 50000, 3478, 0, now); seen != 50000 {
 		t.Fatalf("the first flow seems to come from port %d, want the port of the client", seen)
 	}
-	second := table.open(udp, addr, 50000, 3479, now)
+	second := table.open(udp, addr, 50000, 3479, 0, now)
 	if second == 50000 {
 		t.Fatal("two flows to one address seem to come from the same port")
 	}
 
 	// The same client port to another address is another flow altogether.
-	if seen := table.open(udp, other, 50000, 3479, now); seen != 50000 {
+	if seen := table.open(udp, other, 50000, 3479, 0, now); seen != 50000 {
 		t.Fatalf("the flow to another address seems to come from port %d, want the port of the client", seen)
 	}
 
 	expect := func(dstPort, seen uint16) {
 		t.Helper()
-		if got, ok := table.forward(udp, addr, 50000, dstPort, 0, now); !ok || got != seen {
+		if got, ok := table.forward(udp, addr, 50000, dstPort, 0, 0, now); !ok || got != seen {
 			t.Fatalf("forward to port %d = %d, %v, want %d, true", dstPort, got, ok, seen)
 		}
 		// The relay is told the port of the socket for both of its flows, whichever port it sees them come from.
@@ -157,18 +158,18 @@ func TestFlowTableUDPSeveralPorts(t *testing.T) {
 	expect(3478, 50000)
 	expect(3479, second)
 	// Opening a flow again changes nothing about it.
-	if seen := table.open(udp, addr, 50000, 3479, now); seen != second {
+	if seen := table.open(udp, addr, 50000, 3479, 0, now); seen != second {
 		t.Fatalf("the second flow moved from port %d to port %d", second, seen)
 	}
 	expect(3478, 50000)
 	expect(3479, second)
 
 	// A socket that sends from the port the second flow was given, to the same address, is given another one.
-	third := table.open(udp, addr, second, 53, now)
+	third := table.open(udp, addr, second, 53, 0, now)
 	if third == second || third == 50000 {
 		t.Fatalf("a third flow seems to come from port %d, which is taken", third)
 	}
-	if got, ok := table.forward(udp, addr, second, 53, 0, now); !ok || got != third {
+	if got, ok := table.forward(udp, addr, second, 53, 0, 0, now); !ok || got != third {
 		t.Fatalf("forward of the third flow = %d, %v, want %d, true", got, ok, third)
 	}
 	if got, client, ok := table.answer(udp, addr, third, 0, now); !ok || got != 53 || client != second {
@@ -184,18 +185,18 @@ func TestFlowTableUDPSeveralPorts(t *testing.T) {
 
 	// A flow that fell silent gives its port back, and is not found any more.
 	later := now.Add(2 * udpIdleTTL)
-	if _, ok := table.forward(udp, addr, 50000, 3479, 0, later); ok {
+	if _, ok := table.forward(udp, addr, 50000, 3479, 0, 0, later); ok {
 		t.Fatal("a flow that fell silent is still remembered")
 	}
-	table.open(udp, other, 40000, 53, later)
+	table.open(udp, other, 40000, 53, 0, later)
 	if len(table.flows) != 1 || len(table.moved) != 0 {
 		t.Fatalf("the table holds %d flows and %d moved ports after the sweep, want 1 and 0", len(table.flows), len(table.moved))
 	}
-	if seen := table.open(udp, addr, 50000, 3479, later); seen != 50000 {
+	if seen := table.open(udp, addr, 50000, 3479, 0, later); seen != 50000 {
 		t.Fatalf("the only flow of a socket seems to come from port %d, want the port of the client", seen)
 	}
 
-	table.open(udp, addr, 50000, 3478, later)
+	table.open(udp, addr, 50000, 3478, 0, later)
 	table.reset()
 	if len(table.flows) != 0 || len(table.moved) != 0 {
 		t.Fatal("reset left a flow behind")
@@ -204,7 +205,7 @@ func TestFlowTableUDPSeveralPorts(t *testing.T) {
 
 // forwarded reports whether the table takes a packet for one of a flow it redirects.
 func forwarded(table *flowTable, proto uint8, addr []byte, port, dstPort uint16, flags uint8, now time.Time) bool {
-	_, ok := table.forward(proto, addr, port, dstPort, flags, now)
+	_, ok := table.forward(proto, addr, port, dstPort, flags, 0, now)
 	return ok
 }
 
@@ -212,11 +213,11 @@ func forwarded(table *flowTable, proto uint8, addr []byte, port, dstPort uint16,
 func TestFlowTableSweep(t *testing.T) {
 	now := time.Now()
 	table := newFlowTable()
-	table.open(syscall.IPPROTO_TCP, []byte{1, 1, 1, 1}, 40000, 80, now)
+	table.open(syscall.IPPROTO_TCP, []byte{1, 1, 1, 1}, 40000, 80, 0, now)
 	table.receive([]byte{1, 1, 1, 1}, 5000, 6000, now)
 
 	later := now.Add(udpIdleTTL)
-	table.open(syscall.IPPROTO_UDP, []byte{8, 8, 8, 8}, 40001, 53, later)
+	table.open(syscall.IPPROTO_UDP, []byte{8, 8, 8, 8}, 40001, 53, 0, later)
 	if len(table.flows) != 1 || len(table.received) != 0 {
 		t.Fatalf("the table holds %d flows and %d received datagrams after the sweep, want 1 and 0", len(table.flows), len(table.received))
 	}
@@ -263,7 +264,7 @@ func TestOriginalDestinationFromFlowTable(t *testing.T) {
 		t.Fatal("OriginalDestination should reject a connection that was not redirected")
 	}
 	remote := tcpConn.RemoteAddr().(*net.TCPAddr)
-	redirected.open(syscall.IPPROTO_TCP, remote.IP.To4(), uint16(remote.Port), 443, time.Now())
+	redirected.open(syscall.IPPROTO_TCP, remote.IP.To4(), uint16(remote.Port), 443, 0, time.Now())
 	destination, err := originalDestination(tcpConn)
 	if err != nil {
 		t.Fatalf("OriginalDestination: %v", err)
@@ -271,5 +272,57 @@ func TestOriginalDestinationFromFlowTable(t *testing.T) {
 	want := (&net.TCPAddr{IP: remote.IP.To4(), Port: 443}).String()
 	if destination.String() != want {
 		t.Fatalf("OriginalDestination = %s, want %s", destination, want)
+	}
+}
+
+// TestFlowTableKept checks what the table tells about the flows the rules stop redirecting: whether one is going on, where it goes on to, and that a UDP flow whose relay is gone is over.
+func TestFlowTableKept(t *testing.T) {
+	const tcp, udp = syscall.IPPROTO_TCP, syscall.IPPROTO_UDP
+	table := newFlowTable()
+	now := time.Now()
+	addr := []byte{93, 184, 216, 34}
+	table.open(tcp, addr, 50000, 443, 1080, now)
+	table.open(udp, addr, 50001, 3478, 1081, now)
+
+	none := func(uint8, netip.Addr, uint16) bool { return false }
+	if !table.kept(false, none, now) {
+		t.Fatal("no flow is kept, want the flows the rules do not redirect")
+	}
+	if table.kept(true, none, now) {
+		t.Fatal("an IPv6 flow is kept, there is none")
+	}
+	onlyUDP := func(proto uint8, a netip.Addr, port uint16) bool {
+		return proto == udp && a == netip.AddrFrom4([4]byte(addr)) && port == 3478
+	}
+	if !table.kept(false, onlyUDP, now) {
+		t.Fatal("no flow is kept, want the connection the rules do not redirect")
+	}
+	if table.kept(false, none, now.Add(tcpIdleTTL+time.Minute)) {
+		t.Fatal("a flow that is over is kept")
+	}
+
+	if seen, relay, ok := table.forwardKept(tcp, addr, 50000, 443, tcpACK, now); !ok || seen != 50000 || relay != 1080 {
+		t.Fatalf("the kept connection goes on from %d to %d, %v, want from 50000 to the relay 1080", seen, relay, ok)
+	}
+	if _, _, ok := table.forwardKept(tcp, addr, 50003, 443, tcpACK, now); ok {
+		t.Fatal("a connection that was not redirected goes on to a relay")
+	}
+
+	// The socket of the UDP relay is gone, the connection stays.
+	table.forgetRelays(false, udp, func(relay uint16) bool { return relay == 1082 })
+	if _, _, ok := table.forwardKept(udp, addr, 50001, 3478, 0, now); ok {
+		t.Fatal("a UDP flow goes on to a relay that is gone")
+	}
+	table.forgetRelays(false, tcp, func(uint16) bool { return true })
+	if _, relay, ok := table.forwardKept(tcp, addr, 50000, 443, tcpACK, now); !ok || relay != 1080 {
+		t.Fatalf("the connection goes on to %d, %v, want the relay 1080", relay, ok)
+	}
+
+	// A packet the loop of the rules forwards moves the flow to the relay it is reflected to.
+	if _, ok := table.forward(tcp, addr, 50000, 443, tcpACK, 2080, now); !ok {
+		t.Fatal("forward lost the connection")
+	}
+	if _, relay, _ := table.forwardKept(tcp, addr, 50000, 443, tcpACK, now); relay != 2080 {
+		t.Fatalf("the connection goes on to %d, want the relay 2080 it was last reflected to", relay)
 	}
 }

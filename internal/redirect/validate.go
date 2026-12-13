@@ -3,22 +3,34 @@ package redirect
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
 // checkRedirect validates the arguments of Redirector.Redirect, they end up in firewall rules so they must never be taken on trust.
-func checkRedirect(ports spec.Ports) error {
-	if ports.TCP < 0 || ports.TCP > 65535 {
-		return fmt.Errorf("invalid proxy port %d", ports.TCP)
+func checkRedirect(family spec.Family, rules spec.Rules) error {
+	redirects := false
+	for _, r := range rules {
+		for _, p := range r.Destinations {
+			if !p.IsValid() || p != p.Masked() || p.Addr().Is4() != (family == spec.IPv4) {
+				return fmt.Errorf("invalid %s destination %s of a rule", family, p)
+			}
+		}
+		if !slices.Contains(spec.Networks, r.Network) {
+			return fmt.Errorf("invalid network %q of a rule, want one of %q", r.Network, spec.Networks)
+		}
+		for _, p := range r.Ports {
+			if p.First == 0 || p.First > p.Last {
+				return fmt.Errorf("invalid port range %d-%d of a rule", p.First, p.Last)
+			}
+		}
+		if r.To < 0 || r.To > 65535 {
+			return fmt.Errorf("invalid %s port %d", r.Network, r.To)
+		}
+		redirects = redirects || r.To != 0
 	}
-	if ports.UDP < 0 || ports.UDP > 65535 {
-		return fmt.Errorf("invalid udp port %d", ports.UDP)
-	}
-	if ports.DNS < 0 || ports.DNS > 65535 {
-		return fmt.Errorf("invalid dns port %d", ports.DNS)
-	}
-	if ports == (spec.Ports{}) {
+	if !redirects {
 		return errors.New("there is no port to redirect the traffic to")
 	}
 	return nil

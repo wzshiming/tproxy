@@ -26,7 +26,7 @@ func left(t *testing.T, conn any) {
 	var got int
 	var getErr error
 	raw.Control(func(fd uintptr) { got, getErr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK) })
-	if getErr != nil || got != mark.SocketMark {
-		t.Fatalf("the socket of %v has the mark %#x, %v, want %#x", conn.(interface{ LocalAddr() net.Addr }).LocalAddr(), got, getErr, mark.SocketMark)
+	if getErr != nil || got != int(mark.Default.Value) {
+		t.Fatalf("the socket of %v has the mark %#x, %v, want %#x", conn.(interface{ LocalAddr() net.Addr }).LocalAddr(), got, getErr, mark.Default.Value)
 	}
 }

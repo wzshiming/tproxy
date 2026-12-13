@@ -1,16 +1,13 @@
 package pf
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
-	"github.com/wzshiming/tproxy/internal/cidr"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
-	"github.com/wzshiming/tproxy/internal/reserved"
 )
 
 // fakePfctl puts a pfctl in the PATH that loads nothing and writes what it is given, arguments and rulesets, to the file it returns.
@@ -30,27 +27,27 @@ func fakePfctl(t *testing.T) string {
 	return logPath
 }
 
-// TestFollowRoute checks that the rules are loaded again for the interface the default route moves to, and only then.
-func TestFollowRoute(t *testing.T) {
+// TestFollowAddresses checks that the rules are loaded again once the interfaces have other addresses, and only then.
+func TestFollowAddresses(t *testing.T) {
 	logPath := fakePfctl(t)
-	// The watch of the real routes may ask for the interface too, while the test moves it.
+	// The watch of the real routes may ask for the addresses too, while the test changes them.
 	var mu sync.Mutex
-	route, found := "en0", error(nil)
-	move := func(to string, err error) {
+	addrs := "192.0.2.1/24"
+	change := func(to string) {
 		mu.Lock()
 		defer mu.Unlock()
-		route, found = to, err
+		addrs = to
 	}
-	old := defaultInterface
-	defaultInterface = func(*family) (string, error) {
+	old := interfaceAddrs
+	interfaceAddrs = func() string {
 		mu.Lock()
 		defer mu.Unlock()
-		return route, found
+		return addrs
 	}
-	t.Cleanup(func() { defaultInterface = old })
+	t.Cleanup(func() { interfaceAddrs = old })
 
-	pf := &Redirector{f: ipv4, bypassCidrs: cidr.Strings(reserved.Prefixes()), eni: "en0"}
-	if err := pf.Redirect(spec.Ports{TCP: 1080}); err != nil {
+	pf := &Redirector{f: ipv4}
+	if err := pf.Redirect(spec.Rules{{Network: spec.TCP, Local: true}, {Network: spec.TCP, To: 1080}}); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
 	defer pf.Close()
@@ -65,36 +62,34 @@ func TestFollowRoute(t *testing.T) {
 		t.Fatalf("the anchor was loaded %d times, want 1", got)
 	}
 
-	// The same interface, or none for now, leaves the rules as they are.
-	pf.followRoute()
-	move("", errors.New("no default route"))
-	pf.followRoute()
+	// The same addresses leave the rules as they are.
+	pf.followAddresses()
 	if got := loads(); got != 1 {
-		t.Fatalf("the anchor was loaded %d times without a move, want 1", got)
+		t.Fatalf("the anchor was loaded %d times without a change, want 1", got)
 	}
 
-	move("en7", nil)
-	pf.followRoute()
+	change("192.0.2.1/24 198.51.100.7/24")
+	pf.followAddresses()
 	if got := loads(); got != 2 {
-		t.Fatalf("the anchor was loaded %d times after the move, want 2", got)
-	}
-	data, _ := os.ReadFile(logPath)
-	if !strings.Contains(string(data), `dev = "en7"`) {
-		t.Fatalf("the rules were not loaded for en7:\n%s", data)
+		t.Fatalf("the anchor was loaded %d times after the change, want 2", got)
 	}
 	pf.mut.Lock()
-	eni := pf.eni
+	loaded := pf.addrs
 	pf.mut.Unlock()
-	if eni != "en7" {
-		t.Fatalf("the rules are known as loaded for %q, want en7", eni)
+	if loaded != "192.0.2.1/24 198.51.100.7/24" {
+		t.Fatalf("the rules are known as loaded with %q, want the new addresses", loaded)
+	}
+	pf.followAddresses()
+	if got := loads(); got != 2 {
+		t.Fatalf("the anchor was loaded %d times after a second look, want 2", got)
 	}
 
-	// Once closed, a move loads nothing.
+	// Once closed, a change loads nothing.
 	if err := pf.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	move("en8", nil)
-	pf.followRoute()
+	change("203.0.113.9/24")
+	pf.followAddresses()
 	if got := loads(); got != 2 {
 		t.Fatalf("the anchor was loaded %d times after Close, want 2", got)
 	}

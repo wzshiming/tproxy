@@ -22,7 +22,7 @@ func left(t *testing.T, conn any) {
 	case *net.UDPAddr:
 		port = addr.Port
 	}
-	if port < mark.ReservedPortLow || port > mark.ReservedPortHigh {
-		t.Fatalf("the socket is on %v, want a port from %d to %d", addr, mark.ReservedPortLow, mark.ReservedPortHigh)
+	if !mark.Default.Ports.Contains(uint16(port)) {
+		t.Fatalf("the socket is on %v, want a port of %v", addr, mark.Default.Ports)
 	}
 }

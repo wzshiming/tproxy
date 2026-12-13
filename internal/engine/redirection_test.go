@@ -5,26 +5,70 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect"
+	"github.com/wzshiming/tproxy/internal/rule"
 )
+
+// testPorts are the local ports rules redirect to: TCP that of the TCP traffic, UDP that of the datagrams to every port and DNS that of the DNS queries, 0 for none.
+type testPorts struct {
+	TCP, UDP, DNS int
+}
+
+// portsOf returns the ports rules redirect to, see testPorts.
+func portsOf(rules redirect.Rules) testPorts {
+	var ports testPorts
+	for _, r := range rules {
+		switch {
+		case r.To == 0:
+		case r.Network == redirect.TCP:
+			ports.TCP = r.To
+		case r.Single() == 53:
+			ports.DNS = r.To
+		case len(r.Ports) == 0:
+			ports.UDP = r.To
+		}
+	}
+	return ports
+}
+
+// The rules of the tests.
+var (
+	ruleTCP = rule.Rule{Network: rule.TCP}
+	ruleUDP = rule.Rule{Network: rule.UDP}
+	// ruleDNS captures the DNS queries whatever server they are sent to.
+	ruleDNS = rule.Rule{Network: rule.UDP, Ports: []rule.PortRange{{First: 53, Last: 53}}}
+)
+
+// testRules returns the rules that capture the TCP traffic, the UDP traffic with udp and the DNS queries with dns.
+func testRules(udp, dns bool) []rule.Rule {
+	rules := []rule.Rule{ruleTCP}
+	if dns {
+		rules = append(rules, ruleDNS)
+	}
+	if udp {
+		rules = append(rules, ruleUDP)
+	}
+	return rules
+}
 
 // fakeRules stands in for the rules of the system, it records what it is asked for.
 type fakeRules struct {
 	redirect.Redirector
 
 	mut sync.Mutex
-	// redirects are the ports of every call of Redirect, the ones that failed included.
-	redirects []redirect.Ports
+	// redirects are the ports of the rules of every call of Redirect, the ones that failed included.
+	redirects []testPorts
 	// failures are the results of the next calls of Redirect, in order, a call that finds none succeeds.
 	failures []error
 	closed   int
 	closeErr error
 }
 
-func (f *fakeRules) Redirect(ports redirect.Ports) error {
+func (f *fakeRules) Redirect(rules redirect.Rules) error {
 	f.mut.Lock()
 	defer f.mut.Unlock()
-	f.redirects = append(f.redirects, ports)
+	f.redirects = append(f.redirects, portsOf(rules))
 	if len(f.failures) == 0 {
 		return nil
 	}
@@ -40,7 +84,7 @@ func (f *fakeRules) Close() error {
 	return f.closeErr
 }
 
-func (f *fakeRules) expect(t *testing.T, closed int, redirects ...redirect.Ports) {
+func (f *fakeRules) expect(t *testing.T, closed int, redirects ...testPorts) {
 	t.Helper()
 	f.mut.Lock()
 	defer f.mut.Unlock()
@@ -58,9 +102,6 @@ type fakeMachine struct {
 	createdMut sync.Mutex
 	// created are the sets of rules of the IPv4 traffic, created6 those of the IPv6 traffic.
 	created, created6 []*fakeRules
-	// bypassRoutes and bypassPorts are what the last set of rules was created with.
-	bypassRoutes []string
-	bypassPorts  []int
 	// next is the set of rules the next creation for the IPv4 traffic hands out, a test prepares the failures of rules that do not exist yet with it.
 	next *fakeRules
 }
@@ -68,7 +109,7 @@ type fakeMachine struct {
 func newFakeMachine() *fakeMachine {
 	f := &fakeMachine{}
 	f.redirection = &redirection{
-		newRedirector: func(backend string, family redirect.Family, bypassRoutes []string, bypassPorts []int) (redirect.Redirector, error) {
+		newRedirector: func(backend string, family redirect.Family, m mark.Mark) (redirect.Redirector, error) {
 			f.createdMut.Lock()
 			defer f.createdMut.Unlock()
 			if family == redirect.IPv6 {
@@ -82,7 +123,6 @@ func newFakeMachine() *fakeMachine {
 			}
 			f.next = nil
 			f.created = append(f.created, rules)
-			f.bypassRoutes, f.bypassPorts = bypassRoutes, bypassPorts
 			return rules, nil
 		},
 	}

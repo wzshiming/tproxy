@@ -65,12 +65,23 @@ func TestRelayFlags(t *testing.T) {
 	if err != nil || !slices.Equal(c.DNS, []string{"192.0.2.53:53", "[2001:db8::53]:5353"}) || c.ReadyPort != 0 || c.ResetOnChange || c.UDPIdle != 5*time.Second || c.ICMPIdle != 2*time.Second {
 		t.Fatalf("parsed %+v, %v", c, err)
 	}
-	if c.DNSFilterA || c.DNSFilterAAAA {
+	if c.DNSMiddleware != nil {
 		t.Fatalf("parsed %+v, want no DNS filter by default", c)
 	}
-	c, err = parse(false, "-dns-filter-ipv4", "-dns-filter-ipv6")
-	if err != nil || !c.DNSFilterA || !c.DNSFilterAAAA {
-		t.Fatalf("parsed %+v, %v; want both DNS filters", c, err)
+	c, err = parse(false, "-dns-filter-ipv4", "-dns-filter-ipv6", "-dns-filter-ipv4=true")
+	if err != nil || len(c.DNSMiddleware) != 2 {
+		t.Fatalf("parsed %+v, %v; want both DNS filters, once each", c, err)
+	}
+	c, err = parse(false, "-dns-filter-ipv4=false")
+	if err != nil || c.DNSMiddleware != nil {
+		t.Fatalf("parsed %+v, %v; want no DNS filter", c, err)
+	}
+	if _, err := parse(false, "-dns-filter-ipv6=maybe"); err == nil {
+		t.Error("-dns-filter-ipv6=maybe accepted")
+	}
+	c, err = parse(false, "-sniff", "-sniff-timeout=1s")
+	if err != nil || !c.Sniff || c.SniffTimeout != time.Second {
+		t.Fatalf("parsed %+v, %v; want Sniff with a timeout of 1s", c, err)
 	}
 	for _, value := range []string{"1.1.1.1", "1.1.1.1:", ":53", "1.1.1.1:domain", "1.1.1.1:70000"} {
 		if _, err := parse(false, "-dns="+value); err == nil {

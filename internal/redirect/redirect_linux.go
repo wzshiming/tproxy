@@ -1,6 +1,7 @@
 package redirect
 
 import (
+	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect/iptables"
 )
 
@@ -8,7 +9,7 @@ import (
 const DefaultBackend = "iptables"
 
 func init() {
-	Register(DefaultBackend, func(family Family, bypassRoutes []string, bypassPorts []int) (Redirector, error) {
-		return iptables.New(family, bypassRoutes, bypassPorts)
+	Register(DefaultBackend, func(family Family, m mark.Mark) (Redirector, error) {
+		return iptables.New(family, m)
 	})
 }
