@@ -40,14 +40,17 @@ type ruleSet struct {
 	rules spec.Rules
 	// sets are the destinations of every rule, the decisions of the loop look in them.
 	sets []netset.Prefixes
+	// ports are the ports of every rule, merged once: the loop decides for every packet.
+	ports []netset.Ports
 	// dsts are the destinations of every rule as ranges, which the filter names, nil for a rule of every destination. A rule of the addresses of the machine alone has none: that traffic is loopback traffic for WinDivert, which never sees it.
 	dsts [][]addrRange
 }
 
-// newRuleSet merges the destinations of the rules.
+// newRuleSet merges the destinations and the ports of the rules.
 func newRuleSet(rules spec.Rules) ruleSet {
-	set := ruleSet{rules: rules, sets: make([]netset.Prefixes, len(rules)), dsts: make([][]addrRange, len(rules))}
+	set := ruleSet{rules: rules, sets: make([]netset.Prefixes, len(rules)), ports: make([]netset.Ports, len(rules)), dsts: make([][]addrRange, len(rules))}
 	for i, r := range rules {
+		set.ports[i] = netset.PortsOf(r.Ports...)
 		if !r.AnyDestination() {
 			set.sets[i] = netset.PrefixesOf(r.Destinations...)
 			set.dsts[i] = rangesOf(set.sets[i])
@@ -59,7 +62,7 @@ func newRuleSet(rules spec.Rules) ruleSet {
 // decide returns the local port the traffic of network to port of dst is redirected to, 0 when it is let through, like spec.Rules.Decide does for the traffic WinDivert sees.
 func (s ruleSet) decide(network string, dst netip.Addr, port uint16) int {
 	for i, r := range s.rules {
-		if r.Network != network || len(r.Ports) != 0 && !netset.PortsOf(r.Ports...).Contains(port) {
+		if r.Network != network || len(r.Ports) != 0 && !s.ports[i].Contains(port) {
 			continue
 		}
 		if r.AnyDestination() || s.sets[i].Contains(dst) {

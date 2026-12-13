@@ -269,6 +269,10 @@ func TestFilterRuleOrder(t *testing.T) {
 			t.Errorf("the traffic to %s port %d goes to %d, want %d", test.dst, test.port, got, test.want)
 		}
 	}
+	// The loop decides for every packet, it must not allocate.
+	if n := testing.AllocsPerRun(100, func() { rules.decide(spec.TCP, netip.MustParseAddr("1.2.3.4"), 444) }); n != 0 {
+		t.Errorf("decide allocates %v times, want 0", n)
+	}
 }
 
 // TestFilterIPv6 checks the filter of the IPv6 traffic: the IPv6 packets alone, tested with the IPv6 networks.

@@ -121,8 +121,8 @@ type familyCapture struct {
 	rules redirect.Redirector
 	// installed are the rules rules redirect with.
 	installed redirect.Rules
-	// named are the rules of the family, see Config.of, when one of them has a name the flows carry; nil otherwise. An Update changes them while the flows are served.
-	named atomic.Pointer[[]rule.Rule]
+	// named matches the rules of the family, see Config.of, when one of them has a name the flows carry; nil otherwise. An Update changes them while the flows are served.
+	named atomic.Pointer[rule.Matcher]
 	// stops ends the captures of the sockets that are served, by socket.
 	stops map[io.Closer]func()
 }
@@ -349,7 +349,7 @@ func (c *Capture) families() []*familyCapture {
 // setNamed keeps the rules of f for the names of its flows when one of them has a name, see ruleName.
 func (f *familyCapture) setNamed(rules []rule.Rule) {
 	if rule.Named(rules) {
-		f.named.Store(&rules)
+		f.named.Store(rule.NewMatcher(rules, nil))
 	} else {
 		f.named.Store(nil)
 	}
@@ -369,41 +369,95 @@ func (f *familyCapture) nameFlows(h netflow.Handler) netflow.Handler {
 // The rules are matched again with the target of the flow, as the redirection did. A flow whose target the backend could not tell, an unspecified address with the port of its socket, was captured by a rule of that port whatever its destinations: the first one that captures it is taken.
 // A flow that was captured just before an Update is named by the rules of the Update.
 func (f *familyCapture) ruleName(flow netflow.Flow) string {
-	p := f.named.Load()
-	if p == nil {
+	named := f.named.Load()
+	if named == nil {
 		return ""
 	}
-	named := *p
 	t := rule.Traffic{Network: rule.Network(flow.Network()), Dst: flow.Target()}
 	if t.Dst.Addr().IsUnspecified() {
-		for _, r := range named {
-			r.Destinations, r.Local = nil, false
-			if r.Action == rule.Capture && r.Matches(t) {
-				return r.Name
-			}
+		if r, ok := named.FirstOfPort(rule.Capture, t); ok {
+			return r.Name
 		}
 		return ""
 	}
-	if slices.ContainsFunc(named, func(r rule.Rule) bool { return r.Local }) {
+	if named.Local() {
 		t.Local = isLocal(t.Dst.Addr())
 	}
-	if r, ok := rule.First(named, t); ok && r.Action == rule.Capture {
+	if r, ok := named.First(t); ok && r.Action == rule.Capture {
 		return r.Name
 	}
 	return ""
 }
 
 // isLocal reports whether addr is an address of the machine, which a Local rule matches. A test puts a fake in its place.
-var isLocal = func(addr netip.Addr) bool {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return false
+var isLocal = machineAddrs.contains
+
+// machineAddrs are the addresses of the machine, see isLocal.
+var machineAddrs = &localAddrs{list: net.InterfaceAddrs}
+
+// localAddrsTTL is how long the addresses of the machine are taken for what they were when they were listed. Listing them asks the kernel about every interface, which takes longer than the rest of naming a flow many times over: they are listed at most once in that time, however many flows come. An address that is added or removed is known by the name of a flow that long after.
+const localAddrsTTL = time.Second
+
+// localAddrs are the addresses of the machine, listed again once they are older than localAddrsTTL.
+type localAddrs struct {
+	// list lists the addresses, net.InterfaceAddrs; now is the clock, time.Now when nil. A test puts fakes in their place.
+	list func() ([]net.Addr, error)
+	now  func() time.Time
+
+	// listed are the addresses as they were last listed, nil before the first time.
+	listed atomic.Pointer[addrSnapshot]
+	// listing is held by the goroutine that lists the addresses, the others go by those listed before meanwhile, if there are any.
+	listing sync.Mutex
+}
+
+// addrSnapshot are the addresses of the machine, unmapped, as they were listed at a time.
+type addrSnapshot struct {
+	addrs map[netip.Addr]struct{}
+	at    time.Time
+}
+
+// contains reports whether addr is an address of the machine.
+func (l *localAddrs) contains(addr netip.Addr) bool {
+	_, ok := l.snapshot().addrs[addr.Unmap()]
+	return ok
+}
+
+// snapshot returns the addresses of the machine, listing them again when they are too old. A goroutine that finds another listing them goes by the old ones, unless there are none yet.
+func (l *localAddrs) snapshot() *addrSnapshot {
+	now := l.clock()
+	s := l.listed.Load()
+	if s != nil && now.Sub(s.at) < localAddrsTTL {
+		return s
 	}
-	addr = addr.Unmap()
-	return slices.ContainsFunc(addrs, func(a net.Addr) bool {
-		p, err := netip.ParsePrefix(a.String())
-		return err == nil && p.Addr().Unmap() == addr
-	})
+	if s != nil {
+		if !l.listing.TryLock() {
+			return s
+		}
+	} else {
+		l.listing.Lock()
+	}
+	defer l.listing.Unlock()
+	// Another goroutine may have listed them while this one waited.
+	if s := l.listed.Load(); s != nil && now.Sub(s.at) < localAddrsTTL {
+		return s
+	}
+	s = &addrSnapshot{addrs: map[netip.Addr]struct{}{}, at: now}
+	// A machine whose addresses cannot be listed has none a rule could match, as before they were cached; it is asked again after localAddrsTTL.
+	addrs, _ := l.list()
+	for _, a := range addrs {
+		if p, err := netip.ParsePrefix(a.String()); err == nil {
+			s.addrs[p.Addr().Unmap()] = struct{}{}
+		}
+	}
+	l.listed.Store(s)
+	return s
+}
+
+func (l *localAddrs) clock() time.Time {
+	if l.now != nil {
+		return l.now()
+	}
+	return time.Now()
 }
 
 // closeSockets closes the listener and the sockets of f, the captures that serve them stop with an error that wraps net.ErrClosed.

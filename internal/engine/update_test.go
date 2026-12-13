@@ -195,11 +195,11 @@ func TestUpdateSets(t *testing.T) {
 	defer c.Close()
 	installed := func() []netip.Prefix {
 		t.Helper()
-		p := c.v4.named.Load()
-		if p == nil || len(*p) != 1 || (*p)[0].Sets != nil {
-			t.Fatalf("the rules of the IPv4 traffic are %v, want the rule of the set office, resolved", p)
+		m := c.v4.named.Load()
+		if m == nil || len(m.Rules()) != 1 || m.Rules()[0].Sets != nil {
+			t.Fatalf("the rules of the IPv4 traffic are %v, want the rule of the set office, resolved", m)
 		}
-		return (*p)[0].Destinations
+		return m.Rules()[0].Destinations
 	}
 	if got := installed(); !slices.Equal(got, first) {
 		t.Fatalf("the rule of the set office captures %v, want %v", got, first)
