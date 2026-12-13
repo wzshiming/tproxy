@@ -10,11 +10,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 
 	"github.com/wzshiming/tproxy/internal/mark"
+	"github.com/wzshiming/tproxy/internal/redirect/netfilter"
+	"github.com/wzshiming/tproxy/internal/redirect/netfilter/netfiltertest"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
@@ -141,7 +142,7 @@ func TestRulesOrder(t *testing.T) {
 
 func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 	iptablesLog, ipsetLog, restoreLog := installFakeNetfilter(t)
-	rules := &Redirector{f: ipv4, ipset: true}
+	rules := newRedirector(ipv4, true, mark.Mark{})
 
 	if err := rules.Redirect(bypassed([]string{"10.0.0.0/8", "8.8.8.8/32"}, testRules(1080, 0, 1053))); err != nil {
 		t.Fatalf("Redirect: %v", err)
@@ -202,7 +203,7 @@ func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 
 func TestIPTablesRulesWithoutIPSet(t *testing.T) {
 	iptablesLog, _, _ := installFakeNetfilter(t)
-	rules := &Redirector{f: ipv4}
+	rules := newRedirector(ipv4, false, mark.Mark{})
 	if err := rules.Redirect(bypassed([]string{"10.0.0.0/8", "192.168.0.0/16"}, testRules(1080, 0, 0))); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
@@ -230,7 +231,7 @@ func TestIPTablesFallsBackWithoutIPSetSupport(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			iptablesLog, ipsetLog, _ := installFakeNetfilter(t)
 			t.Setenv(env[0], env[1])
-			rules := &Redirector{f: ipv4, ipset: true}
+			rules := newRedirector(ipv4, true, mark.Mark{})
 			if err := rules.Redirect(bypassed([]string{"10.0.0.0/8", "192.168.0.0/16"}, testRules(1080, 0, 0))); err != nil {
 				t.Fatalf("Redirect: %v", err)
 			}
@@ -260,7 +261,7 @@ func TestIPTablesFallsBackWithoutIPSetSupport(t *testing.T) {
 func TestIPTablesWithoutAddrType(t *testing.T) {
 	iptablesLog, _, _ := installFakeNetfilter(t)
 	t.Setenv("TPROXY_IPTABLES_REFUSE", "addrtype")
-	rules := &Redirector{f: ipv4}
+	rules := newRedirector(ipv4, false, mark.Mark{})
 	if err := rules.Redirect(bypassed([]string{"10.0.0.0/8"}, testRules(1080, 0, 0))); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
@@ -280,8 +281,8 @@ func TestIPTablesWithoutAddrType(t *testing.T) {
 // TestIPTablesInstallsAtOnce checks that the rules go in with a single batch of iptables-restore: the chain, its rules in order and the jumps into it last.
 func TestIPTablesInstallsAtOnce(t *testing.T) {
 	iptablesLog, _, _ := installFakeNetfilter(t)
-	useFakeKernel(t, map[flowTuple]flowTuple{})
-	rules := &Redirector{f: ipv4, ipset: true}
+	useFakeKernel(t, map[netfilter.Tuple]netfilter.Tuple{})
+	rules := newRedirector(ipv4, true, mark.Mark{})
 	if err := rules.Redirect(bypassed([]string{"10.0.0.0/8", "192.168.0.0/16"}, testRules(1080, 1081, 0, 5353))); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
@@ -328,7 +329,7 @@ func TestIPTablesWithoutRestore(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			iptablesLog, ipsetLog, _ := installFakeNetfilter(t)
 			t.Setenv("TPROXY_IPTABLES_RESTORE_BROKEN", test.env)
-			rules := &Redirector{f: test.f, ipset: true}
+			rules := newRedirector(test.f, true, mark.Mark{})
 			if err := rules.Redirect(bypassed([]string{"10.0.0.0/8", "192.168.0.0/16"}, testRules(1080, 0, 0))); err != nil {
 				t.Fatalf("Redirect: %v", err)
 			}
@@ -362,7 +363,7 @@ func TestIPTablesEachWithoutMatches(t *testing.T) {
 	for _, refused := range []string{"--match-set", "addrtype"} {
 		t.Run(refused, func(t *testing.T) {
 			t.Setenv("TPROXY_IPTABLES_REFUSE", refused)
-			rules := &Redirector{f: ipv4, ipset: true}
+			rules := newRedirector(ipv4, true, mark.Mark{})
 			if err := rules.Redirect(bypassed([]string{"10.0.0.0/8", "192.168.0.0/16"}, testRules(1080, 0, 0))); err != nil {
 				t.Fatalf("Redirect: %v", err)
 			}
@@ -411,7 +412,7 @@ func TestIPTablesReportsLeftovers(t *testing.T) {
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	rules := &Redirector{f: ipv4}
+	rules := newRedirector(ipv4, false, mark.Mark{})
 	if err := rules.Close(); err == nil {
 		t.Fatal("Close should report the rules it could not remove")
 	}
@@ -424,7 +425,7 @@ func TestIPTablesUDP(t *testing.T) {
 
 	t.Run("next to the other relays", func(t *testing.T) {
 		iptablesLog, _, _ := installFakeNetfilter(t)
-		rules := &Redirector{f: ipv4}
+		rules := newRedirector(ipv4, false, mark.Mark{})
 		if err := rules.Redirect(bypassed([]string{"10.0.0.0/8"}, testRules(1080, 1081, 1053, 67, 5353))); err != nil {
 			t.Fatalf("Redirect: %v", err)
 		}
@@ -476,7 +477,7 @@ func TestIPTablesUDP(t *testing.T) {
 
 	t.Run("on their own", func(t *testing.T) {
 		iptablesLog, _, _ := installFakeNetfilter(t)
-		rules := &Redirector{f: ipv4}
+		rules := newRedirector(ipv4, false, mark.Mark{})
 		if err := rules.Redirect(bypassed([]string{"10.0.0.0/8"}, testRules(0, 1081, 0, 67))); err != nil {
 			t.Fatalf("Redirect: %v", err)
 		}
@@ -500,7 +501,7 @@ func TestIPTablesUDP(t *testing.T) {
 
 	t.Run("the bypassed ports without the relay", func(t *testing.T) {
 		iptablesLog, _, _ := installFakeNetfilter(t)
-		rules := &Redirector{f: ipv4}
+		rules := newRedirector(ipv4, false, mark.Mark{})
 		if err := rules.Redirect(testRules(1080, 0, 1053, 67)); err != nil {
 			t.Fatalf("Redirect: %v", err)
 		}
@@ -513,20 +514,16 @@ func TestIPTablesUDP(t *testing.T) {
 
 // TestIPTablesUDPUnsupported checks that nothing is changed on a kernel that does not tell where a redirected datagram was meant to go, the datagrams of the machine would be sent to a relay that cannot forward them.
 func TestIPTablesUDPUnsupported(t *testing.T) {
-	for name, kernel := range map[string]func() (*conntrack, error){
-		"no netlink socket": func() (*conntrack, error) {
+	for name, kernel := range map[string]func() (netfilter.Kernel, error){
+		"no netlink socket": func() (netfilter.Kernel, error) {
 			return nil, syscall.EPROTONOSUPPORT
 		},
-		"no connection tracking over netlink": func() (*conntrack, error) {
-			return fakeKernel(t, func(request kernelRequest) [][]byte {
-				return [][]byte{kernelError(request.seq, syscall.EINVAL)}
-			}), nil
-		},
+		"no connection tracking over netlink": netfiltertest.Broken(syscall.EINVAL).Open,
 	} {
 		t.Run(name, func(t *testing.T) {
 			iptablesLog, _, _ := installFakeNetfilter(t)
-			useOpenFlows(t, kernel)
-			rules := &Redirector{f: ipv4}
+			useOpenKernel(t, kernel)
+			rules := newRedirector(ipv4, false, mark.Mark{})
 
 			err := rules.Redirect(testRules(1080, 1081, 0))
 			if !errors.Is(err, errors.ErrUnsupported) {
@@ -552,16 +549,16 @@ func TestIPTablesUDPUnsupported(t *testing.T) {
 func TestIPTablesPacketFlow(t *testing.T) {
 	installFakeNetfilter(t)
 	relay := netip.MustParseAddrPort("127.0.0.1:1081")
-	known := map[flowTuple]flowTuple{
+	known := map[netfilter.Tuple]netfilter.Tuple{
 		// A redirected flow, and a second one of the same socket: the kernel gave it another port for the relay to tell them apart.
-		udpTuple("127.0.0.1:1081", "192.168.1.5:40000"): udpTuple("192.168.1.5:40000", "8.8.8.8:443"),
-		udpTuple("127.0.0.1:1081", "192.168.1.5:1024"):  udpTuple("192.168.1.5:40000", "8.8.4.4:443"),
+		netfiltertest.UDP("127.0.0.1:1081", "192.168.1.5:40000"): netfiltertest.UDP("192.168.1.5:40000", "8.8.8.8:443"),
+		netfiltertest.UDP("127.0.0.1:1081", "192.168.1.5:1024"):  netfiltertest.UDP("192.168.1.5:40000", "8.8.4.4:443"),
 		// A datagram a program sent to the relay itself.
-		udpTuple("127.0.0.1:1081", "127.0.0.1:50000"): udpTuple("127.0.0.1:50000", "127.0.0.1:1081"),
+		netfiltertest.UDP("127.0.0.1:1081", "127.0.0.1:50000"): netfiltertest.UDP("127.0.0.1:50000", "127.0.0.1:1081"),
 	}
 	useFakeKernel(t, known)
 
-	rules := &Redirector{f: ipv4}
+	rules := newRedirector(ipv4, false, mark.Mark{})
 	local := net.UDPAddrFromAddrPort(relay)
 	if _, _, err := rules.PacketFlow(local, udpAddr("192.168.1.5:40000")); err == nil {
 		t.Fatal("a datagram was placed before the UDP traffic was redirected")
@@ -612,18 +609,18 @@ func TestIPTablesForgetsFlows(t *testing.T) {
 	chain := filepath.Join(t.TempDir(), "chain")
 	t.Setenv("TPROXY_IPTABLES_CHAIN", chain)
 
-	toRelay := udpTuple("127.0.0.1:1081", "192.168.1.5:40000")
-	toDNS := udpTuple("127.0.0.1:1053", "192.168.1.5:40001")
-	known := map[flowTuple]flowTuple{
-		toRelay: udpTuple("192.168.1.5:40000", "8.8.8.8:443"),
-		toDNS:   udpTuple("192.168.1.5:40001", "8.8.8.8:53"),
+	toRelay := netfiltertest.UDP("127.0.0.1:1081", "192.168.1.5:40000")
+	toDNS := netfiltertest.UDP("127.0.0.1:1053", "192.168.1.5:40001")
+	known := map[netfilter.Tuple]netfilter.Tuple{
+		toRelay: netfiltertest.UDP("192.168.1.5:40000", "8.8.8.8:443"),
+		toDNS:   netfiltertest.UDP("192.168.1.5:40001", "8.8.8.8:53"),
 		// A program sent it to the port itself, it was not redirected.
-		udpTuple("127.0.0.1:1053", "127.0.0.1:50000"): udpTuple("127.0.0.1:50000", "127.0.0.1:1053"),
+		netfiltertest.UDP("127.0.0.1:1053", "127.0.0.1:50000"): netfiltertest.UDP("127.0.0.1:50000", "127.0.0.1:1053"),
 		// The redirection of another program, and a flow that was left alone.
-		udpTuple("127.0.0.1:2000", "192.168.1.5:40002"): udpTuple("192.168.1.5:40002", "8.8.8.8:53"),
-		udpTuple("9.9.9.9:53", "192.168.1.5:40003"):     udpTuple("192.168.1.5:40003", "9.9.9.9:53"),
+		netfiltertest.UDP("127.0.0.1:2000", "192.168.1.5:40002"): netfiltertest.UDP("192.168.1.5:40002", "8.8.8.8:53"),
+		netfiltertest.UDP("9.9.9.9:53", "192.168.1.5:40003"):     netfiltertest.UDP("192.168.1.5:40003", "9.9.9.9:53"),
 		// A connection, it ends by itself.
-		{proto: syscall.IPPROTO_TCP, src: netip.MustParseAddrPort("127.0.0.1:1053"), dst: netip.MustParseAddrPort("192.168.1.5:40004")}: {proto: syscall.IPPROTO_TCP, src: netip.MustParseAddrPort("192.168.1.5:40004"), dst: netip.MustParseAddrPort("8.8.8.8:53")},
+		{Proto: syscall.IPPROTO_TCP, Src: netip.MustParseAddrPort("127.0.0.1:1053"), Dst: netip.MustParseAddrPort("192.168.1.5:40004")}: {Proto: syscall.IPPROTO_TCP, Src: netip.MustParseAddrPort("192.168.1.5:40004"), Dst: netip.MustParseAddrPort("8.8.8.8:53")},
 	}
 	forgotten := useFakeKernel(t, known)
 
@@ -638,11 +635,11 @@ func TestIPTablesForgetsFlows(t *testing.T) {
 	}
 
 	// The relay of the datagrams is the same again, its flows go on.
-	rules := &Redirector{f: ipv4}
+	rules := newRedirector(ipv4, false, mark.Mark{})
 	if err := rules.Redirect(testRules(1080, 1081, 0)); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
-	if got := forgotten(); !slices.Equal(got, []flowTuple{toDNS}) {
+	if got := forgotten(); !slices.Equal(got, []netfilter.Tuple{toDNS}) {
 		t.Fatalf("the kernel forgot %v, want the flow of the DNS relay %v", got, toDNS)
 	}
 
@@ -656,7 +653,7 @@ func TestIPTablesForgetsFlows(t *testing.T) {
 	if err := rules.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if got := forgotten(); !slices.Equal(got, []flowTuple{toDNS, toRelay}) {
+	if got := forgotten(); !slices.Equal(got, []netfilter.Tuple{toDNS, toRelay}) {
 		t.Fatalf("the kernel forgot %v, want the flow of the UDP relay as well", got)
 	}
 
@@ -686,61 +683,20 @@ func TestPacketPorts(t *testing.T) {
 	}
 }
 
-// useOpenFlows puts a kernel of the test behind the redirectors.
-func useOpenFlows(t *testing.T, open func() (*conntrack, error)) {
+// useOpenKernel puts a kernel of the test behind the redirectors.
+func useOpenKernel(t *testing.T, open func() (netfilter.Kernel, error)) {
 	t.Helper()
-	real := openFlows
-	openFlows = open
-	t.Cleanup(func() { openFlows = real })
+	real := openKernel
+	openKernel = open
+	t.Cleanup(func() { openKernel = real })
 }
 
-// useFakeKernel puts a kernel behind the redirectors that tracks the given flows, by the direction their destination answers them in. It returns the flows the kernel was made to forget so far, in the order of their ports.
-func useFakeKernel(t *testing.T, known map[flowTuple]flowTuple) (forgotten func() []flowTuple) {
+// useFakeKernel puts a kernel behind the redirectors that tracks the given flows, see netfiltertest.Kernel. It returns the flows the kernel was made to forget so far, in the order of their ports.
+func useFakeKernel(t *testing.T, known map[netfilter.Tuple]netfilter.Tuple) (forgotten func() []netfilter.Tuple) {
 	t.Helper()
-	var mut sync.Mutex
-	var gone []flowTuple
-	useOpenFlows(t, func() (*conntrack, error) {
-		return fakeKernel(t, func(request kernelRequest) [][]byte {
-			mut.Lock()
-			defer mut.Unlock()
-
-			switch {
-			case request.message == nfnlSubsysConntrack<<8|conntrackGet && request.flags&syscall.NLM_F_DUMP == syscall.NLM_F_DUMP:
-				var answer [][]byte
-				for reply, orig := range known {
-					// The kernel dumps the flows of the family it is asked for.
-					if addrFamily(reply) == request.family {
-						answer = append(answer, kernelFlow(request.seq, orig, reply))
-					}
-				}
-				return append(answer, kernelMessage(syscall.NLMSG_DONE, request.seq, []byte{0, 0, 0, 0}))
-			case request.message == nfnlSubsysConntrack<<8|conntrackGet:
-				reply := request.reply(t)
-				orig, ok := known[reply]
-				if !ok {
-					return [][]byte{kernelError(request.seq, syscall.ENOENT)}
-				}
-				return [][]byte{kernelFlow(request.seq, orig, reply)}
-			case request.message == nfnlSubsysConntrack<<8|conntrackDelete:
-				reply := request.reply(t)
-				if _, ok := known[reply]; !ok {
-					return [][]byte{kernelError(request.seq, syscall.ENOENT)}
-				}
-				delete(known, reply)
-				gone = append(gone, reply)
-				return [][]byte{kernelError(request.seq, 0)}
-			}
-			t.Errorf("the kernel was sent the message %#x", request.message)
-			return [][]byte{kernelError(request.seq, syscall.EINVAL)}
-		}), nil
-	})
-	return func() []flowTuple {
-		mut.Lock()
-		defer mut.Unlock()
-		sorted := slices.Clone(gone)
-		slices.SortFunc(sorted, func(a, b flowTuple) int { return int(a.src.Port()) - int(b.src.Port()) })
-		return sorted
-	}
+	kernel := netfiltertest.New(known)
+	useOpenKernel(t, kernel.Open)
+	return kernel.Forgotten
 }
 
 func udpAddr(address string) *net.UDPAddr {
@@ -839,8 +795,8 @@ func installFakeIP6Tables(t *testing.T) string {
 func TestIPTablesIPv6(t *testing.T) {
 	iptablesLog, _, restoreLog := installFakeNetfilter(t)
 	ip6tablesLog := installFakeIP6Tables(t)
-	rules := &Redirector{ipset: true, f: ipv6Family}
-	useFakeKernel(t, map[flowTuple]flowTuple{})
+	rules := newRedirector(ipv6Family, true, mark.Mark{})
+	useFakeKernel(t, map[netfilter.Tuple]netfilter.Tuple{})
 	if err := rules.Redirect(bypassed([]string{"2001:db8::/32", "fd00::/8"}, testRules(1080, 1081, 0, 5353))); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
@@ -887,7 +843,7 @@ func TestIPTablesIPv6(t *testing.T) {
 func TestIPTablesIPv6WithoutIPSet(t *testing.T) {
 	iptablesLog, _, _ := installFakeNetfilter(t)
 	ip6tablesLog := installFakeIP6Tables(t)
-	rules := &Redirector{f: ipv6Family}
+	rules := newRedirector(ipv6Family, false, mark.Mark{})
 	if err := rules.Redirect(bypassed([]string{"2001:db8::/32", "fd00::/8"}, testRules(1080, 0, 0))); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
@@ -904,7 +860,7 @@ func TestIPTablesIPv6WithoutIPSet(t *testing.T) {
 func TestIPTablesFamiliesApart(t *testing.T) {
 	installFakeNetfilter(t)
 	ip6tablesLog := installFakeIP6Tables(t)
-	rules := &Redirector{f: ipv4}
+	rules := newRedirector(ipv4, false, mark.Mark{})
 	if err := rules.Redirect(testRules(1080, 0, 0)); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
@@ -921,7 +877,7 @@ func TestIPTablesFamiliesApart(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if err := (&Redirector{f: ipv6Family}).Close(); err == nil || !strings.Contains(err.Error(), "ip6tables") {
+	if err := newRedirector(ipv6Family, false, mark.Mark{}).Close(); err == nil || !strings.Contains(err.Error(), "ip6tables") {
 		t.Fatalf("Close = %v, want the ip6tables rules it could not remove", err)
 	}
 }
@@ -953,11 +909,11 @@ func TestIPTablesIPv6PacketFlow(t *testing.T) {
 	installFakeNetfilter(t)
 	installFakeIP6Tables(t)
 	relay := netip.MustParseAddrPort("[::1]:1081")
-	useFakeKernel(t, map[flowTuple]flowTuple{
-		udpTuple("[::1]:1081", "[2001:db8::5]:40000"): udpTuple("[2001:db8::5]:40000", "[2001:4860:4860::8888]:443"),
-		udpTuple("[::1]:1081", "[::1]:50000"):         udpTuple("[::1]:50000", "[::1]:1081"),
+	useFakeKernel(t, map[netfilter.Tuple]netfilter.Tuple{
+		netfiltertest.UDP("[::1]:1081", "[2001:db8::5]:40000"): netfiltertest.UDP("[2001:db8::5]:40000", "[2001:4860:4860::8888]:443"),
+		netfiltertest.UDP("[::1]:1081", "[::1]:50000"):         netfiltertest.UDP("[::1]:50000", "[::1]:1081"),
 	})
-	rules := &Redirector{f: ipv6Family}
+	rules := newRedirector(ipv6Family, false, mark.Mark{})
 	if err := rules.Redirect(testRules(0, int(relay.Port()), 0)); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
@@ -988,7 +944,7 @@ func TestIPTablesRemovesLegacyChain(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rules := &Redirector{f: ipv4, ipset: true}
+	rules := newRedirector(ipv4, true, mark.Mark{})
 	if err := rules.Redirect(testRules(1080, 0, 0)); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}
@@ -1021,7 +977,7 @@ func TestIPTablesLeavesForeignLegacyChain(t *testing.T) {
 	if err := os.WriteFile(chain, []byte("-N SNET\n-A SNET -d 10.0.0.0/8 -j ACCEPT\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rules := &Redirector{f: ipv4}
+	rules := newRedirector(ipv4, false, mark.Mark{})
 	if err := rules.Redirect(testRules(1080, 0, 0)); err != nil {
 		t.Fatalf("Redirect: %v", err)
 	}

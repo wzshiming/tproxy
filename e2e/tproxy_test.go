@@ -14,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
 	"runtime"
 	"slices"
@@ -31,6 +32,9 @@ import (
 	"github.com/wzshiming/tproxy/internal/redirect"
 	"golang.org/x/net/dns/dnsmessage"
 )
+
+// testBackend is the redirect backend the tests capture the traffic with, the one TPROXY_E2E_BACKEND names, the one of the platform when it is not set.
+var testBackend = os.Getenv("TPROXY_E2E_BACKEND")
 
 const (
 	// testDestination is the only address the tests redirect. Nothing listens on it, so a connection to it only succeeds when it is redirected.
@@ -991,7 +995,7 @@ func TestE2EClean(t *testing.T) {
 
 	// The rules of both families are left behind, those of the IPv6 traffic where the backend can install them.
 	for _, family := range []redirect.Family{redirect.IPv4, redirect.IPv6} {
-		r, err := redirect.New("", family, mark.Mark{})
+		r, err := redirect.New(testBackend, family, mark.Mark{})
 		if family == redirect.IPv6 && errors.Is(err, errors.ErrUnsupported) {
 			continue
 		}
@@ -1015,13 +1019,13 @@ func TestE2EClean(t *testing.T) {
 
 	requireRedirectionInstalled(t)
 
-	if err := tproxy.Clean(""); err != nil {
+	if err := tproxy.Clean(testBackend); err != nil {
 		t.Fatalf("Clean: %v", err)
 	}
 	requireSystemRestored(t)
 
 	// Clean without leftovers is fine too, it is idempotent.
-	if err := tproxy.Clean(""); err != nil {
+	if err := tproxy.Clean(testBackend); err != nil {
 		t.Fatalf("Clean without leftovers: %v", err)
 	}
 }
@@ -1465,6 +1469,12 @@ func installedRules(t *testing.T) []string {
 		rules = matchingLines(t, exec.Command("iptables", "-t", "nat", "-S"), "TPROXY_OUTPUT", "SNET")
 		if _, err := exec.LookPath("ip6tables"); err == nil {
 			rules = append(rules, matchingLines(t, exec.Command("ip6tables", "-t", "nat", "-S"), "TPROXY_OUTPUT", "SNET")...)
+		}
+		// The nftables backend keeps its rules in a table of each family.
+		if _, err := exec.LookPath("nft"); err == nil {
+			for _, family := range []string{"ip", "ip6"} {
+				rules = append(rules, matchingLines(t, exec.Command("nft", "list", "table", family, "tproxy_nat"), "redirect", "return")...)
+			}
 		}
 	}
 	return rules

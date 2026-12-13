@@ -1,4 +1,4 @@
-package iptables
+package netfilter
 
 import (
 	"errors"
@@ -19,7 +19,7 @@ type kernelRequest struct {
 }
 
 // reply returns the flow the request carries, as its destination answers it.
-func (r kernelRequest) reply(t *testing.T) flowTuple {
+func (r kernelRequest) reply(t *testing.T) Tuple {
 	t.Helper()
 	tuple, ok := parseTuple(r.attrs[ctaTupleReply])
 	if !ok {
@@ -94,7 +94,7 @@ func kernelMessage(typ uint16, seq uint32, payload []byte) []byte {
 }
 
 // kernelFlow is the message the kernel describes a flow with.
-func kernelFlow(seq uint32, orig, reply flowTuple) []byte {
+func kernelFlow(seq uint32, orig, reply Tuple) []byte {
 	payload := []byte{addrFamily(orig), 0, 0, 0}
 	payload = append(payload, tupleAttr(ctaTupleOrig, orig)...)
 	payload = append(payload, tupleAttr(ctaTupleReply, reply)...)
@@ -110,8 +110,8 @@ func kernelError(seq uint32, errno syscall.Errno) []byte {
 	return kernelMessage(syscall.NLMSG_ERROR, seq, payload)
 }
 
-func udpTuple(src, dst string) flowTuple {
-	return flowTuple{proto: syscall.IPPROTO_UDP, src: netip.MustParseAddrPort(src), dst: netip.MustParseAddrPort(dst)}
+func udpTuple(src, dst string) Tuple {
+	return Tuple{Proto: syscall.IPPROTO_UDP, Src: netip.MustParseAddrPort(src), Dst: netip.MustParseAddrPort(dst)}
 }
 
 func TestConntrackOriginal(t *testing.T) {
@@ -126,7 +126,7 @@ func TestConntrackOriginal(t *testing.T) {
 			t.Errorf("the request is for the address family %d", request.family)
 		}
 		if got := request.reply(t); got != reply {
-			if got.dst.Port() == 1 {
+			if got.Dst.Port() == 1 {
 				return [][]byte{kernelError(request.seq, syscall.ENOENT)}
 			}
 			t.Errorf("the request is for the flow %v, want %v", got, reply)
@@ -138,7 +138,7 @@ func TestConntrackOriginal(t *testing.T) {
 		}
 	})
 
-	got, err := flows.original(reply)
+	got, err := flows.Original(reply)
 	if err != nil {
 		t.Fatalf("original: %v", err)
 	}
@@ -148,20 +148,20 @@ func TestConntrackOriginal(t *testing.T) {
 
 	// A flow the kernel does not know.
 	unknown := reply
-	unknown.dst = netip.MustParseAddrPort("192.168.1.5:1")
-	if _, err := flows.original(unknown); !errors.Is(err, syscall.ENOENT) {
+	unknown.Dst = netip.MustParseAddrPort("192.168.1.5:1")
+	if _, err := flows.Original(unknown); !errors.Is(err, syscall.ENOENT) {
 		t.Fatalf("original of an unknown flow: %v, want ENOENT", err)
 	}
 
 	// The socket still works after an error.
-	if got, err := flows.original(reply); err != nil || got != orig {
+	if got, err := flows.Original(reply); err != nil || got != orig {
 		t.Fatalf("original = %v, %v, want %v", got, err, orig)
 	}
 
 	if err := flows.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if _, err := flows.original(reply); !errors.Is(err, net.ErrClosed) {
+	if _, err := flows.Original(reply); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("original after Close: %v, want net.ErrClosed", err)
 	}
 	if err := flows.Close(); err != nil {
@@ -196,7 +196,7 @@ func TestConntrackBrokenAnswers(t *testing.T) {
 			flows := fakeKernel(t, func(request kernelRequest) [][]byte {
 				return [][]byte{answer(request.seq)}
 			})
-			if got, err := flows.original(reply); err == nil {
+			if got, err := flows.Original(reply); err == nil {
 				t.Fatalf("original = %v, want an error", got)
 			}
 		})
@@ -204,10 +204,10 @@ func TestConntrackBrokenAnswers(t *testing.T) {
 }
 
 func TestConntrackFlows(t *testing.T) {
-	first := [2]flowTuple{udpTuple("192.168.1.5:40000", "8.8.8.8:443"), udpTuple("127.0.0.1:1081", "192.168.1.5:40000")}
-	second := [2]flowTuple{udpTuple("192.168.1.5:40001", "8.8.4.4:53"), udpTuple("127.0.0.1:1053", "192.168.1.5:40001")}
-	third := [2]flowTuple{udpTuple("192.168.1.5:40002", "1.1.1.1:53"), udpTuple("1.1.1.1:53", "192.168.1.5:40002")}
-	third[0].proto, third[1].proto = syscall.IPPROTO_TCP, syscall.IPPROTO_TCP
+	first := [2]Tuple{udpTuple("192.168.1.5:40000", "8.8.8.8:443"), udpTuple("127.0.0.1:1081", "192.168.1.5:40000")}
+	second := [2]Tuple{udpTuple("192.168.1.5:40001", "8.8.4.4:53"), udpTuple("127.0.0.1:1053", "192.168.1.5:40001")}
+	third := [2]Tuple{udpTuple("192.168.1.5:40002", "1.1.1.1:53"), udpTuple("1.1.1.1:53", "192.168.1.5:40002")}
+	third[0].Proto, third[1].Proto = syscall.IPPROTO_TCP, syscall.IPPROTO_TCP
 
 	flows := fakeKernel(t, func(request kernelRequest) [][]byte {
 		if request.message != nfnlSubsysConntrack<<8|conntrackGet || request.flags != syscall.NLM_F_REQUEST|syscall.NLM_F_DUMP {
@@ -225,14 +225,14 @@ func TestConntrackFlows(t *testing.T) {
 		}
 	})
 
-	var got [][2]flowTuple
-	err := flows.flows(syscall.AF_INET, func(orig, reply flowTuple) {
-		got = append(got, [2]flowTuple{orig, reply})
+	var got [][2]Tuple
+	err := flows.Flows(syscall.AF_INET, func(orig, reply Tuple) {
+		got = append(got, [2]Tuple{orig, reply})
 	})
 	if err != nil {
 		t.Fatalf("flows: %v", err)
 	}
-	if want := [][2]flowTuple{first, second, third}; !slices.Equal(got, want) {
+	if want := [][2]Tuple{first, second, third}; !slices.Equal(got, want) {
 		t.Fatalf("flows = %v, want %v", got, want)
 	}
 }
@@ -241,7 +241,7 @@ func TestConntrackForget(t *testing.T) {
 	reply := udpTuple("127.0.0.1:1081", "192.168.1.5:40000")
 
 	var mut sync.Mutex
-	var forgotten []flowTuple
+	var forgotten []Tuple
 	flows := fakeKernel(t, func(request kernelRequest) [][]byte {
 		if request.message != nfnlSubsysConntrack<<8|conntrackDelete || request.flags != syscall.NLM_F_REQUEST|syscall.NLM_F_ACK {
 			t.Errorf("the request is the message %#x with the flags %#x", request.message, request.flags)
@@ -257,15 +257,15 @@ func TestConntrackForget(t *testing.T) {
 		return [][]byte{kernelError(request.seq, 0)}
 	})
 
-	if err := flows.forget(reply); err != nil {
+	if err := flows.Forget(reply); err != nil {
 		t.Fatalf("forget: %v", err)
 	}
-	if err := flows.forget(reply); !errors.Is(err, syscall.ENOENT) {
+	if err := flows.Forget(reply); !errors.Is(err, syscall.ENOENT) {
 		t.Fatalf("forget of a flow that is gone: %v, want ENOENT", err)
 	}
 	mut.Lock()
 	defer mut.Unlock()
-	if !slices.Equal(forgotten, []flowTuple{reply}) {
+	if !slices.Equal(forgotten, []Tuple{reply}) {
 		t.Fatalf("the kernel forgot %v, want %v", forgotten, reply)
 	}
 }
@@ -287,7 +287,7 @@ func TestConntrackIPv6(t *testing.T) {
 		}
 		return [][]byte{kernelFlow(request.seq, orig, reply)}
 	})
-	got, err := flows.original(reply)
+	got, err := flows.Original(reply)
 	if err != nil {
 		t.Fatalf("original: %v", err)
 	}
@@ -297,7 +297,7 @@ func TestConntrackIPv6(t *testing.T) {
 }
 
 func TestParseTupleRoundTrip(t *testing.T) {
-	for _, tuple := range []flowTuple{
+	for _, tuple := range []Tuple{
 		udpTuple("192.168.1.5:40000", "8.8.8.8:443"),
 		udpTuple("[2001:db8::5]:40000", "[2001:db8::1]:53"),
 	} {

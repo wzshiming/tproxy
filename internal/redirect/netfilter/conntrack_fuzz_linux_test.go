@@ -1,4 +1,4 @@
-package iptables
+package netfilter
 
 import (
 	"testing"
@@ -6,7 +6,7 @@ import (
 
 // conntrackSeeds adds tuples of both families to the corpus of f, as the kernel encodes them, and a few broken ones.
 func conntrackSeeds(f *testing.F) {
-	for _, tuple := range []flowTuple{
+	for _, tuple := range []Tuple{
 		udpTuple("192.168.1.5:40000", "8.8.8.8:443"),
 		udpTuple("[2001:db8::5]:40000", "[2001:db8::1]:53"),
 	} {
@@ -44,7 +44,7 @@ func FuzzParseTuple(f *testing.F) {
 		if !ok {
 			return
 		}
-		if !tuple.src.Addr().IsValid() || !tuple.dst.Addr().IsValid() || tuple.src.Addr().Is4() != tuple.dst.Addr().Is4() {
+		if !tuple.Src.Addr().IsValid() || !tuple.Dst.Addr().IsValid() || tuple.Src.Addr().Is4() != tuple.Dst.Addr().Is4() {
 			t.Fatalf("parseTuple decoded the flow %v", tuple)
 		}
 		again, ok := parseTuple(parseAttrs(tupleAttr(ctaTupleOrig, tuple))[ctaTupleOrig])
