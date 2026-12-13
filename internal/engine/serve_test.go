@@ -873,15 +873,17 @@ func TestOpenRules(t *testing.T) {
 	}
 }
 
-// targetFlow is a flow of a network to a target, it serves nothing else.
+// targetFlow is a flow of a network from a client to a target, it serves nothing else.
 type targetFlow struct {
 	netflow.Flow
 	network string
 	target  netip.AddrPort
+	client  netip.AddrPort
 }
 
 func (f targetFlow) Network() string        { return f.network }
 func (f targetFlow) Target() netip.AddrPort { return f.target }
+func (f targetFlow) Client() netip.AddrPort { return f.client }
 
 // TestRuleName checks the name of the rule a flow is told it was captured by: the first rule that matches its target, the addresses of the machine included, none for a rule without a name, and for a target the backend could not tell the first rule of its port.
 func TestRuleName(t *testing.T) {
@@ -901,21 +903,31 @@ func TestRuleName(t *testing.T) {
 	t.Cleanup(func() { isLocal = old })
 
 	f := &familyCapture{family: redirect.IPv4}
-	f.setNamed(rule.Of(parse("udp:53@198.51.100.0/24#vpn-dns", "udp:53#dns", "pass@10.0.0.0/8", "tcp:8080@local#self", "tcp@192.0.2.0/24#office", "tcp"), redirect.IPv4))
+	f.setNamed(rule.Of(parse("udp:53<172.16.0.0/12,5353#mdns-dns", "udp:53@198.51.100.0/24#vpn-dns", "udp:53#dns", "pass@10.0.0.0/8", "tcp:8080@local#self", "tcp@192.0.2.0/24#office", "tcp<172.16.0.0/12#wifi", "tcp<6000-6999#game", "tcp"), redirect.IPv4))
 	for _, test := range []struct {
 		network, target, want string
+		client                string
 	}{
-		{"udp", "198.51.100.1:53", "vpn-dns"},
-		{"udp", "1.1.1.1:53", "dns"},
-		{"udp", "0.0.0.0:53", "vpn-dns"},
-		{"tcp", "192.168.1.5:8080", "self"},
-		{"tcp", "192.168.1.6:8080", ""},
-		{"tcp", "192.0.2.7:443", "office"},
-		{"tcp", "[::ffff:192.0.2.7]:443", "office"},
-		{"tcp", "10.1.2.3:443", ""},
-		{"tcp", "1.2.3.4:443", ""},
+		{"udp", "1.1.1.1:53", "mdns-dns", "172.16.0.2:5353"},
+		{"udp", "1.1.1.1:53", "dns", "172.16.0.2:5354"},
+		{"udp", "0.0.0.0:53", "mdns-dns", "172.16.0.2:5353"},
+		{"tcp", "1.2.3.4:443", "wifi", "172.16.0.2:40000"},
+		{"tcp", "1.2.3.4:443", "game", "192.168.1.5:6000"},
+		{"tcp", "192.0.2.7:443", "office", "172.16.0.2:40000"},
+		{"udp", "198.51.100.1:53", "vpn-dns", ""},
+		{"udp", "1.1.1.1:53", "dns", ""},
+		{"udp", "0.0.0.0:53", "vpn-dns", ""},
+		{"tcp", "192.168.1.5:8080", "self", ""},
+		{"tcp", "192.168.1.6:8080", "", ""},
+		{"tcp", "192.0.2.7:443", "office", ""},
+		{"tcp", "[::ffff:192.0.2.7]:443", "office", ""},
+		{"tcp", "10.1.2.3:443", "", ""},
+		{"tcp", "1.2.3.4:443", "", ""},
 	} {
-		flow := targetFlow{network: test.network, target: netip.MustParseAddrPort(test.target)}
+		if test.client == "" {
+			test.client = "192.168.1.5:40000"
+		}
+		flow := targetFlow{network: test.network, target: netip.MustParseAddrPort(test.target), client: netip.MustParseAddrPort(test.client)}
 		if got := f.ruleName(flow); got != test.want {
 			t.Errorf("the rule of %s %s is named %q, want %q", test.network, test.target, got, test.want)
 		}

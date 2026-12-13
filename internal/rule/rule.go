@@ -59,7 +59,7 @@ func (a Action) String() string {
 // PortRange is the range of ports from First to Last, both included, from 1 to 65535.
 type PortRange = spec.PortRange
 
-// Rule decides what becomes of the outgoing traffic it matches: the connections or the datagrams of Network to a destination port of Ports, sent to a destination of Destinations or of the Sets it names or, with Local, to an address of the machine itself.
+// Rule decides what becomes of the outgoing traffic it matches: the connections or the datagrams of Network to a destination port of Ports, sent to a destination of Destinations or of the Sets it names or, with Local, to an address of the machine itself, from a source port of SourcePorts and from a source of Sources or of the SourceSets it names.
 // The rules of a list are evaluated in order, see Decide.
 type Rule struct {
 	// Action is what becomes of the traffic the rule matches.
@@ -74,6 +74,13 @@ type Rule struct {
 	Sets []string
 	// Local matches the traffic to the addresses of the machine itself as well, whatever they are.
 	Local bool
+	// SourcePorts are the source ports of the traffic the rule matches; empty matches every port.
+	SourcePorts []PortRange
+	// Sources are the networks of the sources the rule matches, IPv4 and IPv6 alike; without them and without SourceSets the rule matches every source.
+	// The traffic of the machine comes from an address of its own: Sources tell apart the traffic of its interfaces, or of its addresses, on a machine that has more than one.
+	Sources []netip.Prefix
+	// SourceSets name sets of networks the rule matches the sources of as well, as Sets does the destinations. See Sets.
+	SourceSets []string
 	// Name, of a capture rule, tells the handler which rule captured a flow, as NameOf returns it from the ctx of the flow; empty names none.
 	// It is made of letters, digits, ".", "-" and "_".
 	Name string
@@ -85,6 +92,8 @@ type Traffic struct {
 	Network Network
 	// Dst is the destination of the traffic.
 	Dst netip.AddrPort
+	// Src is the source of the traffic. A rule of Sources matches no traffic whose Src has no valid address, and a rule of SourcePorts none whose Src has port 0.
+	Src netip.AddrPort
 	// Local tells whether Dst is an address of the machine itself, which Rule.Local matches: the machine knows its addresses, a Rule does not.
 	Local bool
 }
@@ -96,17 +105,24 @@ func (r Rule) Matches(t Traffic) bool {
 
 // matches is Matches with the sets of sets known: those it does not have match nothing. It merges nothing and allocates nothing, the prefixes are tried one by one: a list of rules matched many times is a Matcher.
 func (r Rule) matches(t Traffic, sets Sets) bool {
-	if !r.Network.Matches(t.Network) || !r.matchesPort(t.Dst.Port()) {
+	if !r.Network.Matches(t.Network) || !matchesPort(r.Ports, t.Dst.Port()) || !matchesPort(r.SourcePorts, t.Src.Port()) {
+		return false
+	}
+	if !r.AnySource() && !inNetworks(r.Sources, r.SourceSets, sets, t.Src.Addr().Unmap()) {
 		return false
 	}
 	if r.AnyDestination() || (r.Local && t.Local) {
 		return true
 	}
-	addr := t.Dst.Addr().Unmap()
-	if containsAddr(r.Destinations, addr) {
+	return inNetworks(r.Destinations, r.Sets, sets, t.Dst.Addr().Unmap())
+}
+
+// inNetworks reports whether addr, which is unmapped, is in one of networks or of the sets named, those of sets and Reserved.
+func inNetworks(networks []netip.Prefix, names []string, sets Sets, addr netip.Addr) bool {
+	if containsAddr(networks, addr) {
 		return true
 	}
-	for _, name := range r.Sets {
+	for _, name := range names {
 		set := sets[name]
 		if name == Reserved {
 			set = reservedPrefixes
@@ -118,9 +134,9 @@ func (r Rule) matches(t Traffic, sets Sets) bool {
 	return false
 }
 
-// matchesPort reports whether port is one of the Ports of r, every port when it has none.
-func (r Rule) matchesPort(port uint16) bool {
-	return len(r.Ports) == 0 || slices.ContainsFunc(r.Ports, func(p PortRange) bool { return p.Contains(port) })
+// matchesPort reports whether port is one of ports, every port when there is none.
+func matchesPort(ports []PortRange, port uint16) bool {
+	return len(ports) == 0 || slices.ContainsFunc(ports, func(p PortRange) bool { return p.Contains(port) })
 }
 
 // containsAddr reports whether addr, which is unmapped, is in one of dsts, those of IPv4 mapped into IPv6 taken for IPv4, as destinationSet takes them: a prefix that set leaves out holds nothing.
@@ -155,10 +171,15 @@ func (r Rule) AnyDestination() bool {
 	return len(r.Destinations) == 0 && len(r.Sets) == 0 && !r.Local
 }
 
+// AnySource reports whether r matches the traffic from every source address: it has no Sources and no SourceSets.
+func (r Rule) AnySource() bool {
+	return len(r.Sources) == 0 && len(r.SourceSets) == 0
+}
+
 // Reserved is the set every Sets has: the blocks of addresses reserved by the IANA, such as 10.0.0.0/8, 127.0.0.0/8, 192.168.0.0/16, fc00::/7 and fe80::/10.
 const Reserved = "reserved"
 
-// Sets are named sets of networks, which the rules match the destinations of by their names, as "tcp@lan" does the set lan.
+// Sets are named sets of networks, which the rules match the destinations of by their names, as "tcp@lan" does the set lan, and the sources, as "tcp<lan" does.
 //
 // A name is made of letters, digits, "-" and "_", and starts with a letter: a word with a dot is a domain. Reserved is a set of every Sets, which no Sets can name again, and "local" is the word of Rule.Local.
 type Sets map[string][]netip.Prefix
@@ -206,16 +227,27 @@ func Resolve(rules []Rule, sets Sets) ([]Rule, error) {
 	return resolved, nil
 }
 
-// resolve is Resolve of one rule. The networks of a set sets does not have are left out, and the error says so.
+// resolve is Resolve of one rule: the networks of its Sets go among its Destinations, and those of its SourceSets among its Sources. The networks of a set sets does not have are left out, and the error says so.
 func resolve(r Rule, sets Sets) (Rule, error) {
-	if len(r.Sets) == 0 {
-		return r, nil
-	}
 	var missing []string
-	r.Destinations = slices.Clone(r.Destinations)
-	for _, name := range r.Sets {
+	r.Destinations, missing = resolveSets(r.Destinations, r.Sets, sets, missing)
+	r.Sources, missing = resolveSets(r.Sources, r.SourceSets, sets, missing)
+	r.Sets, r.SourceSets = nil, nil
+	if len(missing) != 0 {
+		return r, fmt.Errorf("no set is named %q", missing)
+	}
+	return r, nil
+}
+
+// resolveSets returns networks with those of the sets named, of sets and Reserved, after them, and missing with the names sets does not have after it.
+func resolveSets(networks []netip.Prefix, names []string, sets Sets, missing []string) ([]netip.Prefix, []string) {
+	if len(names) == 0 {
+		return networks, missing
+	}
+	networks = slices.Clone(networks)
+	for _, name := range names {
 		if name == Reserved {
-			r.Destinations = append(r.Destinations, reservedPrefixes...)
+			networks = append(networks, reservedPrefixes...)
 			continue
 		}
 		set, ok := sets[name]
@@ -223,13 +255,9 @@ func resolve(r Rule, sets Sets) (Rule, error) {
 			missing = append(missing, name)
 			continue
 		}
-		r.Destinations = append(r.Destinations, set...)
+		networks = append(networks, set...)
 	}
-	r.Sets = nil
-	if len(missing) != 0 {
-		return r, fmt.Errorf("no set is named %q", missing)
-	}
-	return r, nil
+	return networks, missing
 }
 
 // Single returns the port of a rule that matches one port and nothing else, 0 for any other rule, see spec.Rule.Single.
@@ -321,12 +349,22 @@ func (r Rule) check() error {
 			return fmt.Errorf("the ports %d-%d are no range of ports from 1 to 65535", p.First, p.Last)
 		}
 	}
+	for _, p := range r.SourcePorts {
+		if p.First == 0 || !p.IsValid() {
+			return fmt.Errorf("the source ports %d-%d are no range of ports from 1 to 65535", p.First, p.Last)
+		}
+	}
 	for _, p := range r.Destinations {
 		if !p.IsValid() {
 			return fmt.Errorf("the destination %s is no network", p)
 		}
 	}
-	for _, name := range r.Sets {
+	for _, p := range r.Sources {
+		if !p.IsValid() {
+			return fmt.Errorf("the source %s is no network", p)
+		}
+	}
+	for _, name := range slices.Concat(r.Sets, r.SourceSets) {
 		if err := checkSetName(name); err != nil {
 			return err
 		}
@@ -360,7 +398,10 @@ func (r Rule) covers(later Rule) bool {
 	if r.Network != AnyNetwork && r.Network != later.Network {
 		return false
 	}
-	if len(r.Ports) != 0 && (len(later.Ports) == 0 || !netset.PortsOf(later.Ports...).Difference(netset.PortsOf(r.Ports...)).IsEmpty()) {
+	if !portsCover(r.Ports, later.Ports) || !portsCover(r.SourcePorts, later.SourcePorts) {
+		return false
+	}
+	if len(r.Sources) != 0 && (len(later.Sources) == 0 || !networksCover(r.Sources, later.Sources)) {
 		return false
 	}
 	if r.AnyDestination() {
@@ -369,12 +410,22 @@ func (r Rule) covers(later Rule) bool {
 	if later.AnyDestination() || (later.Local && !r.Local) {
 		return false
 	}
-	dsts, _ := destinationSet(r.Destinations)
-	laterDsts, whole := destinationSet(later.Destinations)
-	return whole && laterDsts.Difference(dsts).IsEmpty()
+	return networksCover(r.Destinations, later.Destinations)
 }
 
-// Of returns the rules, which are resolved, see Resolve, for the traffic of family: the destinations of each rule are those of the family, in the simplest form of a netset.Prefixes, the IPv4 ones mapped into IPv6 taken for IPv4; a rule of destinations of the other family alone, which matches no traffic of family, is left out, and so are the rules after one that matches all of it, which none of its traffic reaches.
+// portsCover reports whether ports hold every port of later, empty ports holding every port.
+func portsCover(ports, later []PortRange) bool {
+	return len(ports) == 0 || len(later) != 0 && netset.PortsOf(later...).Difference(netset.PortsOf(ports...)).IsEmpty()
+}
+
+// networksCover reports whether networks hold every address of later.
+func networksCover(networks, later []netip.Prefix) bool {
+	set, _ := destinationSet(networks)
+	laterSet, whole := destinationSet(later)
+	return whole && laterSet.Difference(set).IsEmpty()
+}
+
+// Of returns the rules, which are resolved, see Resolve, for the traffic of family: the destinations and the sources of each rule are those of the family, in the simplest form of a netset.Prefixes, the IPv4 ones mapped into IPv6 taken for IPv4; a rule of destinations or of sources of the other family alone, which matches no traffic of family, is left out, and so are the rules after one that matches all of it, which none of its traffic reaches.
 func Of(rules []Rule, family spec.Family) []Rule {
 	all := netset.PrefixesOf(netip.MustParsePrefix("::/0"))
 	if family == spec.IPv4 {
@@ -387,13 +438,23 @@ func Of(rules []Rule, family spec.Family) []Rule {
 		if len(r.Destinations) != 0 && len(dsts) == 0 && !r.Local {
 			continue
 		}
-		r.Destinations = dsts
+		set, _ = destinationSet(r.Sources)
+		srcs := set.Intersection(all).Prefixes()
+		if len(r.Sources) != 0 && len(srcs) == 0 {
+			continue
+		}
+		r.Destinations, r.Sources = dsts, srcs
 		kept = append(kept, r)
-		if r.Network == AnyNetwork && len(r.Ports) == 0 && slices.ContainsFunc(dsts, func(p netip.Prefix) bool { return p.Bits() == 0 }) {
+		if r.Network == AnyNetwork && len(r.Ports) == 0 && len(r.SourcePorts) == 0 && everyAddr(dsts) && (len(srcs) == 0 || everyAddr(srcs)) {
 			break
 		}
 	}
 	return kept
+}
+
+// everyAddr reports whether one of networks holds every address of its family.
+func everyAddr(networks []netip.Prefix) bool {
+	return slices.ContainsFunc(networks, func(p netip.Prefix) bool { return p.Bits() == 0 })
 }
 
 // defaults are the default rules in the form Parse reads: they let the traffic to the blocks of addresses reserved by the IANA and to the machine itself through, then the UDP traffic a machine needs to find its way around the local network: 67 and 68 of DHCP, 137 and 138 of NetBIOS, 1900 of SSDP and 5353 of mDNS, which has no business on the other side of a proxy; and capture every other TCP connection.
@@ -447,13 +508,24 @@ func (r Rule) String() string {
 	if len(dsts) != 0 {
 		s += "@" + strings.Join(dsts, ",")
 	}
+	var srcs []string
+	for _, p := range r.Sources {
+		srcs = append(srcs, p.String())
+	}
+	srcs = append(srcs, r.SourceSets...)
+	for _, p := range r.SourcePorts {
+		srcs = append(srcs, p.String())
+	}
+	if len(srcs) != 0 {
+		s += "<" + strings.Join(srcs, ",")
+	}
 	if r.Name != "" {
 		s += "#" + r.Name
 	}
 	return s
 }
 
-// Parse reads a Rule from its text: the fields of the rule joined by ":", in this order, every one optional, followed by "@" and the destinations of the rule, if it has any, and by "#" and the Name of a capture rule, if it has one.
+// Parse reads a Rule from its text: the fields of the rule joined by ":", in this order, every one optional, followed by "@" and the destinations of the rule, if it has any, by "<" and its sources, if it has any, and by "#" and the Name of a capture rule, if it has one.
 //
 //   - "pass" for a rule that lets the traffic through, or "capture" for one that captures it, the default;
 //   - the network, "tcp" or "udp", both without it;
@@ -463,7 +535,9 @@ func (r Rule) String() string {
 //
 // The destinations are separated by ",", each a network such as "10.0.0.0/8" or "fd00::/8", an address, the name of a set, see Sets, "reserved" among them for the blocks of addresses reserved by the IANA, or "local" for the addresses of the machine itself.
 //
-// For example "tcp" captures every TCP connection, "udp:53" the DNS queries to every server, "pass:udp:67,68" lets the DHCP traffic through, "pass@reserved,local" the traffic to the reserved addresses and to the machine itself, "tcp:443@192.0.2.0/24" captures the HTTPS connections to 192.0.2.0/24, and "tcp@10.0.0.0/8#office" the connections to 10.0.0.0/8, which the handler tells by the name office.
+// The sources are separated by ",", each a network, an address or the name of a set, as a destination is, or a source port or range of source ports such as "5000-5999". The rule matches the traffic from one of its source networks, every source without them, and from one of its source ports, every port without them.
+//
+// For example "tcp" captures every TCP connection, "udp:53" the DNS queries to every server, "pass:udp:67,68" lets the DHCP traffic through, "pass@reserved,local" the traffic to the reserved addresses and to the machine itself, "tcp:443@192.0.2.0/24" captures the HTTPS connections to 192.0.2.0/24, "tcp@10.0.0.0/8#office" the connections to 10.0.0.0/8, which the handler tells by the name office, "tcp<192.168.1.0/24" the connections from the addresses of the machine in 192.168.1.0/24, and "pass:udp<5000-5999" lets the datagrams sent from the ports 5000 to 5999 through.
 func Parse(s string) (Rule, error) {
 	var r Rule
 	text, name, hasName := strings.Cut(s, "#")
@@ -471,6 +545,15 @@ func Parse(s string) (Rule, error) {
 		return Rule{}, fmt.Errorf("rule %q: the name after \"#\" is empty", s)
 	}
 	r.Name = name
+	text, srcs, hasSrcs := strings.Cut(text, "<")
+	if hasSrcs {
+		if strings.Contains(srcs, "@") {
+			return Rule{}, fmt.Errorf("rule %q: the destinations after \"@\" come before the sources after \"<\"", s)
+		}
+		if err := r.parseSources(srcs); err != nil {
+			return Rule{}, fmt.Errorf("rule %q: %w", s, err)
+		}
+	}
 	text, dsts, hasDsts := strings.Cut(text, "@")
 	var fields []string
 	if text != "" {
@@ -529,6 +612,49 @@ func Parse(s string) (Rule, error) {
 		return Rule{}, fmt.Errorf("rule %q: %w", s, err)
 	}
 	return r, nil
+}
+
+// parseSources reads the sources of r, those after "<", see Parse.
+func (r *Rule) parseSources(srcs string) error {
+	var ports []string
+	for _, item := range strings.Split(srcs, ",") {
+		switch item = strings.TrimSpace(item); {
+		case item == "":
+			return errors.New("a source after \"<\" is empty, leave the sources out for every source")
+		case item == "local":
+			return errors.New("\"local\" is no source, the traffic of the machine comes from its own addresses: name the networks of those it is from")
+		case checkSetName(item) == nil:
+			r.SourceSets = append(r.SourceSets, item)
+		case isPorts(item):
+			ports = append(ports, item)
+		default:
+			p, err := parseDestination(item)
+			if err != nil {
+				return fmt.Errorf("source %q is neither a network nor an address, nor the name of a set, nor a port or a range of ports", item)
+			}
+			r.Sources = append(r.Sources, p)
+		}
+	}
+	if len(ports) != 0 {
+		set, err := netset.ParsePorts(strings.Join(ports, ","))
+		switch {
+		case err != nil:
+			return fmt.Errorf("source ports: %w", err)
+		case set.Contains(0):
+			return errors.New("source port 0 is no port of the traffic, the ports are from 1 to 65535")
+		}
+		r.SourcePorts = set.Ranges()
+	}
+	return nil
+}
+
+// isPorts reports whether item is written as a port or a range of ports, digits with a "-" between them, which no address or network is.
+func isPorts(item string) bool {
+	first, last, isRange := strings.Cut(item, "-")
+	digits := func(s string) bool {
+		return s != "" && !strings.ContainsFunc(s, func(c rune) bool { return c < '0' || c > '9' })
+	}
+	return digits(first) && (!isRange || digits(last))
 }
 
 // checkPortsField reports why the field where the ports are expected is no word of a rule out of place or unknown, so the error says so instead of taking it for a port.

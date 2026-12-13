@@ -234,7 +234,7 @@ func (s sockets) redirectRules(cfg Config, family redirect.Family) redirect.Rule
 					}
 				}
 			}
-			rules = append(rules, redirect.Rule{Network: string(network), Ports: r.Ports, Destinations: r.Destinations, Local: r.Local, To: to})
+			rules = append(rules, redirect.Rule{Network: string(network), Ports: r.Ports, Destinations: r.Destinations, Local: r.Local, SourcePorts: r.SourcePorts, Sources: r.Sources, To: to})
 		}
 	}
 	return rules
@@ -373,7 +373,7 @@ func (f *familyCapture) ruleName(flow netflow.Flow) string {
 	if named == nil {
 		return ""
 	}
-	t := rule.Traffic{Network: rule.Network(flow.Network()), Dst: flow.Target()}
+	t := rule.Traffic{Network: rule.Network(flow.Network()), Dst: flow.Target(), Src: flow.Client()}
 	if t.Dst.Addr().IsUnspecified() {
 		if r, ok := named.FirstOfPort(rule.Capture, t); ok {
 			return r.Name

@@ -43,6 +43,7 @@ func prefixes(s ...string) []netip.Prefix {
 func TestDecide(t *testing.T) {
 	rules := Rules{
 		{Network: UDP, Ports: ports([2]uint16{53, 53}), To: 1053},
+		{Network: TCP, Sources: prefixes("192.168.1.0/24"), SourcePorts: ports([2]uint16{5000, 5999})},
 		{Network: TCP, Destinations: prefixes("10.1.0.0/16"), To: 1080},
 		{Network: TCP, Destinations: prefixes("10.0.0.0/8"), Local: true},
 		{Network: UDP, Destinations: prefixes("10.0.0.0/8"), Local: true},
@@ -69,8 +70,22 @@ func TestDecide(t *testing.T) {
 		{UDP, "[::ffff:10.0.0.1]:443", false, 0},
 		{"icmp", "1.2.3.4:0", false, 0},
 	} {
-		if got := rules.Decide(test.network, netip.MustParseAddrPort(test.dst), test.local); got != test.want {
+		if got := rules.Decide(test.network, netip.MustParseAddrPort("192.0.2.1:40000"), netip.MustParseAddrPort(test.dst), test.local); got != test.want {
 			t.Errorf("Decide(%s, %s, %v) = %d, want %d", test.network, test.dst, test.local, got, test.want)
+		}
+	}
+	for _, test := range []struct {
+		src  string
+		want int
+	}{
+		{"192.168.1.2:5000", 0},
+		{"192.168.1.2:5999", 0},
+		{"[::ffff:192.168.1.2]:5999", 0},
+		{"192.168.2.2:5000", 1080},
+		{"192.168.1.2:6000", 1080},
+	} {
+		if got := rules.Decide(TCP, netip.MustParseAddrPort(test.src), netip.MustParseAddrPort("1.2.3.4:443"), false); got != test.want {
+			t.Errorf("Decide(%s, %s, 1.2.3.4:443) = %d, want %d", TCP, test.src, got, test.want)
 		}
 	}
 	if !rules.Relays(UDP, 1053) || !rules.Relays(TCP, 1080) || rules.Relays(TCP, 1081) || rules.Relays(UDP, 0) {
