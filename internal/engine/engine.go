@@ -99,8 +99,8 @@ type Capture struct {
 	mut sync.Mutex
 	// cfg is the Config of the rules that are installed, resolved, see Config.resolved.
 	cfg Config
-	// v4 captures the IPv4 traffic and v6 the IPv6 traffic, either is nil when no rule captures the traffic of its family, and v6 where the machine or the backend has no IPv6.
-	v4, v6 *familyCapture
+	// byFamily are the captures of the families, by redirect.Family: that of a family is nil when no rule captures its traffic, and that of IPv6 where the machine or the backend has no IPv6.
+	byFamily [2]*familyCapture
 	// noIPv6 is set when the IPv6 traffic would be captured but the machine or the backend has no IPv6.
 	noIPv6 bool
 	// serving is what Serve serves the sockets with, nil until it starts: the sockets an Update opens are served with it as well.
@@ -171,15 +171,15 @@ func open(ctx context.Context, cfg Config) (*Capture, error) {
 		return nil, err
 	}
 	c := &Capture{Backend: redirect.Name(cfg.Backend), cfg: cfg}
-	if c.v4, err = openFamily(ctx, cfg, redirect.IPv4); err != nil {
+	if c.byFamily[redirect.IPv4], err = openFamily(ctx, cfg, redirect.IPv4); err != nil {
 		return nil, err
 	}
-	if c.v6, err = openFamily(ctx, cfg, redirect.IPv6); err != nil {
+	if c.byFamily[redirect.IPv6], err = openFamily(ctx, cfg, redirect.IPv6); err != nil {
 		if !noIPv6(err) {
 			c.Close()
 			return nil, err
 		}
-		c.v6, c.noIPv6 = nil, true
+		c.byFamily[redirect.IPv6], c.noIPv6 = nil, true
 	}
 	if len(c.families()) == 0 {
 		return nil, errNothingCaptured
@@ -337,7 +337,7 @@ func (c *Capture) Close() error {
 // families returns the captures of the families of c.
 func (c *Capture) families() []*familyCapture {
 	var families []*familyCapture
-	for _, f := range []*familyCapture{c.v4, c.v6} {
+	for _, f := range c.byFamily {
 		if f != nil {
 			families = append(families, f)
 		}

@@ -307,7 +307,7 @@ func TestServe(t *testing.T) {
 		t.Fatalf("Serve returned %v, want context.Canceled", err)
 	}
 	fake.rulesCreated(t, 1).expect(t, 1, ports)
-	if conn, err := call.capture.v4.ln.Accept(); err == nil {
+	if conn, err := call.capture.byFamily[redirect.IPv4].ln.Accept(); err == nil {
 		conn.Close()
 		t.Fatal("the listener is still open after Serve returned")
 	}
@@ -387,7 +387,7 @@ func TestOpenOneAtATime(t *testing.T) {
 	if err := first.Close(); err != nil {
 		t.Fatalf("Close again: %v", err)
 	}
-	fake.rulesCreated(t, 1).expect(t, 1, testPorts{TCP: portOf(first.v4.ln.Addr())})
+	fake.rulesCreated(t, 1).expect(t, 1, testPorts{TCP: portOf(first.byFamily[redirect.IPv4].ln.Addr())})
 
 	again, err := open(context.Background(), Config{Rules: testRules(false, false)})
 	if err != nil {
@@ -438,16 +438,16 @@ func TestOpenSniffed(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	defer c.Close()
-	if len(c.v4.installed) == 0 || len(c.v4.installed[0].Destinations) == 0 {
-		t.Fatalf("the rules of the backend are %v, want the reserved networks let through first", c.v4.installed)
+	if len(c.byFamily[redirect.IPv4].installed) == 0 || len(c.byFamily[redirect.IPv4].installed[0].Destinations) == 0 {
+		t.Fatalf("the rules of the backend are %v, want the reserved networks let through first", c.byFamily[redirect.IPv4].installed)
 	}
 	var got []string
-	for _, r := range c.v4.installed {
+	for _, r := range c.byFamily[redirect.IPv4].installed {
 		got = append(got, fmt.Sprintf("%s %v %v to=%v", r.Network, r.Ports, r.Destinations, r.To != 0))
 	}
 	want := []string{
-		fmt.Sprintf("tcp [] %v to=false", c.v4.installed[0].Destinations),
-		fmt.Sprintf("udp [] %v to=false", c.v4.installed[0].Destinations),
+		fmt.Sprintf("tcp [] %v to=false", c.byFamily[redirect.IPv4].installed[0].Destinations),
+		fmt.Sprintf("udp [] %v to=false", c.byFamily[redirect.IPv4].installed[0].Destinations),
 		"udp [] [] to=true",
 		"tcp [443] [] to=true",
 		"tcp [22] [] to=true",
@@ -455,7 +455,7 @@ func TestOpenSniffed(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("the rules of the backend are\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
-	if c.v4.matcher.Load() == nil || c.v6 != nil && c.v6.matcher.Load() == nil {
+	if c.byFamily[redirect.IPv4].matcher.Load() == nil || c.byFamily[redirect.IPv6] != nil && c.byFamily[redirect.IPv6].matcher.Load() == nil {
 		t.Error("the rules that sniff are not kept for the flows")
 	}
 }
@@ -483,13 +483,13 @@ func TestOpenDestinations(t *testing.T) {
 	if c.Backend != "other" {
 		t.Fatalf("Backend = %q, want other", c.Backend)
 	}
-	to := portOf(c.v4.ln.Addr())
+	to := portOf(c.byFamily[redirect.IPv4].ln.Addr())
 	want := redirect.Rules{
 		{Network: redirect.TCP, Destinations: prefixes("10.0.0.0/8", "192.0.2.0/24"), Local: true},
 		{Network: redirect.UDP, Destinations: prefixes("10.0.0.0/8", "192.0.2.0/24"), Local: true},
 		{Network: redirect.TCP, To: to},
 	}
-	if got := c.v4.installed; fmt.Sprint(got) != fmt.Sprint(want) {
+	if got := c.byFamily[redirect.IPv4].installed; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("the IPv4 rules of the backend are\n%v\nwant\n%v", got, want)
 	}
 	want = redirect.Rules{
@@ -498,7 +498,7 @@ func TestOpenDestinations(t *testing.T) {
 		{Network: redirect.TCP, Destinations: prefixes("2001:db8::/32")},
 		{Network: redirect.TCP, To: to},
 	}
-	if got := c.v4.sockets.redirectRules(cfg, redirect.IPv6); fmt.Sprint(got) != fmt.Sprint(want) {
+	if got := c.byFamily[redirect.IPv4].sockets.redirectRules(cfg, redirect.IPv6); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("the IPv6 rules of the backend are\n%v\nwant\n%v", got, want)
 	}
 
@@ -534,8 +534,8 @@ func TestOpenOneFamily(t *testing.T) {
 				t.Fatalf("open: %v", err)
 			}
 			defer c.Close()
-			if (c.v4 != nil) != test.v4 || (c.v6 != nil) != test.v6 {
-				t.Fatalf("IPv4 captured %v, IPv6 %v, want %v and %v", c.v4 != nil, c.v6 != nil, test.v4, test.v6)
+			if (c.byFamily[redirect.IPv4] != nil) != test.v4 || (c.byFamily[redirect.IPv6] != nil) != test.v6 {
+				t.Fatalf("IPv4 captured %v, IPv6 %v, want %v and %v", c.byFamily[redirect.IPv4] != nil, c.byFamily[redirect.IPv6] != nil, test.v4, test.v6)
 			}
 			if c.noIPv6 {
 				t.Fatal("the IPv6 traffic that no rule captures is taken for a machine without IPv6")
@@ -668,8 +668,8 @@ func TestServeIPv6(t *testing.T) {
 		ports := fake.waitRedirects(t, 1)
 		ports6 := fake.waitRedirectsOf(t, redirect.IPv6, 1)
 		c := call.capture
-		if c.v6 == nil || portOf(c.v6.ln.Addr()) != ports6.TCP {
-			t.Fatalf("the IPv6 capture is %v, want a listener on the port %d", c.v6, ports6.TCP)
+		if c.byFamily[redirect.IPv6] == nil || portOf(c.byFamily[redirect.IPv6].ln.Addr()) != ports6.TCP {
+			t.Fatalf("the IPv6 capture is %v, want a listener on the port %d", c.byFamily[redirect.IPv6], ports6.TCP)
 		}
 		dial6 := func(network string, port int) net.Conn {
 			conn, err := net.Dial(network, net.JoinHostPort("::1", strconv.Itoa(port)))
@@ -701,7 +701,7 @@ func TestServeIPv6(t *testing.T) {
 		rules6 := fake.created6[0]
 		fake.createdMut.Unlock()
 		rules6.expect(t, 1, ports6)
-		if conn, err := c.v6.ln.Accept(); err == nil {
+		if conn, err := c.byFamily[redirect.IPv6].ln.Accept(); err == nil {
 			conn.Close()
 			t.Fatal("the IPv6 listener is still open after Serve returned")
 		}
@@ -746,7 +746,7 @@ func TestOpenIPv6Unsupported(t *testing.T) {
 	if !slices.Equal(asked, []redirect.Family{redirect.IPv4, redirect.IPv6}) {
 		t.Fatalf("the rules were asked for %v, want [IPv4 IPv6]", asked)
 	}
-	if call.capture.v6 != nil {
+	if call.capture.byFamily[redirect.IPv6] != nil {
 		t.Fatal("the IPv6 traffic is captured, nothing is redirected to it")
 	}
 	call.cancel()
@@ -788,7 +788,7 @@ func TestOpenWithoutIPv6(t *testing.T) {
 	logged := &syncBuffer{}
 	call := startServe(t, nil, Config{Rules: testRules(false, false)}, Options{Logger: log.New(logged, "", 0)})
 	fake.waitRedirects(t, 1)
-	if call.capture.v6 != nil {
+	if call.capture.byFamily[redirect.IPv6] != nil {
 		t.Fatal("the IPv6 traffic is captured on a machine without IPv6")
 	}
 	call.cancel()
@@ -882,7 +882,7 @@ func TestOpenRules(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	defer c.Close()
-	f := c.v4
+	f := c.byFamily[redirect.IPv4]
 	if f.ln != nil {
 		t.Fatalf("a Config without a TCP rule listens on %s", f.ln.Addr())
 	}
