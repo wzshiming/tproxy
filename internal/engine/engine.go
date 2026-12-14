@@ -218,11 +218,6 @@ func openFamily(ctx context.Context, cfg Config, family redirect.Family) (*famil
 	return f, nil
 }
 
-// redirectRules returns the rules of the backends of cfg for the traffic of f, see Config.of, which redirect to the listener and the sockets of f.
-func (f *familyCapture) redirectRules(cfg Config) redirect.Rules {
-	return f.sockets.redirectRules(cfg, f.family)
-}
-
 // redirectRules returns the rules of the backends of cfg for the traffic of family, see Config.of, which redirect to the listener and the sockets of s.
 func (s sockets) redirectRules(cfg Config, family redirect.Family) redirect.Rules {
 	cfg = cfg.of(family)
@@ -304,11 +299,6 @@ func closeAll(sockets []io.Closer) {
 	for _, s := range sockets {
 		s.Close()
 	}
-}
-
-// addr returns the address the sockets of the family of f are opened on for addr, see familyAddr.
-func (f *familyCapture) addr(addr string) string {
-	return familyAddr(f.family, addr)
 }
 
 // familyAddr returns the address the sockets of family are opened on for addr, an IPv4 address with its port. The IPv6 sockets are opened on every address for every address, and on the IPv6 loopback address, ::1, otherwise.
