@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	github.com/wzshiming/elevate v0.0.0-20261212132807-6f1572b7a545
-	github.com/wzshiming/netflow v0.0.0-20261214142343-d1418f8fa146
+	github.com/wzshiming/netflow v0.0.0-20261214142639-83de7c892b90
 	github.com/wzshiming/netflow/netset v0.0.0-20261214073550-19e61a677941
 	github.com/wzshiming/windivert v0.0.0-20261209073724-555dcabf92a6
 	golang.org/x/net v0.65.0
