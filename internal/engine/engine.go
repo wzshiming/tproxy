@@ -164,25 +164,11 @@ func Open(ctx context.Context, cfg Config) (*Capture, error) {
 	return open(ctx, cfg)
 }
 
-// open is Open without the check of the privileges, which tests of fake rules do not need.
+// open is Open without the check of the privileges, which tests of fake rules do not need. It is the Update of a Capture that captures nothing yet: what it opens and installs is undone when it fails.
 func open(ctx context.Context, cfg Config) (*Capture, error) {
-	cfg, err := cfg.resolved()
-	if err != nil {
+	c := &Capture{Backend: redirect.Name(cfg.Backend), cfg: Config{Backend: cfg.Backend, Listen: cfg.Listen, Mark: cfg.Mark}}
+	if err := c.Update(ctx, cfg); err != nil {
 		return nil, err
-	}
-	c := &Capture{Backend: redirect.Name(cfg.Backend), cfg: cfg}
-	if c.byFamily[redirect.IPv4], err = openFamily(ctx, cfg, redirect.IPv4); err != nil {
-		return nil, err
-	}
-	if c.byFamily[redirect.IPv6], err = openFamily(ctx, cfg, redirect.IPv6); err != nil {
-		if !noIPv6(err) {
-			c.Close()
-			return nil, err
-		}
-		c.byFamily[redirect.IPv6], c.noIPv6 = nil, true
-	}
-	if len(c.families()) == 0 {
-		return nil, errNothingCaptured
 	}
 	return c, nil
 }
