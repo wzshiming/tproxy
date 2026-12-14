@@ -339,3 +339,9 @@ func reflect(src, dst []byte, addr *windivert.Address) {
 	copy(src, tmp[:n])
 	addr.SetOutbound(false)
 }
+
+// redirects reports whether s redirects the traffic of network from srcPort of src to port of dst.
+func (s ruleSet) redirects(network string, src netip.Addr, srcPort uint16, dst netip.Addr, port uint16) bool {
+	to, _ := s.decide(network, src, srcPort, dst, port)
+	return to != 0
+}

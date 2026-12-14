@@ -232,3 +232,11 @@ func (f Family) String() string {
 	}
 	return "IPv4"
 }
+
+// Part is one piece of what a backend installs for its rules: Text, which Command takes on its standard input, or as its argument where Command says so. See the Render of each backend.
+type Part struct {
+	// Command is the command, or the call, that installs Text.
+	Command string
+	// Text is what Command installs.
+	Text string
+}

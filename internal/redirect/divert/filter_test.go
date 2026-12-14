@@ -129,12 +129,12 @@ func TestRangeExprs(t *testing.T) {
 
 func TestFilter(t *testing.T) {
 	passed := []int{67, 68, 5353}
-	w := &Redirector{}
+	w := &testRedirector{}
 	rules := func(tcp, udp, dns int) ruleSet {
 		return newRuleSet(bypassed(reservedOf(false), testRules(tcp, udp, dns, passed...)))
 	}
 
-	tcpOnly := w.filter(rules(1080, 0, 0), true)
+	tcpOnly := filterOf(w.ipv6, w.mark, rules(1080, 0, 0), true)
 	if strings.Contains(tcpOnly, "udp") {
 		t.Fatalf("the filter should not mention udp without a dns relay:\n%s", tcpOnly)
 	}
@@ -142,7 +142,7 @@ func TestFilter(t *testing.T) {
 		t.Fatalf("the filter should not capture anything that comes in without a UDP relay:\n%s", tcpOnly)
 	}
 
-	withDNS := w.filter(rules(1080, 0, 1053), true)
+	withDNS := filterOf(w.ipv6, w.mark, rules(1080, 0, 1053), true)
 	for _, want := range []string{"tcp.SrcPort == 1080", "udp.SrcPort == 1053", "udp.DstPort == 53"} {
 		if !strings.Contains(withDNS, want) {
 			t.Fatalf("the filter is missing %s:\n%s", want, withDNS)
@@ -169,7 +169,7 @@ func TestFilter(t *testing.T) {
 		t.Fatalf("the filter looks at more UDP traffic than the queries:\n%s", withDNS)
 	}
 
-	withUDP := w.filter(rules(1080, 1081, 1053), true)
+	withUDP := filterOf(w.ipv6, w.mark, rules(1080, 1081, 1053), true)
 	for _, want := range []string{
 		"udp.SrcPort == 1053",
 		"udp.SrcPort == 1081",
@@ -186,7 +186,7 @@ func TestFilter(t *testing.T) {
 	}
 
 	// Without a proxy for it the TCP traffic of the machine is left alone.
-	udpOnly := w.filter(rules(0, 1081, 0), true)
+	udpOnly := filterOf(w.ipv6, w.mark, rules(0, 1081, 0), true)
 	if strings.Contains(udpOnly, "tcp") {
 		t.Fatalf("the filter captures TCP without a proxy for it:\n%s", udpOnly)
 	}
@@ -198,7 +198,7 @@ func TestFilter(t *testing.T) {
 	}
 
 	// Without the destinations the filter names no address at all, the loop leaves their traffic alone itself.
-	plain := w.filter(rules(1080, 1081, 1053), false)
+	plain := filterOf(w.ipv6, w.mark, rules(1080, 1081, 1053), false)
 	if strings.Contains(plain, "Addr") {
 		t.Fatalf("the filter without destinations still names an address:\n%s", plain)
 	}
@@ -228,7 +228,7 @@ func bypassAllExcept(t *testing.T, address string) []string {
 
 // TestFilterRuleOrder checks that the filter takes the traffic the rules redirect, evaluated in order: what a rule lets through is left out of every rule after it.
 func TestFilterRuleOrder(t *testing.T) {
-	w := &Redirector{}
+	w := &testRedirector{}
 	lan := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.168.0.0/16")}
 	rules := newRuleSet(spec.Rules{
 		{Network: spec.TCP, Ports: []spec.PortRange{{First: 22, Last: 22}}},
@@ -243,13 +243,13 @@ func TestFilterRuleOrder(t *testing.T) {
 		"(tcp and (tcp.SrcPort < 40000 or tcp.SrcPort > 44999) and (((tcp.DstPort == 80 or (tcp.DstPort >= 8000 and tcp.DstPort <= 8999)) and " + notPassed + ") or " +
 		"((ip.DstAddr >= 192.168.0.0 and ip.DstAddr <= 192.168.255.255) and " + notPassed + ") or " +
 		"(" + notPassed + ")))))"
-	if got := w.filter(rules, true); got != want {
+	if got := filterOf(w.ipv6, w.mark, rules, true); got != want {
 		t.Errorf("the filter is\n%s\nwant\n%s", got, want)
 	}
 	// Without the destinations the rule that lets some of them through is left to the loop.
 	want = "ip and !loopback and (outbound and ((tcp and tcp.SrcPort == 1080) or (tcp and tcp.SrcPort == 1081) or (tcp and tcp.SrcPort == 1082) or " +
 		"(tcp and (tcp.SrcPort < 40000 or tcp.SrcPort > 44999) and (((tcp.DstPort == 80 or (tcp.DstPort >= 8000 and tcp.DstPort <= 8999)) and tcp.DstPort != 22) or tcp.DstPort != 22))))"
-	if got := w.filter(rules, false); got != want {
+	if got := filterOf(w.ipv6, w.mark, rules, false); got != want {
 		t.Errorf("the filter without destinations is\n%s\nwant\n%s", got, want)
 	}
 
@@ -279,7 +279,7 @@ func TestFilterRuleOrder(t *testing.T) {
 
 // TestFilterSources checks the filter and the decisions of the rules of sources: a packet a client sends is tested by its source, and a datagram another machine sends, whose answer the rules would redirect, by its destination, where the answer would come from.
 func TestFilterSources(t *testing.T) {
-	w := &Redirector{}
+	w := &testRedirector{}
 	rules := newRuleSet(spec.Rules{
 		{Network: spec.UDP, SourcePorts: []spec.PortRange{{First: 68, Last: 68}}},
 		{Network: spec.UDP, Sources: []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")}, To: 1081},
@@ -290,14 +290,14 @@ func TestFilterSources(t *testing.T) {
 	want := "ip and !loopback and ((outbound and ((tcp and tcp.SrcPort == 1080) or (tcp and (tcp.SrcPort < 40000 or tcp.SrcPort > 44999) and " + notPassed + ") or " +
 		"(udp and udp.SrcPort == 1081) or (udp and (udp.SrcPort < 40000 or udp.SrcPort > 44999) and ((ip.SrcAddr >= 192.168.1.0 and ip.SrcAddr <= 192.168.1.255) and udp.SrcPort != 68)))) or " +
 		"(inbound and (udp and (udp.DstPort < 40000 or udp.DstPort > 44999) and ((ip.DstAddr >= 192.168.1.0 and ip.DstAddr <= 192.168.1.255) and udp.DstPort != 68))))"
-	if got := w.filter(rules, true); got != want {
+	if got := filterOf(w.ipv6, w.mark, rules, true); got != want {
 		t.Errorf("the filter is\n%s\nwant\n%s", got, want)
 	}
 	// Without the addresses the rules of sources are left to the loop, their ports are not.
 	want = "ip and !loopback and ((outbound and ((tcp and tcp.SrcPort == 1080) or (tcp and (tcp.SrcPort < 40000 or tcp.SrcPort > 44999)) or " +
 		"(udp and udp.SrcPort == 1081) or (udp and (udp.SrcPort < 40000 or udp.SrcPort > 44999) and udp.SrcPort != 68))) or " +
 		"(inbound and (udp and (udp.DstPort < 40000 or udp.DstPort > 44999) and udp.DstPort != 68)))"
-	if got := w.filter(rules, false); got != want {
+	if got := filterOf(w.ipv6, w.mark, rules, false); got != want {
 		t.Errorf("the filter without addresses is\n%s\nwant\n%s", got, want)
 	}
 	if !rules.addresses() {
@@ -327,8 +327,8 @@ func TestFilterSources(t *testing.T) {
 // TestFilterIPv6 checks the filter of the IPv6 traffic: the IPv6 packets alone, tested with the IPv6 networks.
 func TestFilterIPv6(t *testing.T) {
 	passed := []int{67, 68, 5353}
-	w := &Redirector{ipv6: true}
-	filter := w.filter(newRuleSet(bypassed(reservedOf(true), testRules(1080, 1081, 0, passed...))), true)
+	w := &testRedirector{ipv6: true}
+	filter := filterOf(w.ipv6, w.mark, newRuleSet(bypassed(reservedOf(true), testRules(1080, 1081, 0, passed...))), true)
 	for _, want := range []string{
 		"ipv6 and !loopback and ",
 		"(ipv6.DstAddr < :: or ipv6.DstAddr > ::1) and ",
@@ -346,8 +346,8 @@ func TestFilterIPv6(t *testing.T) {
 
 // TestFilterMark checks that the filter leaves out the reserved ports of the Mark of the Redirector.
 func TestFilterMark(t *testing.T) {
-	w := &Redirector{mark: mark.Mark{Ports: netset.PortRange{First: 30000, Last: 30999}}}
-	filter := w.filter(newRuleSet(testRules(1080, 1081, 0)), true)
+	w := &testRedirector{mark: mark.Mark{Ports: netset.PortRange{First: 30000, Last: 30999}}}
+	filter := filterOf(w.ipv6, w.mark, newRuleSet(testRules(1080, 1081, 0)), true)
 	for _, want := range []string{"(tcp.SrcPort < 30000 or tcp.SrcPort > 30999)", "(udp.DstPort < 30000 or udp.DstPort > 30999)"} {
 		if !strings.Contains(filter, want) {
 			t.Errorf("the filter does not have %q:\n%s", want, filter)
@@ -360,7 +360,7 @@ func TestFilterMark(t *testing.T) {
 
 // TestFilterReject checks that the filter takes the traffic the rules reject, as it takes the traffic they redirect, even of a network no rule redirects, and that decide tells it apart.
 func TestFilterReject(t *testing.T) {
-	w := &Redirector{}
+	w := &testRedirector{}
 	rules := newRuleSet(spec.Rules{
 		{Network: spec.TCP, Ports: []spec.PortRange{{First: 22, Last: 22}}},
 		{Network: spec.TCP, Ports: []spec.PortRange{{First: 81, Last: 81}}, Reject: true},
@@ -370,7 +370,7 @@ func TestFilterReject(t *testing.T) {
 	want := "ip and !loopback and (outbound and ((tcp and tcp.SrcPort == 1080) or " +
 		"(tcp and (tcp.SrcPort < 40000 or tcp.SrcPort > 44999) and ((tcp.DstPort == 81 and tcp.DstPort != 22) or tcp.DstPort != 22)) or " +
 		"(udp and (udp.SrcPort < 40000 or udp.SrcPort > 44999) and udp.DstPort == 443)))"
-	if got := w.filter(rules, true); got != want {
+	if got := filterOf(w.ipv6, w.mark, rules, true); got != want {
 		t.Errorf("the filter is\n%s\nwant\n%s", got, want)
 	}
 	for _, test := range []struct {
@@ -390,4 +390,10 @@ func TestFilterReject(t *testing.T) {
 			t.Errorf("decide(%s, %d) = %d, %v; want %d, %v", test.network, test.port, to, reject, test.to, test.reject)
 		}
 	}
+}
+
+// testRedirector holds what the filter of a Redirector is made of: its family and its mark.
+type testRedirector struct {
+	ipv6 bool
+	mark mark.Mark
 }

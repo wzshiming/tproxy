@@ -13,6 +13,22 @@ import (
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
+const (
+	// anchorName and anchorName6 hold the rules of the IPv4 and of the IPv6 traffic.
+	anchorName  = "tproxy"
+	anchorName6 = "tproxy6"
+	// inboundAnchorName and inboundAnchorName6 hold the rule that keeps track of the UDP flows other machines open, they are hooked in before every other filter rule.
+	inboundAnchorName  = "tproxy-inbound"
+	inboundAnchorName6 = "tproxy6-inbound"
+	pfConfPath         = "/etc/pf.conf"
+	loopbackDev        = "lo0"
+	localHost          = "127.0.0.1"
+	localHost6         = "::1"
+
+	// flowSources are the addresses the UDP flows seem to come from, a redirected datagram reaches the relay from one of them. They are on the loopback network, what the relay answers stays on lo0 where pf translates it back, and no interface has one of them: the network and broadcast addresses of 127.0.0.0/8 and 127.0.0.1 itself are left out.
+	flowSources = "127.64.0.0/10"
+)
+
 // family is one address family of the rules: what is redirected to the relays on localHost, and how the traffic of the proxy is told apart.
 type family struct {
 	// af is the address family of the rules.
@@ -59,12 +75,11 @@ var (
 // families are the families in the order their anchors are hooked.
 var families = []*family{ipv4, ipv6Family}
 
-// anchorRuleset returns the rules of the anchor of the family.
+// anchorRuleset returns the rules of the anchor of the family f, the traffic of the proxy told apart by m.
 //
 // pf evaluates the translation rules and the quick filter rules in their order, the first one that matches decides, so every rule of rules becomes rules of both kinds in the order of rules. A rule of the destinations of rules matches them with a table of its own, which the rules of the same destinations share, and the addresses of the machine with self. A rule of sources matches them with a table as well, which it shares with the rules of the same networks, destinations or sources.
-func (pf *Redirector) anchorRuleset(rules spec.Rules) string {
+func anchorRuleset(f *family, m mark.Mark, rules spec.Rules) string {
 	buf := &strings.Builder{}
-	f := pf.f
 	tables := map[string]string{}
 	table := func(networks []netip.Prefix) string {
 		list := make([]string, 0, len(networks))
@@ -103,7 +118,7 @@ func (pf *Redirector) anchorRuleset(rules spec.Rules) string {
 	}
 	fmt.Fprintf(buf, "lo = %q\n", loopbackDev)
 
-	s := ruleset{f: f, m: pf.mark, rules: rules, dsts: dsts, srcs: srcs, translatedFrom: translatedFrom(rules)}
+	s := ruleset{f: f, m: m, rules: rules, dsts: dsts, srcs: srcs, translatedFrom: translatedFrom(rules)}
 	// Translation rules have to be declared before any filter rule.
 	s.translationRules(buf)
 	s.filterRules(buf)
@@ -270,11 +285,11 @@ func (s ruleset) filterRules(buf *strings.Builder) {
 // A datagram has no flags that tell the first one of a flow apart, the rules of anchorRuleset send every datagram of the machine to lo0 that no state lets out. What a UDP server of the machine answers to a client on the network would be sent to the relay, and reach the client from another address. So the datagrams that come in on an interface create a state, the answers follow it and leave the way they are.
 //
 // The rule creates the state and decides nothing else: it is the first filter rule pf sees and it is not quick, so the last rule that matches a datagram still decides what becomes of it, and passes it with a state of its own or none. Only a datagram no other rule matches is passed with this state instead of without one, which is what pf does with it otherwise. The datagrams are those of every interface the rules redirect on, and only those to an address of the machine are kept track of, a broadcast is nobody's flow.
-func (pf *Redirector) inboundRuleset(rules spec.Rules) string {
+func inboundRuleset(f *family, rules spec.Rules) string {
 	buf := &strings.Builder{}
 	fmt.Fprintf(buf, "lo = %q\n", loopbackDev)
 	if rules.Redirects(spec.UDP) {
-		fmt.Fprintf(buf, "pass in on ! $lo %s proto udp from any to self keep state\n", pf.f.af)
+		fmt.Fprintf(buf, "pass in on ! $lo %s proto udp from any to self keep state\n", f.af)
 	}
 	return buf.String()
 }
@@ -381,4 +396,17 @@ func hasAnyPrefix(s string, prefixes ...string) bool {
 		}
 	}
 	return false
+}
+
+// Render returns what Redirect loads for the rules of family, the traffic of the proxy told apart by m: the main ruleset with the hooks of the anchors, which are added to the ruleset of the system, /etc/pf.conf, shown here added to none; the rules of the anchor of the family; and those of its inbound anchor.
+func Render(family spec.Family, m mark.Mark, rules spec.Rules) []spec.Part {
+	f := ipv4
+	if family == spec.IPv6 {
+		f = ipv6Family
+	}
+	return []spec.Part{
+		{Command: "pfctl -f -", Text: insertAnchors("")},
+		{Command: "pfctl -a " + f.anchor + " -f -", Text: anchorRuleset(f, m, rules)},
+		{Command: "pfctl -a " + f.inboundAnchor + " -f -", Text: inboundRuleset(f, rules)},
+	}
 }

@@ -42,6 +42,8 @@ type settings struct {
 	relay relay.Config
 	// clean removes the rules of an earlier run and exits.
 	clean bool
+	// explain prints how the rules split between the system and the process and exits, see tproxy.Explain.
+	explain bool
 }
 
 // stderr is where main reports why it failed, the connection to its parent in a child with administrator privileges.
@@ -67,6 +69,14 @@ func main() {
 	args := os.Args[1:]
 	// The flags are checked here, before any prompt; the child parses them again.
 	s := parseFlags(args)
+	if s.explain {
+		// Nothing is installed, the privileges are not needed.
+		if err := explain(os.Stdout, s.tproxy); err != nil {
+			fmt.Fprintf(stderr, "%v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	err := elevated.Run(ctx, args, os.Stderr, func(ctx context.Context, _ []string, _ io.Writer) error {
 		return run(ctx, s)
 	})
@@ -152,6 +162,7 @@ func parseFlags(args []string) settings {
 		return errors.New("want a single range")
 	})
 	flag.BoolVar(&s.clean, "clean", false, "remove the rules left over by an earlier run and exit")
+	flag.BoolVar(&s.explain, "explain", false, fmt.Sprintf("print what the backend would install for the rules and which rules the process would still decide, without installing anything or needing privileges, and exit; -backend may then be any of %s", strings.Join(tproxy.AllBackends(), ", ")))
 	flags.Relay(flag.CommandLine, &s.relay)
 	flag.Lookup("sniff-timeout").Usage = "how long -sniff, and a rule of a protocol or of domains, wait for the client to send what tells the domain and the protocol (0 means 300ms)"
 	// The flag set exits on an argument that is no flag of it, and on -h.
@@ -174,6 +185,16 @@ func parseFlags(args []string) settings {
 	s.serve.SniffTimeout = s.relay.SniffTimeout
 	s.serve.Logger = log.Default()
 	return s
+}
+
+// explain writes how cfg splits its rules between the system and the process to w, see tproxy.Explain.
+func explain(w io.Writer, cfg tproxy.Config) error {
+	e, err := tproxy.Explain(cfg)
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(w, e.String())
+	return err
 }
 
 func run(ctx context.Context, s settings) error {

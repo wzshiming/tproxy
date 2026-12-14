@@ -36,7 +36,7 @@ func TestOpenWithManyNetworks(t *testing.T) {
 	// Nothing reads the handle, it must not hold on to the traffic of the machine.
 	_ = handle.Close()
 
-	if full, err := openHandle(w.filter(rules, true), defaultPriority); err == nil {
+	if full, err := openHandle(filterOf(w.ipv6, w.mark, rules, true), defaultPriority); err == nil {
 		_ = full.Close()
 		t.Logf("the filter of the driver took all %d networks", networks)
 	} else {
@@ -163,7 +163,7 @@ func TestOpenIPv6(t *testing.T) {
 	}
 	passed := []int{67, 68}
 	w := &Redirector{ipv6: true}
-	handle, err := openHandle(w.filter(newRuleSet(bypassed(reservedOf(true), testRules(1080, 1081, 1053, passed...))), true), defaultPriority)
+	handle, err := openHandle(filterOf(w.ipv6, w.mark, newRuleSet(bypassed(reservedOf(true), testRules(1080, 1081, 1053, passed...))), true), defaultPriority)
 	if err != nil {
 		t.Fatalf("the driver did not take the filter of the reserved networks: %v", err)
 	}

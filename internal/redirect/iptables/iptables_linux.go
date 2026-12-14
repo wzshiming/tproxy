@@ -28,6 +28,9 @@ type Redirector struct {
 	mark mark.Mark
 }
 
+// legacyChainName is the chain of the versions before chainName, see Redirector.cleanup.
+const legacyChainName = "SNET"
+
 // openKernel opens the connection tracking of the kernel, a test puts a kernel of its own behind it.
 var openKernel = netfilter.OpenKernel
 
@@ -169,11 +172,6 @@ func addRule(add func(args []string) error, rl spec.Rule, dstSet, srcSet string)
 		}
 	}
 	return nil
-}
-
-// rejects reports whether a rule rejects traffic, which rejectRules refuse.
-func rejects(rules spec.Rules) bool {
-	return rules.Rejects(spec.TCP) || rules.Rejects(spec.UDP)
 }
 
 // Close removes the rules, whatever is left over from an earlier run is removed as well.

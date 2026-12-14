@@ -188,20 +188,14 @@ func prefixes(networks []netip.Prefix) []string {
 	return elements
 }
 
-// packetPorts returns the local ports the rules of a table redirect datagrams to, table is what nft lists of it.
-func packetPorts(table string) []int {
-	var ports []int
-	for line := range strings.SplitSeq(table, "\n") {
-		fields := strings.Fields(line)
-		at := slices.Index(fields, "redirect")
-		if at < 0 || at+2 >= len(fields) || fields[at+1] != "to" || !slices.Contains(fields[:at], "udp") {
-			continue
-		}
-		port, err := strconv.Atoi(strings.TrimPrefix(fields[at+2], ":"))
-		if err != nil || port <= 0 || port > 65535 {
-			continue
-		}
-		ports = append(ports, port)
+// Render returns what Redirect installs for the rules of family, the traffic of the proxy told apart by m: the script of nft that replaces the table of the family, as it installs it on a kernel that has the fib expression.
+func Render(family spec.Family, m mark.Mark, rules spec.Rules) []spec.Part {
+	f := ipv4
+	if family == spec.IPv6 {
+		f = ipv6
 	}
-	return ports
+	return []spec.Part{{Command: command + " -f -", Text: replaceTable(f, m, rules, true)}}
 }
+
+// command is the command that installs the rules.
+const command = "nft"

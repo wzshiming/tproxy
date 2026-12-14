@@ -6,6 +6,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 	"github.com/wzshiming/windivert"
 )
@@ -13,11 +14,11 @@ import (
 // TestFilterMatches runs the filters of both families through WinDivert itself: a SYN of a client to the only address that is not bypassed must match the filter of its family, and neither one to a bypassed address nor a packet of the other family may.
 func TestFilterMatches(t *testing.T) {
 	const destination6 = "2001:db8:200::4"
-	filter4 := (&Redirector{}).filter(newRuleSet(bypassed(bypassAllExcept(t, testDestination), testRules(1080, 1081, 1053))), true)
-	filter6 := (&Redirector{ipv6: true}).filter(newRuleSet(bypassed(siblings6(t, destination6), testRules(1080, 1081, 1053))), true)
+	filter4 := filterOf(false, mark.Mark{}, newRuleSet(bypassed(bypassAllExcept(t, testDestination), testRules(1080, 1081, 1053))), true)
+	filter6 := filterOf(true, mark.Mark{}, newRuleSet(bypassed(siblings6(t, destination6), testRules(1080, 1081, 1053))), true)
 
 	// The connections from 192.168.1.0/24 to the test destination are captured, but those from its ports 5000 to 5999.
-	sources := (&Redirector{}).filter(newRuleSet(spec.Rules{
+	sources := filterOf(false, mark.Mark{}, newRuleSet(spec.Rules{
 		{Network: spec.TCP, SourcePorts: []spec.PortRange{{First: 5000, Last: 5999}}},
 		{Network: spec.TCP, Sources: []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")}, Destinations: []netip.Prefix{netip.MustParsePrefix(testDestination + "/32")}, To: 1080},
 	}), true)

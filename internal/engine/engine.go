@@ -212,7 +212,22 @@ func openFamily(ctx context.Context, cfg Config, family redirect.Family) (*famil
 
 // redirectRules returns the rules of the backends of cfg for the traffic of family, see Config.of, which redirect to the listener and the sockets of s.
 func (s sockets) redirectRules(cfg Config, family redirect.Family) redirect.Rules {
-	cfg = cfg.of(family)
+	tcp := 0
+	if s.ln != nil {
+		tcp = portOf(s.ln.Addr())
+	}
+	return kernelRules(cfg.of(family), tcp, func(target uint16) int {
+		for _, p := range s.packets {
+			if p.target == target {
+				return portOf(p.pc.LocalAddr())
+			}
+		}
+		return 0
+	})
+}
+
+// kernelRules returns the rules of the backends of cfg, see rule.Kernel, which redirect the TCP traffic to the port tcp and the UDP traffic to the port udp returns for the destination port of the socket of a rule, see Config.packetTargets.
+func kernelRules(cfg Config, tcp int, udp func(target uint16) int) redirect.Rules {
 	kernel := rule.Kernel(cfg.Rules)
 	rules := make(redirect.Rules, 0, len(kernel))
 	for _, r := range kernel {
@@ -221,14 +236,9 @@ func (s sockets) redirectRules(cfg Config, family redirect.Family) redirect.Rule
 			switch {
 			case r.Action != rule.Capture:
 			case network == rule.TCP:
-				to = portOf(s.ln.Addr())
+				to = tcp
 			case network == rule.UDP:
-				target := r.Single()
-				for _, p := range s.packets {
-					if p.target == target {
-						to = portOf(p.pc.LocalAddr())
-					}
-				}
+				to = udp(r.Single())
 			}
 			rules = append(rules, redirect.Rule{Network: string(network), Ports: r.Ports, Destinations: r.Destinations, Local: r.Local, SourcePorts: r.SourcePorts, Sources: r.Sources, To: to, Reject: r.Action == rule.Reject})
 		}

@@ -14,22 +14,6 @@ import (
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
-const (
-	// anchorName and anchorName6 hold the rules of the IPv4 and of the IPv6 traffic.
-	anchorName  = "tproxy"
-	anchorName6 = "tproxy6"
-	// inboundAnchorName and inboundAnchorName6 hold the rule that keeps track of the UDP flows other machines open, they are hooked in before every other filter rule.
-	inboundAnchorName  = "tproxy-inbound"
-	inboundAnchorName6 = "tproxy6-inbound"
-	pfConfPath         = "/etc/pf.conf"
-	loopbackDev        = "lo0"
-	localHost          = "127.0.0.1"
-	localHost6         = "::1"
-
-	// flowSources are the addresses the UDP flows seem to come from, a redirected datagram reaches the relay from one of them. They are on the loopback network, what the relay answers stays on lo0 where pf translates it back, and no interface has one of them: the network and broadcast addresses of 127.0.0.0/8 and 127.0.0.1 itself are left out.
-	flowSources = "127.64.0.0/10"
-)
-
 // Redirector drives pfctl(8).
 //
 // pf can only translate traffic that comes in on an interface, so outgoing traffic is first sent to the loopback interface with route-to and is then redirected to the proxy by a rdr rule on lo0.
@@ -103,10 +87,10 @@ func (pf *Redirector) Redirect(rules spec.Rules) error {
 // load loads the anchors of the family with rules. The caller holds the lock of pf.
 func (pf *Redirector) load(rules spec.Rules) error {
 	pf.addrs = interfaceAddrs()
-	if err := pfctl(pf.anchorRuleset(rules), "-a", pf.f.anchor, "-f", "-"); err != nil {
+	if err := pfctl(anchorRuleset(pf.f, pf.mark, rules), "-a", pf.f.anchor, "-f", "-"); err != nil {
 		return fmt.Errorf("failed to load the %q anchor: %w", pf.f.anchor, err)
 	}
-	if err := pfctl(pf.inboundRuleset(rules), "-a", pf.f.inboundAnchor, "-f", "-"); err != nil {
+	if err := pfctl(inboundRuleset(pf.f, rules), "-a", pf.f.inboundAnchor, "-f", "-"); err != nil {
 		return fmt.Errorf("failed to load the %q anchor: %w", pf.f.inboundAnchor, err)
 	}
 	return nil

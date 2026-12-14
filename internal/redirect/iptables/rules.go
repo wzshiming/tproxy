@@ -1,10 +1,8 @@
 package iptables
 
 import (
-	"bytes"
 	"fmt"
 	"net/netip"
-	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,8 +15,6 @@ import (
 const (
 	chainName   = "TPROXY_OUTPUT"
 	ruleComment = "tproxy"
-	// legacyChainName is the chain of the versions before chainName, see Redirector.cleanup.
-	legacyChainName = "SNET"
 )
 
 // family is one address family of the rules: its command, the set of its bypassed networks and the address a REDIRECT rule sends its traffic to.
@@ -190,48 +186,6 @@ type ruleSets struct {
 	dst, src map[int]string
 }
 
-// planSets returns the names of the ipsets of the destinations and of the sources of the rules of the family f, and the networks of each set: a rule of more than one destination gets one, and one of more than one source, the rules of the same networks share it.
-func planSets(f *family, rules spec.Rules) (names ruleSets, sets map[string][]netip.Prefix) {
-	names, sets = ruleSets{dst: map[int]string{}, src: map[int]string{}}, map[string][]netip.Prefix{}
-	name := func(networks []netip.Prefix) string {
-		for n, set := range sets {
-			if slices.Equal(set, networks) {
-				return n
-			}
-		}
-		n := f.setPrefix + strconv.Itoa(len(sets))
-		sets[n] = networks
-		return n
-	}
-	for i, r := range rules {
-		if len(r.Destinations) >= 2 {
-			names.dst[i] = name(r.Destinations)
-		}
-		if len(r.Sources) >= 2 {
-			names.src[i] = name(r.Sources)
-		}
-	}
-	return names, sets
-}
-
-// packetPorts returns the local ports the rules of a chain redirect datagrams to, chain is what iptables -S prints for it.
-func packetPorts(chain string) []int {
-	var ports []int
-	for line := range strings.SplitSeq(chain, "\n") {
-		fields := strings.Fields(line)
-		proto, to := slices.Index(fields, "-p"), slices.Index(fields, "--to-ports")
-		if proto < 0 || to < 0 || proto+1 >= len(fields) || to+1 >= len(fields) || fields[proto+1] != "udp" {
-			continue
-		}
-		port, err := strconv.Atoi(fields[to+1])
-		if err != nil || port <= 0 || port > 65535 {
-			continue
-		}
-		ports = append(ports, port)
-	}
-	return ports
-}
-
 // rule tags an iptables rule with the comment of this package so that it can be found and removed again.
 func rule(prefix []string, spec []string) []string {
 	args := make([]string, 0, len(prefix)+len(spec)+4)
@@ -261,27 +215,19 @@ func batch(rules, jumps [][]string, reject bool) string {
 	return b.String()
 }
 
-// restore installs the rules of the input of iptables-restore next to those that are there already. The table of a batch changes at once, with all of its rules or with none.
-func (f *family) restore(input string) error {
-	cmd := exec.Command(f.restoreCommand, "-w", "--noflush")
-	cmd.Stdin = strings.NewReader(input)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s: %s: %w", f.restoreCommand, bytes.TrimSpace(out), err)
+// Render returns what Redirect installs for the rules of family, the traffic of the proxy told apart by m: the input of iptables-restore, or of ip6tables-restore, as it installs it on a kernel that has every match the rules need and without ipset, which keeps the destinations and the sources of a rule in a set of its own where it is installed. Redirect removes the rules of an earlier run first.
+func Render(family spec.Family, m mark.Mark, rules spec.Rules) []spec.Part {
+	f := ipv4
+	if family == spec.IPv6 {
+		f = ipv6Family
 	}
-	return nil
+	return []spec.Part{{
+		Command: f.restoreCommand + " -w --noflush",
+		Text:    batch(chainRules(m, rules, ruleSets{}, true), jumpRules(rules), rejects(rules)),
+	}}
 }
 
-// run runs the command of the family, waiting for the lock of the tables when another program is changing them instead of failing on it.
-func (f *family) run(args ...string) error {
-	_, err := f.output(args...)
-	return err
-}
-
-// output runs the command of the family like run does and returns what it printed.
-func (f *family) output(args ...string) (string, error) {
-	out, err := exec.Command(f.command, append([]string{"-w"}, args...)...).CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("%s %s: %s: %w", f.command, strings.Join(args, " "), bytes.TrimSpace(out), err)
-	}
-	return string(out), nil
+// rejects reports whether a rule rejects traffic, which rejectRules refuse.
+func rejects(rules spec.Rules) bool {
+	return rules.Rejects(spec.TCP) || rules.Rejects(spec.UDP)
 }

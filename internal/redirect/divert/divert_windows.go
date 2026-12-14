@@ -94,13 +94,13 @@ func (w *Redirector) Redirect(rules spec.Rules) error {
 
 // open opens the handle that captures the traffic the reflection loop has to see. The destinations and the sources of the rules are told apart by the filter of the handle, the traffic it leaves alone never leaves the kernel then. The driver only takes a filter of a limited size though, and a long list of addresses does not fit into it. The handle is opened with a filter without them then, which captures more, and the loop lets through what the rules do not redirect, it always decides with all of them.
 func (w *Redirector) open(rules ruleSet, priority int16) (*windivert.Handle, error) {
-	handle, err := openHandle(w.filter(rules, true), priority)
+	handle, err := openHandle(filterOf(w.ipv6, w.mark, rules, true), priority)
 	if err == nil || !rules.addresses() {
 		return handle, err
 	}
 
 	// Whatever the reason was, the filter without the addresses fails for it as well when the addresses were not the problem.
-	handle, retryErr := openHandle(w.filter(rules, false), priority)
+	handle, retryErr := openHandle(filterOf(w.ipv6, w.mark, rules, false), priority)
 	if retryErr != nil {
 		return nil, err
 	}
