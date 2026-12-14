@@ -3,7 +3,7 @@ package tproxy
 import (
 	"context"
 
-	"github.com/wzshiming/netflow/rule"
+	"github.com/wzshiming/tproxy/internal/rule"
 )
 
 // Network is the network of the traffic a Rule matches: TCP, UDP, or AnyNetwork for both.

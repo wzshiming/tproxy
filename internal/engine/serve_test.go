@@ -24,9 +24,9 @@ import (
 	"github.com/wzshiming/netflow/handler/tcp"
 	"github.com/wzshiming/netflow/handler/udp"
 	"github.com/wzshiming/netflow/netset"
-	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect"
+	"github.com/wzshiming/tproxy/internal/rule"
 )
 
 // The tests of this file run the calls of the proxy on rules that are not real, on every platform and without privileges. Nothing is redirected, the clients of the tests send straight to the sockets of the relays, and the rules tell the relays a destination of their own. What the packet filter of the system does with real rules is checked by the end to end tests.

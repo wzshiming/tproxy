@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	"github.com/wzshiming/netflow/netset"
-	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
+	"github.com/wzshiming/tproxy/internal/rule"
 )
 
 // testDestination is the only address the filter tests redirect.
