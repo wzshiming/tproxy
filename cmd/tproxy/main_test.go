@@ -265,7 +265,7 @@ func TestRuleListDefaultsUntilAFlagSetsIt(t *testing.T) {
 		{"default adds them to others", []string{"default", "udp"}, "pass:udp->5353 tcp udp"},
 		{"an empty value alone leaves none", []string{""}, ""},
 	} {
-		l := &ruleList{defaults: defaults}
+		l := newRuleList(defaults)
 		for _, v := range tc.values {
 			if err := l.Set(v); err != nil {
 				t.Fatalf("%s: Set(%q) = %v", tc.name, v, err)
@@ -276,12 +276,12 @@ func TestRuleListDefaultsUntilAFlagSetsIt(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{"0", "dns", "udp->0", "udp->53:always", "udp->53:ignore-bypass", "tcp->example.com."} {
-		if err := (&ruleList{}).Set(bad); err == nil {
+		if err := newRuleList(nil).Set(bad); err == nil {
 			t.Errorf("Set(%q) took it", bad)
 		}
 	}
 	// The flag package asks a zero value for its default.
-	if (&ruleList{}).String() != "" {
+	if newRuleList(nil).String() != "" {
 		t.Error("a zero value has rules")
 	}
 }
