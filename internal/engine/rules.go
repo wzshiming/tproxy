@@ -13,20 +13,6 @@ func captures(rules []rule.Rule, network rule.Network) bool {
 	return slices.ContainsFunc(rules, func(r rule.Rule) bool { return r.Action.Captures() && r.Network.Matches(network) })
 }
 
-// single returns the port of a rule that matches one port and nothing else, 0 for any other rule. A datagram that was captured by such a rule is known to have been sent to that port even where the backend cannot tell where it was sent.
-func single(r rule.Rule) uint16 {
-	if len(r.Ports) == 0 {
-		return 0
-	}
-	port := r.Ports[0].First
-	for _, p := range r.Ports {
-		if p.First != port || p.Last != port {
-			return 0
-		}
-	}
-	return port
-}
-
 // ofFamily returns the rules, which are resolved, see rule.Resolve, for the traffic of a family, IPv6 with ipv6 and IPv4 without: the destinations and the sources of each rule are those of the family, in the simplest form of a netset.Prefixes, the IPv4 ones mapped into IPv6 taken for IPv4;
 // a rule of destinations or of sources of the other family alone, which matches no traffic of family, is left out, and so are the rules after one that matches all of it, which none of its traffic reaches.
 func ofFamily(rules []rule.Rule, ipv6 bool) []rule.Rule {
