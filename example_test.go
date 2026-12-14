@@ -25,6 +25,7 @@ func Example_domains() {
 
 	domains := netflow.NewDomainMux()
 	domains.Handle("example.com", direct)
+	domains.Handle("*.example.com", direct)
 
 	mux := netflow.NewServeMux()
 	mux.Handle("tcp", "", domains)
