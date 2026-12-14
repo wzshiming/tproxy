@@ -88,26 +88,24 @@ func Backends() []string {
 	return slices.Sorted(maps.Keys(backends))
 }
 
-// lookup returns the backend registered under name, DefaultBackend when name is empty.
-func lookup(name string) (Backend, string, error) {
-	if name == "" {
-		name = DefaultBackend
-	}
+// lookup returns the backend registered under name, see Name.
+func lookup(name string) (Backend, error) {
+	name = Name(name)
 	backendsMut.RLock()
 	backend, ok := backends[name]
 	backendsMut.RUnlock()
 	if !ok {
 		if name == "" {
-			return nil, "", errors.New("the platform is not supported yet")
+			return nil, errors.New("the platform is not supported yet")
 		}
-		return nil, "", fmt.Errorf("unknown redirect backend %q, want one of %q", name, Backends())
+		return nil, fmt.Errorf("unknown redirect backend %q, want one of %q", name, Backends())
 	}
-	return backend, name, nil
+	return backend, nil
 }
 
 // New returns the Redirector of the traffic of family of the backend registered under name, which lets the traffic marked with m out, the one of the platform when name is empty. It fails with an error that wraps errors.ErrUnsupported when the backend cannot redirect the family.
 func New(name string, family Family, m mark.Mark) (Redirector, error) {
-	backend, _, err := lookup(name)
+	backend, err := lookup(name)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +116,7 @@ func New(name string, family Family, m mark.Mark) (Redirector, error) {
 	return checked{r, family}, nil
 }
 
-// Name returns the name of the backend New opens for name.
+// Name returns the name of the backend New opens for name, DefaultBackend when name is empty.
 func Name(name string) string {
 	if name == "" {
 		return DefaultBackend

@@ -3,6 +3,7 @@ package redirect
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
@@ -12,15 +13,11 @@ import (
 func checkRedirect(family spec.Family, rules spec.Rules) error {
 	redirects := false
 	for _, r := range rules {
-		for _, p := range r.Destinations {
-			if !p.IsValid() || p != p.Masked() || p.Addr().Is4() != (family == spec.IPv4) {
-				return fmt.Errorf("invalid %s destination %s of a rule", family, p)
-			}
+		if err := checkPrefixes(family, "destination", r.Destinations); err != nil {
+			return err
 		}
-		for _, p := range r.Sources {
-			if !p.IsValid() || p != p.Masked() || p.Addr().Is4() != (family == spec.IPv4) {
-				return fmt.Errorf("invalid %s source %s of a rule", family, p)
-			}
+		if err := checkPrefixes(family, "source", r.Sources); err != nil {
+			return err
 		}
 		if !slices.Contains(spec.Networks, r.Network) {
 			return fmt.Errorf("invalid network %q of a rule, want one of %q", r.Network, spec.Networks)
@@ -37,6 +34,16 @@ func checkRedirect(family spec.Family, rules spec.Rules) error {
 	}
 	if !redirects {
 		return errors.New("there is no port to redirect the traffic to")
+	}
+	return nil
+}
+
+// checkPrefixes validates the networks of a rule, the destinations or the sources that kind names: valid, masked and of family.
+func checkPrefixes(family spec.Family, kind string, prefixes []netip.Prefix) error {
+	for _, p := range prefixes {
+		if !p.IsValid() || p != p.Masked() || p.Addr().Is4() != (family == spec.IPv4) {
+			return fmt.Errorf("invalid %s %s %s of a rule", family, kind, p)
+		}
 	}
 	return nil
 }
