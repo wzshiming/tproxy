@@ -103,7 +103,11 @@ func (c *Capture) Update(ctx context.Context, cfg Config) error {
 }
 
 // Close removes the rules, putting the system back the way it was, and closes the listener and sockets of c, ending a Serve of c; it reports the rules it could not remove, and is safe to call more than once.
+// A Capture that Open did not return, such as the &Capture{Backend: "fake"} of a test, has nothing to close.
 func (c *Capture) Close() error {
+	if c.c == nil {
+		return nil
+	}
 	return c.c.Close()
 }
 

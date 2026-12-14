@@ -1,14 +1,24 @@
 // Package elevated runs what a program does with package tproxy from a process with or without administrator privileges, prompting the user for them when it has none:
-// the program's own executable, run as Command with the privileges, opens the capture and serves its flows.
-// The sockets of package bypass need the privileges as well as tproxy.Open and tproxy.Clean, so there is nothing to hand back, as package tun/elevated does a TUN: the whole capture runs in the helper.
+// the program's own executable, run as Command with the privileges, opens the capture.
 // Package tproxy alone never prompts, and does not link in github.com/wzshiming/elevate, which this package launches the helper with.
 //
-// A program that uses it dispatches the helper first thing in main:
+// There are two ways to split the work. With Run the whole capture runs in the helper, its handler included: the sockets of package bypass need the privileges as well as tproxy.Open and tproxy.Clean, so there is nothing to hand back, as package tun/elevated does a TUN.
+// With Serve the helper hands each flow back to the process over loopback, so that a handler with the state of the process serves it, and opens the sockets of the process out of the capture for it, see Escape.
+//
+// A program that uses Run dispatches the helper first thing in main:
 //
 //	if len(os.Args) > 1 && os.Args[1] == elevated.Command {
 //		os.Exit(elevated.Helper(ctx, os.Args[2:], run))
 //	}
 //	err := elevated.Run(ctx, os.Args[1:], os.Stderr, run)
+//
+// and one that uses Serve dispatches it to RunRelay:
+//
+//	if len(os.Args) > 1 && os.Args[1] == elevated.Command {
+//		os.Exit(elevated.Helper(ctx, os.Args[2:], elevated.RunRelay))
+//	}
+//	escape := &elevated.Escape{}
+//	err := elevated.Serve(ctx, tproxy.DefaultConfig(), handlerThatDialsWith(escape), elevated.Options{Escape: escape})
 package elevated
 
 import (
