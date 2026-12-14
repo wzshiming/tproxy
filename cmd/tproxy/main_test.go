@@ -214,6 +214,9 @@ func TestCheckSets(t *testing.T) {
 		{rules: []string{"pass->@reserved,@local", "tcp"}},
 		{rules: []string{"tcp->@office"}, want: `names the set "office", which no -set gives`},
 		{rules: []string{"tcp"}, sets: office, want: `no rule names the set "office"`},
+		// The sources of a rule name a set as its destinations do.
+		{rules: []string{"tcp<-@office"}, sets: office},
+		{rules: []string{"tcp<-@office"}, want: `names the set "office", which no -set gives`},
 	} {
 		var cfg tproxy.Config
 		for _, s := range test.rules {

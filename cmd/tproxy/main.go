@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"maps"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -114,32 +113,7 @@ func parseFlags(args []string) settings {
 		"A rule of a protocol or of domains, such as 'reject:tls->*.ads.example:443' or 'pass:ssh', has every connection to its ports captured and read for -sniff-timeout before the rules decide, what they let through then relayed directly. "+
 		"Any given replace the defaults, which \"default\" names, such as -rule default -rule udp to capture the UDP traffic as well, -rule 'udp->53' -rule default to capture the DNS queries to every server, "+
 		"or -rule 'tcp->10.1.0.0/16' -rule default to capture the connections to 10.1.0.0/16 within the reserved blocks the defaults let through")
-	flag.Func("set", "a named set of networks the rules name among their destinations or their sources as @NAME, repeatable: NAME=DESTINATIONS, NAME made as the NAME of a rule, DESTINATIONS a comma-separated list of CIDRs and IPs of IPv4 and IPv6, "+
-		"such as -set office=10.1.0.0/16,192.0.2.7 -rule 'tcp->@office' -rule default", func(value string) error {
-		name, list, ok := strings.Cut(value, "=")
-		if !ok {
-			return errors.New("want NAME=DESTINATIONS")
-		}
-		if _, ok := cfg.Sets[name]; ok {
-			return fmt.Errorf("the set %q is given twice", name)
-		}
-		var set []netip.Prefix
-		for item := range strings.SplitSeq(list, ",") {
-			p, err := rule.ParseNetwork(strings.TrimSpace(item))
-			if err != nil {
-				return err
-			}
-			set = append(set, p)
-		}
-		if err := (tproxy.Sets{name: set}).Check(); err != nil {
-			return err
-		}
-		if cfg.Sets == nil {
-			cfg.Sets = tproxy.Sets{}
-		}
-		cfg.Sets[name] = set
-		return nil
-	})
+	flags.Sets(flag.CommandLine, &cfg.Sets, "-set office=10.1.0.0/16,192.0.2.7 -rule 'tcp->@office' -rule default")
 	flag.DurationVar(&s.serve.AnswerTimeout, "answer-timeout", 0, "how long a TCP connection may wait for its target to be dialled (0 means 30s)")
 	flag.IntVar(&s.serve.MaxUDPSessions, "max-udp-sessions", 0, "most UDP sessions live at once, the idlest ending for one more (0 means 4096, negative no limit)")
 	flag.Func("mark", "mark of the traffic of the proxy, which the rules let out instead of capturing it: the SO_MARK of its sockets on Linux, the TOS byte of its IPv4 packets on macOS, from 1 to 255 there (default 0x2e)", func(value string) error {
@@ -225,23 +199,16 @@ func run(ctx context.Context, s settings) error {
 	return err
 }
 
-// checkSets reports a rule that names a set no -set flag gives, and a set no rule names, before Open would refuse the first, and while the second is surely a mistake.
+// checkSets reports a rule that names a set no -set flag gives, among its destinations or its sources, before Open would refuse it, and a set no rule names, which is surely a mistake, see flags.CheckSets.
 func checkSets(cfg tproxy.Config) error {
-	named := map[string]bool{}
 	for _, r := range cfg.Rules {
-		for _, name := range r.Sets {
+		for _, name := range slices.Concat(r.Sets, r.SourceSets) {
 			if _, ok := cfg.Sets[name]; !ok && name != tproxy.Reserved {
 				return fmt.Errorf("the rule %q names the set %q, which no -set gives", r, name)
 			}
-			named[name] = true
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(cfg.Sets)) {
-		if !named[name] {
-			return fmt.Errorf("no rule names the set %q of -set", name)
-		}
-	}
-	return nil
+	return flags.CheckSets(cfg.Rules, cfg.Sets)
 }
 
 // checkDNSFlags reports a -dns flag that fs set while no rule captures the DNS queries over UDP, those to port 53: the flags apply to the queries the rules capture, and would change nothing.
