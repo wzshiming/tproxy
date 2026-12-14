@@ -151,7 +151,7 @@ func parseFlags(args []string) settings {
 		fmt.Fprintf(stderr, "tproxy: %v\n", err)
 		os.Exit(2)
 	}
-	if err := checkDNSFlags(flag.CommandLine, cfg.Rules); err != nil {
+	if err := flags.CheckDNS(flag.CommandLine, cfg.Rules, "-rule 'udp->53' -rule default"); err != nil {
 		fmt.Fprintf(stderr, "tproxy: %v\n", err)
 		os.Exit(2)
 	}
@@ -209,27 +209,6 @@ func checkSets(cfg tproxy.Config) error {
 		}
 	}
 	return flags.CheckSets(cfg.Rules, cfg.Sets)
-}
-
-// checkDNSFlags reports a -dns flag that fs set while no rule captures the DNS queries over UDP, those to port 53: the flags apply to the queries the rules capture, and would change nothing.
-func checkDNSFlags(fs *flag.FlagSet, rules []rule.Rule) error {
-	var set []string
-	fs.Visit(func(f *flag.Flag) {
-		if strings.HasPrefix(f.Name, "dns") {
-			set = append(set, "-"+f.Name)
-		}
-	})
-	if len(set) == 0 {
-		return nil
-	}
-	captures := slices.ContainsFunc(rules, func(r rule.Rule) bool {
-		return r.Action == rule.Capture && r.Network.Matches(rule.UDP) &&
-			(len(r.Ports) == 0 || slices.ContainsFunc(r.Ports, func(p rule.PortRange) bool { return p.Contains(53) }))
-	})
-	if !captures {
-		return fmt.Errorf("%s apply to the DNS queries the rules capture, and no rule captures those over UDP: add -rule 'udp->53' before the others, such as -rule 'udp->53' -rule default", strings.Join(set, ", "))
-	}
-	return nil
 }
 
 // defaultReadyAddrs are the addresses of the ready page: the IPv4 dummy address of RFC 7600 and an address of the IPv6 benchmarking range of RFC 5180.
