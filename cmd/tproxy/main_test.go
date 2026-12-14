@@ -19,6 +19,7 @@ import (
 	"github.com/wzshiming/elevate"
 	"github.com/wzshiming/netflow/flags"
 	"github.com/wzshiming/netflow/relay"
+	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/elevated"
 	ielevated "github.com/wzshiming/tproxy/internal/elevated"
@@ -204,10 +205,10 @@ func TestMainSetFlags(t *testing.T) {
 }
 
 func TestCheckSets(t *testing.T) {
-	office := tproxy.Sets{"office": testPrefixes("10.1.0.0/16")}
+	office := rule.Sets{"office": testPrefixes("10.1.0.0/16")}
 	for _, test := range []struct {
 		rules []string
-		sets  tproxy.Sets
+		sets  rule.Sets
 		want  string
 	}{
 		{rules: []string{"tcp->@office", "pass->@reserved", "tcp"}, sets: office},
@@ -220,7 +221,7 @@ func TestCheckSets(t *testing.T) {
 	} {
 		var cfg tproxy.Config
 		for _, s := range test.rules {
-			r, err := tproxy.ParseRule(s)
+			r, err := rule.Parse(s)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -256,7 +257,7 @@ func testPrefixes(s ...string) []netip.Prefix {
 }
 
 func TestRuleListDefaultsUntilAFlagSetsIt(t *testing.T) {
-	defaults := []tproxy.Rule{{Network: tproxy.UDP, Ports: []tproxy.PortRange{{First: 5353, Last: 5353}}, Action: tproxy.ActionPass}, {Network: tproxy.TCP}}
+	defaults := []rule.Rule{{Network: rule.UDP, Ports: []rule.PortRange{{First: 5353, Last: 5353}}, Action: rule.Pass}, {Network: rule.TCP}}
 	for _, tc := range []struct {
 		name   string
 		values []string
@@ -294,15 +295,15 @@ func TestReadyAddrs(t *testing.T) {
 	if got := readyAddrs(tproxy.DefaultConfig(), 80); !slices.Equal(got, defaultReadyAddrs) {
 		t.Errorf("readyAddrs of the default config = %v, want %v", got, defaultReadyAddrs)
 	}
-	cfg := tproxy.Config{Rules: append([]tproxy.Rule{{Destinations: testPrefixes("192.0.0.0/24"), Action: tproxy.ActionPass}}, tproxy.DefaultRules()...)}
+	cfg := tproxy.Config{Rules: append([]rule.Rule{{Destinations: testPrefixes("192.0.0.0/24"), Action: rule.Pass}}, tproxy.DefaultRules()...)}
 	if got, want := readyAddrs(cfg, 80), []netip.Addr{netip.MustParseAddr("2001:2::8")}; !slices.Equal(got, want) {
 		t.Errorf("readyAddrs with 192.0.0.0/24 let through = %v, want %v", got, want)
 	}
-	cfg.Rules = append([]tproxy.Rule{{Network: tproxy.TCP, Destinations: testPrefixes("192.0.0.8/32")}}, cfg.Rules...)
+	cfg.Rules = append([]rule.Rule{{Network: rule.TCP, Destinations: testPrefixes("192.0.0.8/32")}}, cfg.Rules...)
 	if got := readyAddrs(cfg, 80); !slices.Equal(got, defaultReadyAddrs) {
 		t.Errorf("readyAddrs with 192.0.0.8 captured before 192.0.0.0/24 is let through = %v, want %v", got, defaultReadyAddrs)
 	}
-	cfg.Rules = []tproxy.Rule{{Network: tproxy.TCP, Ports: []tproxy.PortRange{{First: 443, Last: 443}}}}
+	cfg.Rules = []rule.Rule{{Network: rule.TCP, Ports: []rule.PortRange{{First: 443, Last: 443}}}}
 	if got := readyAddrs(cfg, 80); len(got) != 0 {
 		t.Errorf("readyAddrs of rules that capture TCP to port 443 alone = %v, want none for port 80", got)
 	}
@@ -369,12 +370,12 @@ func (p *testProc) Wait() error {
 
 // TestCheckDNSFlags checks that a -dns flag is refused while no rule captures the DNS queries over UDP, and only then.
 func TestCheckDNSFlags(t *testing.T) {
-	rules := func(texts ...string) []tproxy.Rule {
-		var rules []tproxy.Rule
+	rules := func(texts ...string) []rule.Rule {
+		var rules []rule.Rule
 		for _, text := range texts {
-			r, err := tproxy.ParseRule(text)
+			r, err := rule.Parse(text)
 			if err != nil {
-				t.Fatalf("ParseRule(%q): %v", text, err)
+				t.Fatalf("rule.Parse(%q): %v", text, err)
 			}
 			rules = append(rules, r)
 		}
@@ -382,7 +383,7 @@ func TestCheckDNSFlags(t *testing.T) {
 	}
 	for _, test := range []struct {
 		args  []string
-		rules []tproxy.Rule
+		rules []rule.Rule
 		ok    bool
 	}{
 		{nil, tproxy.DefaultRules(), true},
@@ -413,11 +414,11 @@ func TestCheckDNSFlags(t *testing.T) {
 // TestExplain checks what -explain prints, here with the backend of another platform: the explanation of the rules, see tproxy.Explain.
 func TestExplain(t *testing.T) {
 	var out strings.Builder
-	r, err := tproxy.ParseRule("tcp")
+	r, err := rule.Parse("tcp")
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := tproxy.Config{Backend: "windivert", Rules: []tproxy.Rule{r}}
+	cfg := tproxy.Config{Backend: "windivert", Rules: []rule.Rule{r}}
 	if err := explain(&out, cfg); err != nil {
 		t.Fatal(err)
 	}

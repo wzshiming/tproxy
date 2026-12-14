@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/wzshiming/netflow/netset"
+	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/bypass"
 	"github.com/wzshiming/tproxy/internal/mark"
@@ -1027,7 +1028,7 @@ func TestE2EUpdate(t *testing.T) {
 
 	fwd := startForwarder(t)
 	watcher := &logWatcher{t: t, marker: redirectedMarker, ready: make(chan struct{})}
-	target := tproxy.Sets{"target": {netip.MustParsePrefix(testDestination + "/32")}}
+	target := rule.Sets{"target": {netip.MustParsePrefix(testDestination + "/32")}}
 	opts := testOptions{Dialer: fwd, Rules: parseRules("tcp->@target"), Sets: target, Logger: log.New(watcher, "[e2e] ", log.LstdFlags)}
 	c, err := opts.open(context.Background())
 	if err != nil {
@@ -1068,7 +1069,7 @@ func TestE2EUpdate(t *testing.T) {
 	roundTrip(t, conn, []byte("with-udp"))
 
 	// The set does not hold the destination any more, the connection that was captured goes on.
-	elsewhere := tproxy.Sets{"target": {netip.MustParsePrefix("1.2.3.5/32")}}
+	elsewhere := rule.Sets{"target": {netip.MustParsePrefix("1.2.3.5/32")}}
 	if err := c.Update(context.Background(), opts.config(parseRules("tcp->@target", "udp->@target"), elsewhere)); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
@@ -1210,7 +1211,7 @@ func TestE2ERunErrors(t *testing.T) {
 		{"invalid listen address", testOptions{Listen: "127.0.0.1:-1"}},
 		{"unreachable listen address", testOptions{Listen: unreachableListen(), UDP: true}},
 		{"unknown backend", testOptions{Backend: "no-such-backend"}},
-		{"invalid rule destination", testOptions{Rules: []tproxy.Rule{{Network: tproxy.TCP, Destinations: []netip.Prefix{{}}}}}},
+		{"invalid rule destination", testOptions{Rules: []rule.Rule{{Network: rule.TCP, Destinations: []netip.Prefix{{}}}}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

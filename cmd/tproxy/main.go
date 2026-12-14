@@ -27,10 +27,10 @@ import (
 )
 
 // newRuleList returns the flag of the rules, which are defaults until a flag sets them.
-// Each value is a rule in the form of tproxy.ParseRule, or "default" for the defaults; an empty value adds nothing, so that a list given only empty values is empty.
+// Each value is a rule in the form of rule.Parse, or "default" for the defaults; an empty value adds nothing, so that a list given only empty values is empty.
 // A value is one rule: the ports of a rule are separated by commas already.
-func newRuleList(defaults []tproxy.Rule) *flags.List[tproxy.Rule] {
-	return &flags.List[tproxy.Rule]{Defaults: defaults, Parse: tproxy.ParseRule}
+func newRuleList(defaults []rule.Rule) *flags.List[rule.Rule] {
+	return &flags.List[rule.Rule]{Defaults: defaults, Parse: rule.Parse}
 }
 
 // settings are what the flags set.
@@ -203,7 +203,7 @@ func run(ctx context.Context, s settings) error {
 func checkSets(cfg tproxy.Config) error {
 	for _, r := range cfg.Rules {
 		for _, name := range slices.Concat(r.Sets, r.SourceSets) {
-			if _, ok := cfg.Sets[name]; !ok && name != tproxy.Reserved {
+			if _, ok := cfg.Sets[name]; !ok && name != rule.Reserved {
 				return fmt.Errorf("the rule %q names the set %q, which no -set gives", r, name)
 			}
 		}
@@ -212,7 +212,7 @@ func checkSets(cfg tproxy.Config) error {
 }
 
 // checkDNSFlags reports a -dns flag that fs set while no rule captures the DNS queries over UDP, those to port 53: the flags apply to the queries the rules capture, and would change nothing.
-func checkDNSFlags(fs *flag.FlagSet, rules []tproxy.Rule) error {
+func checkDNSFlags(fs *flag.FlagSet, rules []rule.Rule) error {
 	var set []string
 	fs.Visit(func(f *flag.Flag) {
 		if strings.HasPrefix(f.Name, "dns") {
@@ -222,9 +222,9 @@ func checkDNSFlags(fs *flag.FlagSet, rules []tproxy.Rule) error {
 	if len(set) == 0 {
 		return nil
 	}
-	captures := slices.ContainsFunc(rules, func(r tproxy.Rule) bool {
-		return r.Action == tproxy.ActionCapture && r.Network.Matches(tproxy.UDP) &&
-			(len(r.Ports) == 0 || slices.ContainsFunc(r.Ports, func(p tproxy.PortRange) bool { return p.Contains(53) }))
+	captures := slices.ContainsFunc(rules, func(r rule.Rule) bool {
+		return r.Action == rule.Capture && r.Network.Matches(rule.UDP) &&
+			(len(r.Ports) == 0 || slices.ContainsFunc(r.Ports, func(p rule.PortRange) bool { return p.Contains(53) }))
 	})
 	if !captures {
 		return fmt.Errorf("%s apply to the DNS queries the rules capture, and no rule captures those over UDP: add -rule 'udp->53' before the others, such as -rule 'udp->53' -rule default", strings.Join(set, ", "))
@@ -240,7 +240,7 @@ var defaultReadyAddrs = []netip.Addr{netip.MustParseAddr("192.0.0.8"), netip.Mus
 func readyAddrs(cfg tproxy.Config, port uint16) []netip.Addr {
 	var addrs []netip.Addr
 	for _, addr := range defaultReadyAddrs {
-		if cfg.Decide(tproxy.Traffic{Network: tproxy.TCP, Dst: netip.AddrPortFrom(addr, port)}) == tproxy.ActionCapture {
+		if cfg.Decide(rule.Traffic{Network: rule.TCP, Dst: netip.AddrPortFrom(addr, port)}) == rule.Capture {
 			addrs = append(addrs, addr)
 		}
 	}

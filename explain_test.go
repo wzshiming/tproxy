@@ -3,13 +3,15 @@ package tproxy
 import (
 	"strings"
 	"testing"
+
+	"github.com/wzshiming/netflow/rule"
 )
 
 // TestExplainString checks the text of an explanation: the backend, and for each family the sockets, what the system installs under its command, and the rules of the process.
 func TestExplainString(t *testing.T) {
-	var rules []Rule
+	var rules []rule.Rule
 	for _, text := range []string{"pass->@reserved", "reject:quic", "tcp->0.0.0.0/0"} {
-		r, err := ParseRule(text)
+		r, err := rule.Parse(text)
 		if err != nil {
 			t.Fatal(err)
 		}

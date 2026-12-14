@@ -21,6 +21,7 @@ import (
 	"github.com/wzshiming/netflow/handler/dns"
 	"github.com/wzshiming/netflow/handler/tcp"
 	"github.com/wzshiming/netflow/handler/udp"
+	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/bypass"
 )
@@ -31,9 +32,9 @@ type testOptions struct {
 	Backend string
 	Listen  string
 	// Rules are the rules of the capture. They come after the rule that captures the DNS queries with DNS, and the one that lets every IPv6 address but testDestination6 through: the IPv6 traffic of the machine has to keep flowing while a test runs. Without them, every address but testDestination and those of the machine are let through, and the TCP traffic to it is captured, with UDP its UDP traffic as well.
-	Rules []tproxy.Rule
+	Rules []rule.Rule
 	// Sets are the sets the Rules name.
-	Sets   tproxy.Sets
+	Sets   rule.Sets
 	UDP    bool
 	Logger *log.Logger
 
@@ -96,8 +97,8 @@ func (o testOptions) assemble() (h netflow.Handler, cfg tproxy.Config, opts tpro
 }
 
 // rules returns the rules of the capture, see testOptions.Rules.
-func (o testOptions) rules() []tproxy.Rule {
-	var rules []tproxy.Rule
+func (o testOptions) rules() []rule.Rule {
+	var rules []rule.Rule
 	if o.DNS != "" {
 		// The DNS queries are captured whatever server they are sent to.
 		rules = parseRules("udp->53")
@@ -114,16 +115,16 @@ func (o testOptions) rules() []tproxy.Rule {
 }
 
 // refusePassedQueries refuses the queries to the servers the rules let through, and leaves the rest to the mirror. The queries are captured whatever server they are sent to, those of the machine itself as well, to the servers it is configured with, while a test only sends its own to the test destination: the ones it did not send never reach the Dialer of the test, nor keep the handler busy. A query whose server the backend could not tell is the mirror's.
-func refusePassedQueries(rules []tproxy.Rule) dns.Middleware {
+func refusePassedQueries(rules []rule.Rule) dns.Middleware {
 	return func(next dns.Resolver) dns.Resolver {
 		return dns.ResolverFunc(func(ctx context.Context, q *dns.Query) ([]byte, error) {
 			server, err := netip.ParseAddrPort(q.Server)
 			if err != nil || server.Addr().Unmap().IsUnspecified() {
 				return next.Resolve(ctx, q)
 			}
-			traffic := tproxy.Traffic{Network: tproxy.UDP, Dst: server}
-			i := slices.IndexFunc(rules, func(r tproxy.Rule) bool { return r.Matches(traffic) })
-			if i < 0 || rules[i].Action != tproxy.ActionPass {
+			traffic := rule.Traffic{Network: rule.UDP, Dst: server}
+			i := slices.IndexFunc(rules, func(r rule.Rule) bool { return r.Matches(traffic) })
+			if i < 0 || rules[i].Action != rule.Pass {
 				return next.Resolve(ctx, q)
 			}
 			return q.Reply(dnsmessage.RCodeRefused)
@@ -138,7 +139,7 @@ func (o testOptions) open(ctx context.Context) (*tproxy.Capture, error) {
 }
 
 // config is the Config of the options with rules and sets in place of their own, for Capture.Update.
-func (o testOptions) config(rules []tproxy.Rule, sets tproxy.Sets) tproxy.Config {
+func (o testOptions) config(rules []rule.Rule, sets rule.Sets) tproxy.Config {
 	o.Rules, o.Sets = rules, sets
 	_, cfg, _ := o.assemble()
 	return cfg
@@ -315,11 +316,11 @@ func expectDNSAnswer(t *testing.T, name string) {
 	}
 }
 
-// parseRules returns the rules written in the form of tproxy.ParseRule, it panics on a rule it cannot read.
-func parseRules(rules ...string) []tproxy.Rule {
-	parsed := make([]tproxy.Rule, len(rules))
+// parseRules returns the rules written in the form of rule.Parse, it panics on a rule it cannot read.
+func parseRules(rules ...string) []rule.Rule {
+	parsed := make([]rule.Rule, len(rules))
 	for i, s := range rules {
-		r, err := tproxy.ParseRule(s)
+		r, err := rule.Parse(s)
 		if err != nil {
 			panic(err)
 		}
@@ -328,7 +329,7 @@ func parseRules(rules ...string) []tproxy.Rule {
 	return parsed
 }
 
-// passOutside returns the rule, in the form of tproxy.ParseRule, that lets every address of the family of the network through but the network's own.
+// passOutside returns the rule, in the form of rule.Parse, that lets every address of the family of the network through but the network's own.
 func passOutside(network string, more ...netip.Prefix) string {
 	dsts := []string{}
 	for _, p := range append(outside(netip.MustParsePrefix(network)), more...) {

@@ -38,19 +38,19 @@ func Example_domains() {
 	log.Fatal(tproxy.Serve(context.Background(), c, &sniff.Handler{Handler: mux}, tproxy.Options{}))
 }
 
-// The rules may name what they capture, and the handler serve the flows of each name in its own way, see RuleName: here a rule.Mux of netflow sends the connections to the networks of the office through a proxy of the office, the others out directly.
+// The rules may name what they capture, and the handler serve the flows of each name in its own way, see rule.NameOf: here a rule.Mux sends the connections to the networks of the office through a proxy of the office, the others out directly.
 func Example_ruleNames() {
 	var rules rule.Mux
 	rules.Handle("office", &tcp.Handler{DialContext: dialOfficeProxy})
 	rules.Handle("", &tcp.Handler{DialContext: bypass.NewDialer().DialContext})
 
 	cfg := tproxy.DefaultConfig()
-	officeRule, err := tproxy.ParseRule("office=tcp->10.0.0.0/8")
+	officeRule, err := rule.Parse("office=tcp->10.0.0.0/8")
 	if err != nil {
 		log.Fatal(err)
 	}
 	// The rule comes first: the default rules let the reserved blocks, 10.0.0.0/8 among them, through.
-	cfg.Rules = append([]tproxy.Rule{officeRule}, cfg.Rules...)
+	cfg.Rules = append([]rule.Rule{officeRule}, cfg.Rules...)
 
 	c, err := tproxy.Open(context.Background(), cfg)
 	if err != nil {
@@ -77,11 +77,11 @@ func ExampleCapture_Update() {
 			}
 			proxied = append(proxied, p)
 		}
-		rule, err := tproxy.ParseRule("tcp->@proxied")
+		r, err := rule.Parse("tcp->@proxied")
 		if err != nil {
 			return tproxy.Config{}, err
 		}
-		return tproxy.Config{Rules: []tproxy.Rule{rule}, Sets: tproxy.Sets{"proxied": proxied}}, nil
+		return tproxy.Config{Rules: []rule.Rule{r}, Sets: rule.Sets{"proxied": proxied}}, nil
 	}
 
 	cfg, err := config()
