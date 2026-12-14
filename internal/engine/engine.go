@@ -371,7 +371,7 @@ func (f *familyCapture) serveRules(h netflow.Handler, timeout time.Duration) net
 	}
 	sniffer := &sniff.Handler{Timeout: timeout, Handler: netflow.HandlerFunc(func(ctx context.Context, flow netflow.Flow) {
 		s := ctx.Value(sniffingKey{}).(sniffing)
-		s.t.Protocol, s.t.Domain = rule.Protocol(sniff.ProtocolOf(ctx)), netflow.Domain(ctx)
+		s.t.Protocol, s.t.Domain = sniff.ProtocolOf(ctx), netflow.Domain(ctx)
 		if s.t.Protocol == rule.AnyProtocol {
 			// A flow that could not be read tells nothing either.
 			s.t.Protocol = rule.Unknown
