@@ -489,7 +489,7 @@ func TestOpenDestinations(t *testing.T) {
 		{Network: redirect.UDP, Destinations: prefixes("10.0.0.0/8", "192.0.2.0/24"), Local: true},
 		{Network: redirect.TCP, To: to},
 	}
-	if got := c.v4.redirectRules(cfg); fmt.Sprint(got) != fmt.Sprint(want) {
+	if got := c.v4.installed; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("the IPv4 rules of the backend are\n%v\nwant\n%v", got, want)
 	}
 	want = redirect.Rules{
@@ -710,17 +710,16 @@ func TestServeIPv6(t *testing.T) {
 
 // TestFamilyAddr checks where the sockets of each family are opened.
 func TestFamilyAddr(t *testing.T) {
-	v4, v6 := &familyCapture{family: redirect.IPv4}, &familyCapture{family: redirect.IPv6}
 	for addr, want := range map[string]string{
 		"127.0.0.1:1080": "[::1]:1080",
 		"0.0.0.0:0":      "[::]:0",
 		":1080":          "[::]:1080",
 		"10.0.0.1:1081":  "[::1]:1081",
 	} {
-		if got := v6.addr(addr); got != want {
+		if got := familyAddr(redirect.IPv6, addr); got != want {
 			t.Errorf("the IPv6 address for %s is %s, want %s", addr, got, want)
 		}
-		if got := v4.addr(addr); got != addr {
+		if got := familyAddr(redirect.IPv4, addr); got != addr {
 			t.Errorf("the IPv4 address for %s is %s, want it unchanged", addr, got)
 		}
 	}
@@ -902,7 +901,7 @@ func TestOpenRules(t *testing.T) {
 		{Network: redirect.UDP, Ports: single(53), To: port(1)},
 		{Network: redirect.UDP, Ports: single(443), To: port(2)},
 	}
-	if got := f.redirectRules(cfg); fmt.Sprint(got) != fmt.Sprint(want) {
+	if got := f.installed; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("the rules of the backend are %v, want %v", got, want)
 	}
 }
