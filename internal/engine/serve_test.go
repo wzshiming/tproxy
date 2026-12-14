@@ -429,7 +429,7 @@ func TestOpenFails(t *testing.T) {
 	c.Close()
 }
 
-// TestOpenSniffed checks the rules of the backends for rules that sniff, see rule.Kernel: those that capture or reject without their protocol, and without their destinations where they have domains, those that let the traffic through left out; and that the rules are kept for the flows, which are sniffed.
+// TestOpenSniffed checks the rules of the backends for rules that sniff, see kernel: those that capture or reject without their protocol, and without their destinations where they have domains, those that let the traffic through left out; and that the rules are kept for the flows, which are sniffed.
 func TestOpenSniffed(t *testing.T) {
 	useFakeMachine(t)
 	rules := mustParse(t, "pass->@reserved", "pass:tls->example.com", "reject:quic->*.ads.example", "tls->10.0.0.0/8:443,example.net:443", "tcp->22")

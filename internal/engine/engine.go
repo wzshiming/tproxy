@@ -56,15 +56,15 @@ func (cfg Config) captures(network rule.Network) bool {
 	return rule.Captures(cfg.Rules, network)
 }
 
-// redirects reports whether a rule of the backend redirects the traffic of network to the capture, see rule.Kernel: the capture opens a socket for it. The traffic of the other rules that capture or reject is rejected by the backend itself.
+// redirects reports whether a rule of the backend redirects the traffic of network to the capture, see kernel: the capture opens a socket for it. The traffic of the other rules that capture or reject is rejected by the backend itself.
 func (cfg Config) redirects(network rule.Network) bool {
-	return slices.ContainsFunc(rule.Kernel(cfg.Rules), func(r rule.Rule) bool { return r.Action == rule.Capture && r.Network.Matches(network) })
+	return slices.ContainsFunc(kernel(cfg.Rules), func(r rule.Rule) bool { return r.Action == rule.Capture && r.Network.Matches(network) })
 }
 
-// packetTargets returns the destination ports the UDP sockets of cfg are opened for, one socket for each: the port of the rules of the backend that redirect the datagrams to a single port, see rule.Kernel, whose destination is known by that port where the backend cannot tell it, and 0 for the other rules, which come first.
+// packetTargets returns the destination ports the UDP sockets of cfg are opened for, one socket for each: the port of the rules of the backend that redirect the datagrams to a single port, see kernel, whose destination is known by that port where the backend cannot tell it, and 0 for the other rules, which come first.
 func (cfg Config) packetTargets() []uint16 {
 	var targets []uint16
-	for _, r := range rule.Kernel(cfg.Rules) {
+	for _, r := range kernel(cfg.Rules) {
 		if !r.Network.Matches(rule.UDP) || r.Action != rule.Capture {
 			continue
 		}
@@ -133,7 +133,7 @@ type familyCapture struct {
 	matcher atomic.Pointer[rule.Matcher]
 	// isLocal reports whether an address is one of the machine, for the rules of @local; nil takes those of its interfaces, see rule.Handler.IsLocal. A test puts a fake in its place.
 	isLocal func(netip.Addr) bool
-	// direct serves the flows the rules let through that the backends captured all the same, for the rules that sniff, see rule.Kernel: it relays them to their target with the sockets of package bypass.
+	// direct serves the flows the rules let through that the backends captured all the same, for the rules that sniff, see kernel: it relays them to their target with the sockets of package bypass.
 	direct netflow.Handler
 	// handler serves the flows of every socket of the family once it is served, see handlerOf.
 	handler netflow.Handler
@@ -226,11 +226,11 @@ func (s sockets) redirectRules(cfg Config, family redirect.Family) redirect.Rule
 	})
 }
 
-// kernelRules returns the rules of the backends of cfg, see rule.Kernel, which redirect the TCP traffic to the port tcp and the UDP traffic to the port udp returns for the destination port of the socket of a rule, see Config.packetTargets.
+// kernelRules returns the rules of the backends of cfg, see kernel, which redirect the TCP traffic to the port tcp and the UDP traffic to the port udp returns for the destination port of the socket of a rule, see Config.packetTargets.
 func kernelRules(cfg Config, tcp int, udp func(target uint16) int) redirect.Rules {
-	kernel := rule.Kernel(cfg.Rules)
-	rules := make(redirect.Rules, 0, len(kernel))
-	for _, r := range kernel {
+	installed := kernel(cfg.Rules)
+	rules := make(redirect.Rules, 0, len(installed))
+	for _, r := range installed {
 		for _, network := range r.Network.Networks() {
 			to := 0
 			switch {
@@ -347,7 +347,7 @@ func (c *Capture) families() []*familyCapture {
 	return families
 }
 
-// setMatcher keeps the rules of f for the flows it serves when one of them has a name or sniffs, see serveRules. The backend decides the rest as the rules do, see rule.Kernel: it rejects the traffic of the reject rules that sniff nothing itself, which never reaches the capture.
+// setMatcher keeps the rules of f for the flows it serves when one of them has a name or sniffs, see serveRules. The backend decides the rest as the rules do, see kernel: it rejects the traffic of the reject rules that sniff nothing itself, which never reaches the capture.
 func (f *familyCapture) setMatcher(rules []rule.Rule) {
 	if slices.ContainsFunc(rules, func(r rule.Rule) bool { return r.Name != "" || r.Sniffs() }) {
 		f.matcher.Store(rule.NewMatcher(rules, nil))
@@ -367,12 +367,12 @@ func directHandler(m mark.Mark) netflow.Handler {
 }
 
 // serveRules returns h with each flow served as the rules of f say, by a rule.Handler: the flow of a reject rule is rejected and never reaches h, the ctx of the flow of a capture rule carries its name, see rule.WithName.
-// A flow whose rule depends on its protocol or its domain is accepted and sniffed first, within timeout, and its ctx carries the domain found, see netflow.Domain. The backends capture such flows by their addresses and ports alone, see rule.Kernel: one the rules let through is relayed to its target by f.direct, as if it had not been captured.
-// A flow the rules are not found to capture otherwise, as one whose source the backend does not know, goes to h, which the backend took it for, see rule.Handler.Captured.
+// A flow whose rule depends on its protocol or its domain is accepted and sniffed first, within timeout, and its ctx carries the domain found, see netflow.Domain. The backends capture such flows by their addresses and ports alone, see kernel: one the rules let through is relayed to its target by f.direct, as if it had not been captured.
+// A flow the rules are not found to capture otherwise, as one whose source the backend does not know, goes to h, which the backend took it for, see rule.Handler.Unmatched.
 // A flow whose target the backend could not tell is matched by its port, its source and what sniffing found, see rule.Matcher.OfPort.
 // A flow that was captured just before an Update is served by the rules of the Update.
 func (f *familyCapture) serveRules(h netflow.Handler, timeout time.Duration) *rule.Handler {
-	return &rule.Handler{Matcher: f.matcher.Load, Capture: h, Pass: f.direct, Captured: true, SniffTimeout: timeout, Source: f.source, IsLocal: f.isLocal}
+	return &rule.Handler{Matcher: f.matcher.Load, Capture: h, Pass: f.direct, Unmatched: h, SniffTimeout: timeout, Source: f.source, IsLocal: f.isLocal}
 }
 
 // source returns the source of flow, the address and the port its client sends from: the backend tells it, see redirect.FlowSourcer, an invalid one when it does not know it, and the client of the flow is its source otherwise.
