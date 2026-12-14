@@ -11,6 +11,7 @@ import (
 
 	"github.com/wzshiming/netflow"
 	"github.com/wzshiming/netflow/flowlog"
+	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/tproxy/bypass"
 	"github.com/wzshiming/tproxy/internal/engine"
 	"github.com/wzshiming/tproxy/internal/redirect"
@@ -37,17 +38,21 @@ type Config struct {
 	// Listen is the address the listener of the TCP traffic and the socket of the UDP traffic to any port are opened on; empty is ListenAddr.
 	// The redirected traffic has to reach it: it is the host of ListenAddr with a port of the caller, or every address on Unix without a rule that captures UDP to any port.
 	Listen string
-	// Rules decide which outgoing traffic is captured, nothing is captured without them; DefaultConfig sets them to DefaultRules.
-	// They are evaluated in their order, the first rule that matches the traffic decides with its Action: ActionCapture captures it, ActionPass lets it through, ActionReject refuses it. The traffic no rule matches is let through.
+	// Rules decide which outgoing traffic is captured, nothing is captured without them; DefaultConfig sets them to DefaultRules. They are the rules of package rule of netflow, which rule.Parse reads from their text.
+	// They are evaluated in their order, the first rule that matches the traffic decides with its Action: rule.Capture captures it, rule.Pass lets it through, rule.Reject refuses it. The traffic no rule matches is let through.
+	// The backends match addresses and ports alone: a reject rule of no Protocol and no Domains is the system's, which refuses its TCP connections at once, with an ICMP port unreachable message on Linux and a reset on macOS and Windows, and drops its UDP datagrams, before they reach the proxy.
+	// The traffic of a rule of a Protocol or of Domains is captured, and the Capture reads what its client sends first, within Options.SniffTimeout, before it decides by the rules: it relays what they let through to its destination itself, and resets the TCP connections and drops the UDP datagrams of what they reject.
+	// The handler tells the flows of a capture rule with a Name by it, see rule.NameOf, and rule.Mux dispatches them by it.
 	// Open refuses a rule that is never reached, because an earlier rule matches all of its traffic: tcp->443 after tcp, for one.
 	// A rule that captures the DNS queries, the UDP datagrams to port 53, comes before the rules that let the local networks through to capture the queries to the server of the local network, of the machine itself or of a VPN, such as the 100.100.100.100 of Tailscale.
 	//
 	// The TCP connections are captured through a listener, the UDP datagrams through a socket of their own for each port that a rule of a single port captures, such as the port 53 of the DNS queries, and a socket for the rest.
 	// The datagrams of a socket of a single port are served as "udp" flows to that port, which a netflow.ServeMux serves with a pattern such as ":53", even where the backend cannot tell the address they were sent to, on a Linux kernel without nf_conntrack_netlink: the target of their flow is 0.0.0.0, or [::] for IPv6, with that port, and the handler answers them on its own.
 	// The other datagrams need the backend to tell where they were sent, Open fails with an error that wraps errors.ErrUnsupported otherwise.
-	Rules []Rule
-	// Sets are the sets of networks the Rules name among their destinations, as "office=tcp->@office" names the set office, see Sets. Open refuses a rule that names a set Sets has not.
-	Sets Sets
+	Rules []rule.Rule
+	// Sets are the sets of networks the Rules name among their destinations or their sources, as "office=tcp->@office" names the set office, see rule.Sets. Open refuses a rule that names a set Sets has not.
+	// A set names the networks once for every rule that needs them, and Capture.Update changes them in every one of those rules at once.
+	Sets rule.Sets
 	// Mark tells the traffic of the proxy apart from the traffic of its clients, the rules let it out instead of capturing it; the zero Mark is bypass.DefaultMark.
 	// The sockets of the handler that reach the destinations have to be those of a bypass.Dialer and a bypass.ListenConfig of the same Mark, see package bypass. Another program that marks its traffic the same way, or binds its sockets to the same ports on macOS and Windows, is let out as well.
 	// Open refuses a Mark the platform cannot use, a value above 255 on macOS, or reserved ports that are no range of ports.
@@ -90,7 +95,7 @@ func (cfg Config) engine() engine.Config {
 // The listener and the sockets the rules still need stay, and so do the flows they serve. Those the rules need and c has not are opened, and served at once when c is. The rules of the system are replaced in place, the traffic of the machine never goes without them. Then the listener and the sockets no rule needs any more are closed: the TCP connections the listener accepted go on, the UDP sessions of a socket end with it.
 // The traffic of an address family no rule captured before is captured from then on, and the traffic of a family no rule captures any more is let alone.
 // A flow to a destination the rules capture no more goes on as long as its socket stays: a TCP connection goes on, as above, and so does a UDP session whose socket other rules still need.
-// A flow that was captured just before is named by the new rules, see RuleName.
+// A flow that was captured just before is named by the new rules, see rule.NameOf.
 //
 // Nothing changes when Update fails: the sockets it opened are closed again and the rules that were installed are installed again. It refuses a Config Open would refuse or that changes what cannot change, and fails once c is closed.
 func (c *Capture) Update(ctx context.Context, cfg Config) error {
@@ -121,7 +126,7 @@ type Options struct {
 	MaxUDPSessions int
 	// SessionQueueLen is how many datagrams a UDP session holds for its handler; a datagram arriving at a full queue is dropped. 0 means 128.
 	SessionQueueLen int
-	// SniffTimeout is how long a flow whose rule depends on its protocol or its domain waits for its client to send what tells them, see ParseRule; 0 means 300ms.
+	// SniffTimeout is how long a flow whose rule depends on its protocol or its domain waits for its client to send what tells them, see rule.Parse; 0 means 300ms.
 	// A protocol whose server speaks first, such as SMTP, waits that long before it is served.
 	SniffTimeout time.Duration
 	// Logger reports what happens; a *log.Logger is one, and nil, a nil *log.Logger included, logs with log.Default, as in package flowlog.
