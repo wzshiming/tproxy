@@ -644,7 +644,7 @@ func TestRewriteDraining(t *testing.T) {
 	expectPassed(t, old, tcpPacket(testLocal, other, 50004, 443, tcpACK), true)
 }
 
-// TestRewriteReject checks that the packet that opens a connection the rules reject is turned into the reset of its destination, reflected back to the client, that the rest of such a connection is let through, and that a datagram the rules reject is thrown away.
+// TestRewriteReject checks that the packet that opens a connection the rules reject is turned into the reset of its destination, reflected back to the client, that the rest of such a connection is let through, and that a datagram the rules reject is answered with an ICMP port unreachable message, see TestUnreachable.
 func TestRewriteReject(t *testing.T) {
 	defer redirected.reset()
 	session := &divertSession{rules: newRuleSet(spec.Rules{
@@ -667,8 +667,16 @@ func TestRewriteReject(t *testing.T) {
 	}
 
 	expectPassed(t, session, tcpPacket(testLocal, testRemote, 50000, 81, tcpACK), true)
-	if got, _ := captured(session, udpPacket(testLocal, testRemote, 50000, 443), true); got != actionDrop {
-		t.Fatalf("rewrite of a datagram the rules reject = %v, want %v", got, actionDrop)
+	if got, _ := captured(session, udpPacket(testLocal, testRemote, 50000, 443), true); got != actionUnreachable {
+		t.Fatalf("rewrite of a datagram the rules reject = %v, want %v", got, actionUnreachable)
+	}
+	// The loop throws the datagram away, its answer is injected on its own.
+	datagram := udpPacket(testLocal, testRemote, 50000, 443)
+	binary.BigEndian.PutUint16(datagram[2:4], uint16(len(datagram)))
+	addr := new(windivert.Address)
+	addr.SetOutbound(true)
+	if session.handlePacket(datagram, addr, time.Now()) {
+		t.Fatal("the datagram the rules reject was sent on")
 	}
 	// What no rule rejects is still redirected.
 	expectReflected(t, session,

@@ -134,6 +134,9 @@ func (s *divertSession) handlePacket(packet []byte, addr *windivert.Address, now
 	switch s.rewriteTransport(proto, src, dst, header, addr, now) {
 	case actionDrop:
 		return false
+	case actionUnreachable:
+		s.inject(unreachable(packet, header, s.ipv6), addr)
+		return false
 	case actionRefuse:
 		// More than the ports changed, the checksums are computed from scratch.
 		return windivert.HelperCalcChecksums(packet, addr, 0) == nil
@@ -170,6 +173,8 @@ const (
 	actionDrop
 	// actionRefuse injects the packet, which was rewritten into the reset that refuses the connection it opens, into the inbound path.
 	actionRefuse
+	// actionUnreachable throws the datagram away and injects the ICMP port unreachable message its destination would answer it with into the inbound path, see unreachable.
+	actionUnreachable
 )
 
 // rewrite decides what happens to a captured packet. A packet of a flow a client of this machine opened is reflected: its addresses are swapped and one of its ports is replaced, so it arrives at the proxy, or back at the client, with the addresses both ends expect. Everything else the filter let through is left the way it is, see flowTable.
@@ -273,6 +278,19 @@ func (s *divertSession) rewriteKept(proto uint8, src, dst, header []byte, srcPor
 	return actionReflect
 }
 
+// inject sends a packet that was built for the client of the outbound packet of addr into the inbound path, the way the reflected packets go. Its checksums are computed already: an ICMP message has no flag of its own in the address, the IP one tells the stack that the header is valid.
+func (s *divertSession) inject(packet []byte, addr *windivert.Address) {
+	if s.handle == nil {
+		return
+	}
+	a := *addr
+	a.SetOutbound(false)
+	a.SetIPChecksum(true)
+	a.SetTCPChecksum(false)
+	a.SetUDPChecksum(false)
+	_, _ = s.handle.Send(packet, &a)
+}
+
 // addrOf returns the address of 4 or 16 bytes.
 func addrOf(addr []byte) netip.Addr {
 	if len(addr) == net.IPv6len {
@@ -297,10 +315,10 @@ func (s *divertSession) localPort(proto uint8, src []byte, srcPort uint16, dst [
 	return uint16(to), reject
 }
 
-// refuse rewrites the packet of a client the rules reject. The packet that opens a TCP connection becomes the reset of its destination, reflected back to the client, which is told at once that the connection is refused; the rest of a connection is let through, like the other backends do, since only the opening packet decides. A datagram is thrown away: WinDivert has no answer of ICMP to send back in its place.
+// refuse rewrites the packet of a client the rules reject. The packet that opens a TCP connection becomes the reset of its destination, reflected back to the client, which is told at once that the connection is refused; the rest of a connection is let through, like the other backends do, since only the opening packet decides. A datagram is answered with an ICMP port unreachable message in its place, like the other backends do, see actionUnreachable.
 func refuse(proto uint8, src, dst, header []byte, flags uint8, addr *windivert.Address) action {
 	if proto != syscall.IPPROTO_TCP {
-		return actionDrop
+		return actionUnreachable
 	}
 	if flags&(tcpSYN|tcpACK) != tcpSYN {
 		return actionPass
