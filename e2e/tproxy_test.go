@@ -867,7 +867,8 @@ func TestE2EReject(t *testing.T) {
 	roundTrip(t, conn, []byte("hello-reject"))
 	expectDestination(t, fwd.destinations, testDestinationAddr)
 
-	rejected, err := net.DialTimeout("tcp", testDestinationHalfClose, 2*time.Second)
+	// Windows sends the SYN again twice after a reset before it gives up, the connection is refused about a second later there.
+	rejected, err := net.DialTimeout("tcp", testDestinationHalfClose, 10*time.Second)
 	if err == nil {
 		rejected.Close()
 		t.Fatal("the rejected connection was established")
