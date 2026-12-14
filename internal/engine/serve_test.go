@@ -908,12 +908,7 @@ func TestOpenRules(t *testing.T) {
 
 // flowRule returns the rule of f that captured flow, as serveRules finds it without sniffing, and whether it knows one.
 func flowRule(f *familyCapture, flow netflow.Flow) (rule.Rule, bool) {
-	m := f.matcher.Load()
-	if m == nil {
-		return rule.Rule{}, false
-	}
-	t, known := f.traffic(m, flow)
-	r, ok, _ := ruleOf(m, t, known)
+	r, ok, _ := f.serveRules(nil, 0).RuleOf(flow)
 	return r, ok
 }
 
@@ -931,11 +926,7 @@ func (f targetFlow) Client() netip.AddrPort { return f.client }
 
 // TestRuleName checks the name of the rule a flow is told it was captured by: the first rule that matches its target, the addresses of the machine included, none for a rule without a name, and for a target the backend could not tell the first rule of its port.
 func TestRuleName(t *testing.T) {
-	old := isLocal
-	isLocal = func(addr netip.Addr) bool { return addr == netip.MustParseAddr("192.168.1.5") }
-	t.Cleanup(func() { isLocal = old })
-
-	f := &familyCapture{family: redirect.IPv4}
+	f := &familyCapture{family: redirect.IPv4, isLocal: func(addr netip.Addr) bool { return addr == netip.MustParseAddr("192.168.1.5") }}
 	f.setMatcher(rule.Of(mustParse(t, "mdns-dns=udp->53<-172.16.0.0/12:5353", "vpn-dns=udp->198.51.100.0/24:53", "dns=udp->53", "pass->10.0.0.0/8", "self=tcp->@local:8080", "office=tcp->192.0.2.0/24", "wifi=tcp<-172.16.0.0/12", "game=tcp<-6000..6999", "tcp"), false))
 	for _, test := range []struct {
 		network, target, want string
