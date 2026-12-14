@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+
+	"github.com/wzshiming/netflow/rule"
 )
 
 // TestDefaultConfig checks that the rules are defaults of DefaultConfig, which each call makes anew, and that they decide as their text says.
@@ -55,5 +57,22 @@ func TestDecideSets(t *testing.T) {
 	cfg.Sets = nil
 	if got := cfg.Decide(out); got != ActionPass {
 		t.Errorf("Decide of a rule of an unknown set = %v, want pass", got)
+	}
+}
+
+// TestDefaultRules checks the default rules, which each call makes anew.
+func TestDefaultRules(t *testing.T) {
+	rules := DefaultRules()
+	for i, r := range rules {
+		if r.String() != defaultRules[i] {
+			t.Errorf("default rule %d is %q, want %q", i+1, r, defaultRules[i])
+		}
+	}
+	if err := rule.Check(rules, nil); err != nil {
+		t.Fatalf("Check of the defaults: %v", err)
+	}
+	rules[0].Sets[0], rules[1].Ports[0] = "changed", PortRange{}
+	if again := DefaultRules(); again[0].Sets[0] != Reserved || again[1].Ports[0] == (PortRange{}) {
+		t.Fatalf("a change to the default rules changed the next ones")
 	}
 }

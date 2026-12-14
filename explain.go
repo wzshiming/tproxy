@@ -27,7 +27,7 @@ type FamilyExplanation struct {
 	Family string
 	// Sockets are the listener and the sockets Open opens, which System redirects the traffic to.
 	Sockets []Socket
-	// System is what the backend installs, in order: the matches of the addresses, the ports and the networks of the rules, see rule.Kernel of netflow.
+	// System is what the backend installs, in order: the matches of the addresses, the ports and the networks of the rules: a rule that sniffs is installed by them alone, the capture matches its protocol and its domain.
 	System []Part
 	// Process are the rules the capture still decides the flows by, in order: the rules of a protocol or of domains, the rules that name the flows they capture, and the rules they come before or after, but the rules that sniff nothing and let the traffic through or reject it before the first rule that sniffs, whose traffic the system decides alone. Nil when the system decides it all and every flow it captures is handed to the handler.
 	Process []Rule
