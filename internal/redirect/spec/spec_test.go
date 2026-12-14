@@ -70,7 +70,7 @@ func TestDecide(t *testing.T) {
 		{UDP, "[::ffff:10.0.0.1]:443", false, 0},
 		{"icmp", "1.2.3.4:0", false, 0},
 	} {
-		if got := rules.Decide(test.network, netip.MustParseAddrPort("192.0.2.1:40000"), netip.MustParseAddrPort(test.dst), test.local); got != test.want {
+		if got, _ := rules.Decide(test.network, netip.MustParseAddrPort("192.0.2.1:40000"), netip.MustParseAddrPort(test.dst), test.local); got != test.want {
 			t.Errorf("Decide(%s, %s, %v) = %d, want %d", test.network, test.dst, test.local, got, test.want)
 		}
 	}
@@ -84,7 +84,7 @@ func TestDecide(t *testing.T) {
 		{"192.168.2.2:5000", 1080},
 		{"192.168.1.2:6000", 1080},
 	} {
-		if got := rules.Decide(TCP, netip.MustParseAddrPort(test.src), netip.MustParseAddrPort("1.2.3.4:443"), false); got != test.want {
+		if got, _ := rules.Decide(TCP, netip.MustParseAddrPort(test.src), netip.MustParseAddrPort("1.2.3.4:443"), false); got != test.want {
 			t.Errorf("Decide(%s, %s, 1.2.3.4:443) = %d, want %d", TCP, test.src, got, test.want)
 		}
 	}
@@ -109,5 +109,27 @@ func TestTrim(t *testing.T) {
 	}
 	if got := (Rules{pass, Rule{Network: UDP, To: 1081}}).Trim(); len(got) != 2 {
 		t.Errorf("Trim dropped a rule that decides: %v", got)
+	}
+}
+
+// TestReject checks that a rule that rejects decides as one that redirects does, and that Trim keeps the rules before it.
+func TestReject(t *testing.T) {
+	pass := Rule{Network: UDP, Ports: ports([2]uint16{5353, 5353})}
+	reject := Rule{Network: UDP, Ports: ports([2]uint16{443, 443}), Reject: true}
+	rules := Rules{pass, reject, {Network: TCP, To: 1080}}
+	if to, rejected := rules.Decide(UDP, netip.MustParseAddrPort("192.0.2.1:40000"), netip.MustParseAddrPort("1.2.3.4:443"), false); to != 0 || !rejected {
+		t.Errorf("Decide of a datagram the rules reject = %d, %v; want 0, true", to, rejected)
+	}
+	if to, rejected := rules.Decide(UDP, netip.MustParseAddrPort("192.0.2.1:40000"), netip.MustParseAddrPort("1.2.3.4:5353"), false); to != 0 || rejected {
+		t.Errorf("Decide of a datagram the rules let through = %d, %v; want 0, false", to, rejected)
+	}
+	if !rules.Rejects(UDP) || rules.Rejects(TCP) || !rules.Decides(UDP) || rules.Redirects(UDP) {
+		t.Error("Rejects, Decides and Redirects do not tell the rules that reject apart")
+	}
+	if got := rules.Trim(); len(got) != 3 {
+		t.Errorf("Trim = %v, want the rules before the reject rule kept", got)
+	}
+	if got := reject.String(); got != "reject udp port 443" {
+		t.Errorf("String = %q", got)
 	}
 }

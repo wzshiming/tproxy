@@ -70,7 +70,7 @@ func TestInboundAnswer(t *testing.T) {
 			t.Errorf("Close: %v", err)
 		}
 	})
-	t.Logf("the rules are loaded for %s:\n%s%s", tun.name, pf.inboundRuleset(rules), pf.anchorRuleset(rules))
+	t.Logf("the rules are loaded for %s:\n%s%s", tun.name, inboundRuleset(pf.f, rules), anchorRuleset(pf.f, pf.mark, rules))
 	t.Cleanup(func() {
 		if !t.Failed() {
 			return

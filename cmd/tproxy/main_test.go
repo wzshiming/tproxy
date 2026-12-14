@@ -406,3 +406,22 @@ func TestCheckDNSFlags(t *testing.T) {
 		}
 	}
 }
+
+// TestExplain checks what -explain prints, here with the backend of another platform: the explanation of the rules, see tproxy.Explain.
+func TestExplain(t *testing.T) {
+	var out strings.Builder
+	r, err := tproxy.ParseRule("tcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := tproxy.Config{Backend: "windivert", Rules: []tproxy.Rule{r}}
+	if err := explain(&out, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "backend: windivert\n") || !strings.Contains(out.String(), "# WinDivertOpen(") {
+		t.Errorf("explain printed:\n%s", out.String())
+	}
+	if err := explain(&out, tproxy.Config{Backend: "no-such-backend", Rules: cfg.Rules}); err == nil {
+		t.Error("explain of a backend that does not exist succeeded")
+	}
+}

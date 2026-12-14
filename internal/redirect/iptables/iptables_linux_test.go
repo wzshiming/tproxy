@@ -465,7 +465,7 @@ func TestIPTablesSources(t *testing.T) {
 
 // TestBatch checks the input of iptables-restore.
 func TestBatch(t *testing.T) {
-	got := batch([][]string{{"-d", "10.0.0.0/8", "-j", "RETURN"}}, [][]string{jumpTCP})
+	got := batch([][]string{{"-d", "10.0.0.0/8", "-j", "RETURN"}}, [][]string{jumpTCP}, false)
 	want := "*nat\n" +
 		":TPROXY_OUTPUT - [0:0]\n" +
 		"-A TPROXY_OUTPUT -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy\n" +
@@ -833,17 +833,19 @@ func fakeIPTablesScript(logVar string) string {
 		"if [ -n \"$TPROXY_IPTABLES_REFUSE\" ]; then case \"$*\" in *\"$TPROXY_IPTABLES_REFUSE\"*) exit 1;; esac; fi\n"
 }
 
-// fakeRestoreScript is a fake iptables-restore that takes a batch of the nat table in or refuses all of it, like the real one. It refuses one with a rule the fake iptables refuses, and any when TPROXY_IPTABLES_RESTORE_BROKEN is set. It logs the arguments it was run with to the file the environment variable logVar names, prefixed with restore, and every chain and rule of a batch it takes the way the fake iptables logs them one at a time, followed by restored.
+// fakeRestoreScript is a fake iptables-restore that takes a batch of the nat and the filter tables in or refuses all of it, like the real one. It refuses one with a rule the fake iptables refuses, and any when TPROXY_IPTABLES_RESTORE_BROKEN is set. It logs the arguments it was run with to the file the environment variable logVar names, prefixed with restore, and every chain and rule of a batch it takes the way the fake iptables logs them one at a time, followed by restored.
 func fakeRestoreScript(logVar string) string {
 	return "#!/bin/sh\n" +
 		"printf 'restore %s\\n' \"$*\" >> \"$" + logVar + "\"\n" +
 		"input=$(cat)\n" +
 		"if [ \"$1 $2\" != \"-w --noflush\" ] || [ -n \"$TPROXY_IPTABLES_RESTORE_BROKEN\" ]; then exit 1; fi\n" +
 		"if [ -n \"$TPROXY_IPTABLES_REFUSE\" ]; then case \"$input\" in *\"$TPROXY_IPTABLES_REFUSE\"*) exit 1;; esac; fi\n" +
+		"table=nat\n" +
 		"printf '%s\\n' \"$input\" | while read -r line; do\n" +
 		"  case \"$line\" in\n" +
-		"    :*) name=${line#:}; printf -- '-w -t nat -N %s\\n' \"${name%% *}\";;\n" +
-		"    -*) printf -- '-w -t nat %s\\n' \"$line\";;\n" +
+		"    \\**) table=${line#?};;\n" +
+		"    :*) name=${line#:}; printf -- '-w -t %s -N %s\\n' \"$table\" \"${name%% *}\";;\n" +
+		"    -*) printf -- '-w -t %s %s\\n' \"$table\" \"$line\";;\n" +
 		"  esac\n" +
 		"done >> \"$" + logVar + "\"\n" +
 		"echo restored >> \"$" + logVar + "\"\n"
@@ -1070,5 +1072,50 @@ func TestIPTablesLeavesForeignLegacyChain(t *testing.T) {
 func TestMarkRule(t *testing.T) {
 	if got, want := strings.Join(markRule(mark.Mark{Value: 0x1234}), " "), "-m mark --mark 0x1234 -j RETURN"; got != want {
 		t.Fatalf("markRule = %q, want %q", got, want)
+	}
+}
+
+// TestIPTablesReject checks the rules of a rule that rejects: the chain marks the flow and lets it go, only the packet that opens a TCP connection, and the filter OUTPUT chain rejects the TCP connections that are marked and drops the datagrams, installed before the chain and removed with it.
+func TestIPTablesReject(t *testing.T) {
+	for _, restore := range []bool{true, false} {
+		iptablesLog, _, _ := installFakeNetfilter(t)
+		if !restore {
+			t.Setenv("TPROXY_IPTABLES_RESTORE_BROKEN", "1")
+		}
+		r := newRedirector(ipv4, false, mark.Mark{})
+		rules := spec.Rules{
+			{Network: spec.UDP, Ports: []spec.PortRange{{First: 443, Last: 443}}, Reject: true},
+			{Network: spec.TCP, Destinations: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}, Reject: true},
+			{Network: spec.TCP, To: 1080},
+		}
+		if err := r.Redirect(rules); err != nil {
+			t.Fatalf("Redirect: %v", err)
+		}
+		if err := r.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		log := readTestLog(t, iptablesLog)
+		want := []string{
+			"-t filter -A OUTPUT -p tcp -m conntrack --ctstate NEW -m connmark --mark 0x20000000/0x20000000 -j REJECT -m comment --comment tproxy",
+			"-t filter -A OUTPUT -p udp -m conntrack --ctstate NEW -m connmark --mark 0x20000000/0x20000000 -j DROP -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p udp --dport 443 -j CONNMARK --set-xmark 0x20000000/0x20000000 -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p udp --dport 443 -j RETURN -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p tcp -d 198.51.100.0/24 --syn -j CONNMARK --set-xmark 0x20000000/0x20000000 -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p tcp -d 198.51.100.0/24 --syn -j RETURN -m comment --comment tproxy",
+			"-t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
+			// The UDP traffic is rejected, and never redirected: it enters the chain all the same.
+			"-t nat -A OUTPUT -p udp -j TPROXY_OUTPUT -m comment --comment tproxy",
+			"-t filter -D OUTPUT -p tcp -m conntrack --ctstate NEW -m connmark --mark 0x20000000/0x20000000 -j REJECT -m comment --comment tproxy",
+			"-t filter -D OUTPUT -p udp -m conntrack --ctstate NEW -m connmark --mark 0x20000000/0x20000000 -j DROP -m comment --comment tproxy",
+		}
+		// Each comes after the one before it.
+		rest := log
+		for _, w := range want {
+			i := strings.Index(rest, w)
+			if i < 0 {
+				t.Fatalf("restore %v: the iptables log is missing %q after the rules before it:\n%s", restore, w, log)
+			}
+			rest = rest[i+len(w):]
+		}
 	}
 }

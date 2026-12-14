@@ -74,8 +74,8 @@ func newRuleSet(rules spec.Rules) ruleSet {
 	return set
 }
 
-// decide returns the local port the traffic of network from srcPort of src to port of dst is redirected to, 0 when it is let through, like spec.Rules.Decide does for the traffic WinDivert sees.
-func (s ruleSet) decide(network string, src netip.Addr, srcPort uint16, dst netip.Addr, port uint16) int {
+// decide returns the local port the traffic of network from srcPort of src to port of dst is redirected to, 0 when it is let through or rejected, which reject reports, like spec.Rules.Decide does for the traffic WinDivert sees.
+func (s ruleSet) decide(network string, src netip.Addr, srcPort uint16, dst netip.Addr, port uint16) (to int, reject bool) {
 	for i, r := range s.rules {
 		if r.Network != network || len(r.Ports) != 0 && !s.ports[i].Contains(port) || len(r.SourcePorts) != 0 && !s.srcPorts[i].Contains(srcPort) {
 			continue
@@ -84,10 +84,10 @@ func (s ruleSet) decide(network string, src netip.Addr, srcPort uint16, dst neti
 			continue
 		}
 		if r.AnyDestination() || s.sets[i].Contains(dst) {
-			return r.To
+			return r.To, r.Reject
 		}
 	}
-	return 0
+	return 0, false
 }
 
 // addresses reports whether a rule of s matches the traffic by its addresses, its destinations or its sources, which the filter may have to leave out, see Redirector.open.
@@ -101,34 +101,34 @@ type packetFields struct {
 }
 
 // filter is the WinDivert filter of the packets of the family of w the reflection loop has to see, the traffic that does not match it keeps flowing as usual. Without withDsts the filter names no address: it is the filter of the rules as if they had no destinations and no sources, which takes more than the rules redirect, and the loop has to let what they do not through itself.
-func (w *Redirector) filter(rules ruleSet, withDsts bool) string {
+func filterOf(ipv6 bool, m mark.Mark, rules ruleSet, withDsts bool) string {
 	addr := "ip."
-	if w.ipv6 {
+	if ipv6 {
 		addr = "ipv6."
 	}
 	var outbound []string
 	for _, network := range spec.Networks {
-		if !rules.rules.Redirects(network) {
+		if !rules.rules.Decides(network) {
 			continue
 		}
 		// The answers of the relays, they are reflected again so the client sees them coming from the address it asked for.
 		for _, port := range rules.rules.Ports(network) {
 			outbound = append(outbound, fmt.Sprintf("(%s and %s.SrcPort == %d)", network, network, port))
 		}
-		// The traffic of a client. The connections and the datagrams the proxy sends on behalf of a client leave from one of the reserved ports of w.mark, they must never be redirected again.
-		outbound = append(outbound, clause(network, notReservedPort(w.mark, network, "Src"), redirectedExpr(network, rules, packetFields{addr + "DstAddr", network + ".DstPort", addr + "SrcAddr", network + ".SrcPort"}, withDsts)))
+		// The traffic of a client. The connections and the datagrams the proxy sends on behalf of a client leave from one of the reserved ports of m, they must never be redirected again.
+		outbound = append(outbound, clause(network, notReservedPort(m, network, "Src"), redirectedExpr(network, rules, packetFields{addr + "DstAddr", network + ".DstPort", addr + "SrcAddr", network + ".SrcPort"}, withDsts)))
 	}
 	var inbound string
 	if rules.rules.Redirects(spec.UDP) {
 		// A datagram tells nothing about who started the conversation it belongs to. The ones another machine sends are looked at as well, so what this machine answers is not taken for the flow of a client. Only those whose answer the rules would redirect are: the ones from an address and a port the rules redirect the datagrams to, to an address and a port the rules redirect the datagrams from. The sockets of the proxy are left out, what they receive is the traffic of the relay and there is a lot of it.
-		inbound = clause("udp", notReservedPort(w.mark, "udp", "Dst"), redirectedExpr(spec.UDP, rules, packetFields{addr + "SrcAddr", "udp.SrcPort", addr + "DstAddr", "udp.DstPort"}, withDsts))
+		inbound = clause("udp", notReservedPort(m, "udp", "Dst"), redirectedExpr(spec.UDP, rules, packetFields{addr + "SrcAddr", "udp.SrcPort", addr + "DstAddr", "udp.DstPort"}, withDsts))
 	}
 
 	directions := "(outbound and (" + strings.Join(outbound, " or ") + "))"
 	if inbound != "" {
 		directions = "(" + directions + " or (inbound and " + inbound + "))"
 	}
-	if w.ipv6 {
+	if ipv6 {
 		return "ipv6 and !loopback and " + directions
 	}
 	return "ip and !loopback and " + directions
@@ -145,7 +145,7 @@ func clause(tests ...string) string {
 	return "(" + strings.Join(kept, " and ") + ")"
 }
 
-// redirectedExpr is the test that holds for the traffic of network that rules, evaluated in order, redirect: the traffic of a rule that redirects and of no rule that lets it through before it. fields are those of a packet the rules decide by, see Redirector.filter for withDsts.
+// redirectedExpr is the test that holds for the traffic of network that rules, evaluated in order, redirect or reject: the traffic of a rule that redirects or rejects and of no rule that lets it through before it. fields are those of a packet the rules decide by, see Redirector.filter for withDsts.
 func redirectedExpr(network string, rules ruleSet, fields packetFields, withDsts bool) string {
 	var alternatives, passed []string
 	for i, r := range rules.rules {
@@ -157,7 +157,7 @@ func redirectedExpr(network string, rules ruleSet, fields packetFields, withDsts
 			// The rule matches nothing WinDivert sees.
 			continue
 		}
-		if r.To == 0 {
+		if r.To == 0 && !r.Reject {
 			if dsts == nil && srcs == nil && len(r.Ports) == 0 && len(r.SourcePorts) == 0 {
 				// Nothing after it is redirected.
 				break
@@ -300,4 +300,9 @@ func notReservedPort(m mark.Mark, proto, end string) string {
 	ports := m.OrDefault().Ports
 	return fmt.Sprintf("(%s.%sPort < %d or %s.%sPort > %d)",
 		proto, end, ports.First, proto, end, ports.Last)
+}
+
+// Render returns what Redirect opens for the rules of family, the traffic of the proxy told apart by m: the filter of the WinDivert handle at the network layer, which takes the packets the reflection loop has to see, the loop decides with the rules in its turn. A filter the driver refuses as too long is opened again without the addresses of the rules, see Redirector.open.
+func Render(family spec.Family, m mark.Mark, rules spec.Rules) []spec.Part {
+	return []spec.Part{{Command: "WinDivertOpen(filter, WINDIVERT_LAYER_NETWORK, priority, 0)", Text: filterOf(family == spec.IPv6, m, newRuleSet(rules), true) + "\n"}}
 }

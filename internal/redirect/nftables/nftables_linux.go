@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/wzshiming/tproxy/internal/mark"
@@ -14,7 +16,7 @@ import (
 
 // Redirector drives nft(8).
 //
-// All the work happens in a table of its own, tproxy_nat of the family, with a single chain hooked into the nat output hook. The table is replaced as a whole in one transaction of nft, the traffic of the machine never meets half of the rules or none, and is deleted as a whole: no rule of the system is ever touched.
+// All the work happens in a table of its own, tproxy_nat of the family, with a chain hooked into the nat output hook, and one hooked into the filter output hook that rejects what the rules reject when they reject anything. The table is replaced as a whole in one transaction of nft, the traffic of the machine never meets half of the rules or none, and is deleted as a whole: no rule of the system is ever touched.
 //
 // The nat hook only sees the packet that opens a flow, the rest of the flow follows what the connection tracking of the kernel remembers of it, as with the iptables backend: what the machine answers to a flow another machine opened never reaches the rules, and neither does a connection that is older than them.
 type Redirector struct {
@@ -86,9 +88,6 @@ func (r *Redirector) staleFlows() {
 	}
 }
 
-// command is the command that installs the rules.
-const command = "nft"
-
 // apply runs a script of nft, which changes the rules of all of its commands at once or of none.
 func (f *family) apply(script string) error {
 	cmd := exec.Command(command, "-f", "-")
@@ -106,4 +105,22 @@ func (f *family) list() (string, error) {
 		return "", errors.Join(fmt.Errorf("%s list table %s %s: %s", command, f.name, tableName, bytes.TrimSpace(out)), err)
 	}
 	return string(out), nil
+}
+
+// packetPorts returns the local ports the rules of a table redirect datagrams to, table is what nft lists of it.
+func packetPorts(table string) []int {
+	var ports []int
+	for line := range strings.SplitSeq(table, "\n") {
+		fields := strings.Fields(line)
+		at := slices.Index(fields, "redirect")
+		if at < 0 || at+2 >= len(fields) || fields[at+1] != "to" || !slices.Contains(fields[:at], "udp") {
+			continue
+		}
+		port, err := strconv.Atoi(strings.TrimPrefix(fields[at+2], ":"))
+		if err != nil || port <= 0 || port > 65535 {
+			continue
+		}
+		ports = append(ports, port)
+	}
+	return ports
 }

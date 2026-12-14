@@ -7,7 +7,10 @@ import (
 	"net/netip"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
+
+	"github.com/wzshiming/tproxy/internal/redirect/spec"
 )
 
 // restoreIPSets creates the sets of the destinations of the rules, each with its destinations.
@@ -47,4 +50,28 @@ func destroyIPSets(f *family) {
 	for _, name := range names {
 		_ = exec.Command("ipset", "destroy", name).Run()
 	}
+}
+
+// planSets returns the names of the ipsets of the destinations and of the sources of the rules of the family f, and the networks of each set: a rule of more than one destination gets one, and one of more than one source, the rules of the same networks share it.
+func planSets(f *family, rules spec.Rules) (names ruleSets, sets map[string][]netip.Prefix) {
+	names, sets = ruleSets{dst: map[int]string{}, src: map[int]string{}}, map[string][]netip.Prefix{}
+	name := func(networks []netip.Prefix) string {
+		for n, set := range sets {
+			if slices.Equal(set, networks) {
+				return n
+			}
+		}
+		n := f.setPrefix + strconv.Itoa(len(sets))
+		sets[n] = networks
+		return n
+	}
+	for i, r := range rules {
+		if len(r.Destinations) >= 2 {
+			names.dst[i] = name(r.Destinations)
+		}
+		if len(r.Sources) >= 2 {
+			names.src[i] = name(r.Sources)
+		}
+	}
+	return names, sets
 }

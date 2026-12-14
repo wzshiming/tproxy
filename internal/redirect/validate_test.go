@@ -19,6 +19,8 @@ func TestCheckRedirect(t *testing.T) {
 		{name: "lowest ports", rules: Rules{{Network: TCP, Ports: []PortRange{{First: 1, Last: 1}}, To: 1}}},
 		{name: "highest ports", rules: Rules{{Network: UDP, Ports: []PortRange{{First: 65535, Last: 65535}}, To: 65535}}},
 		{name: "no rule", wantErr: true},
+		{name: "reject only", rules: Rules{{Network: UDP, Ports: []PortRange{{First: 443, Last: 443}}, Reject: true}}},
+		{name: "reject that redirects", rules: Rules{{Network: UDP, Reject: true, To: 1081}}, wantErr: true},
 		{name: "only passing rules", rules: Rules{{Network: TCP}}, wantErr: true},
 		{name: "unknown network", rules: Rules{{Network: "icmp", To: 1080}}, wantErr: true},
 		{name: "port 0", rules: Rules{{Network: TCP, Ports: []PortRange{{First: 0, Last: 80}}, To: 1080}}, wantErr: true},

@@ -11,3 +11,8 @@ import (
 func isReset(err error) bool {
 	return errors.Is(err, syscall.ECONNRESET)
 }
+
+// isRefused reports whether err says the connection was refused.
+func isRefused(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED)
+}

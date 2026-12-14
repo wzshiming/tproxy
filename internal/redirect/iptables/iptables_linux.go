@@ -28,6 +28,9 @@ type Redirector struct {
 	mark mark.Mark
 }
 
+// legacyChainName is the chain of the versions before chainName, see Redirector.cleanup.
+const legacyChainName = "SNET"
+
 // openKernel opens the connection tracking of the kernel, a test puts a kernel of its own behind it.
 var openKernel = netfilter.OpenKernel
 
@@ -87,7 +90,7 @@ func (r *Redirector) installAtOnce(rules spec.Rules) bool {
 	}
 	for _, local := range []bool{true, false} {
 		for _, sets := range attempts {
-			if f.restore(batch(chainRules(r.mark, rules, sets, local), jumpRules(rules))) == nil {
+			if f.restore(batch(chainRules(r.mark, rules, sets, local), jumpRules(rules), rejects(rules))) == nil {
 				if r.ipset && sets.dst == nil {
 					destroyIPSets(f)
 				}
@@ -104,6 +107,13 @@ func (r *Redirector) installAtOnce(rules spec.Rules) bool {
 // installEach installs the rules one after the other, those of the matches the kernel may not have are left out when they are refused: the match of the addresses of the machine, and a set of destinations or of sources, which a rule for every destination or source stands in for.
 func (r *Redirector) installEach(rules spec.Rules) error {
 	f := r.f
+	if rejects(rules) {
+		for _, args := range rejectRules {
+			if err := f.run(rule([]string{"-t", "filter", "-A", "OUTPUT"}, args)...); err != nil {
+				return err
+			}
+		}
+	}
 	if err := f.run("-t", "nat", "-N", chainName); err != nil {
 		return err
 	}
@@ -202,6 +212,13 @@ func (r *Redirector) cleanup() error {
 		_ = f.run("-t", "nat", "-F", chain)
 		_ = f.run("-t", "nat", "-X", chain)
 	}
+	for _, args := range rejectRules {
+		for range 16 {
+			if err := f.run(rule([]string{"-t", "filter", "-D", "OUTPUT"}, args)...); err != nil {
+				break
+			}
+		}
+	}
 	if r.ipset {
 		destroyIPSets(f)
 	}
@@ -210,6 +227,11 @@ func (r *Redirector) cleanup() error {
 	for _, jump := range jumps {
 		if f.run(rule([]string{"-t", "nat", "-C", "OUTPUT"}, jump)...) == nil {
 			return fmt.Errorf("failed to remove the jump to the %s chain from the nat OUTPUT chain of %s", jump[len(jump)-1], f.command)
+		}
+	}
+	for _, args := range rejectRules {
+		if f.run(rule([]string{"-t", "filter", "-C", "OUTPUT"}, args)...) == nil {
+			return fmt.Errorf("failed to remove a rule that refuses the flows the rules reject from the filter OUTPUT chain of %s", f.command)
 		}
 	}
 	for _, chain := range chains {
