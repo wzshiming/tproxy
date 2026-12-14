@@ -29,7 +29,7 @@ type FamilyExplanation struct {
 	Sockets []Socket
 	// System is what the backend installs, in order: the matches of the addresses, the ports and the networks of the rules, see rule.Kernel of netflow.
 	System []Part
-	// Process are the rules the capture still decides the flows by, in order, see rule.Process of netflow: the rules of a protocol or of domains, the rules that name the flows they capture, and the rules they come before or after. Nil when the system decides it all and every flow it captures is handed to the handler.
+	// Process are the rules the capture still decides the flows by, in order: the rules of a protocol or of domains, the rules that name the flows they capture, and the rules they come before or after, but the rules that sniff nothing and let the traffic through or reject it before the first rule that sniffs, whose traffic the system decides alone. Nil when the system decides it all and every flow it captures is handed to the handler.
 	Process []Rule
 }
 

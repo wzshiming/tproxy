@@ -92,3 +92,26 @@ func TestExplainRefuses(t *testing.T) {
 		}
 	}
 }
+
+// TestProcessRules checks the rules the capture still decides by once the backend took what it decides alone.
+func TestProcessRules(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		rules []string
+		want  []string
+	}{
+		{"the system decides it all", []string{"pass->@reserved", "reject:tcp->81", "tcp", "udp"}, nil},
+		{"a name is decided in the process", []string{"pass->@reserved", "web=tcp->80", "tcp"}, []string{"web=tcp->80", "tcp"}},
+		{"before the first rule that sniffs", []string{"pass->@reserved", "reject:tcp->81", "reject:quic", "tcp", "udp"}, []string{"reject:quic", "tcp", "udp"}},
+		{"after the first rule that sniffs", []string{"pass->@reserved", "reject:tls", "pass->10.0.0.0/8", "reject:tcp->81", "tcp"}, []string{"reject:tls", "pass->10.0.0.0/8", "reject:tcp->81", "tcp"}},
+		{"a capture rule before it", []string{"tcp->22", "pass:http", "tcp"}, []string{"tcp->22", "pass:http", "tcp"}},
+	} {
+		var got []string
+		for _, r := range processRules(parseTestRules(t, test.rules...)) {
+			got = append(got, r.String())
+		}
+		if !slices.Equal(got, test.want) {
+			t.Errorf("%s: processRules(%q) = %q, want %q", test.name, test.rules, got, test.want)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 
 	"github.com/wzshiming/netflow/rule"
@@ -45,7 +46,7 @@ func Explain(cfg Config) (Explanation, error) {
 		if !fc.captures(rule.TCP) && !fc.captures(rule.UDP) {
 			continue
 		}
-		fe := FamilyExplanation{Family: family, Process: rule.Process(fc.Rules, true)}
+		fe := FamilyExplanation{Family: family, Process: processRules(fc.Rules)}
 		next := placeholderPort
 		placeholder := func() int {
 			next++
@@ -82,4 +83,23 @@ func Explain(cfg Config) (Explanation, error) {
 		return Explanation{}, errNothingCaptured
 	}
 	return e, nil
+}
+
+// processRules returns the rules the capture still decides the flows the backend captured by, in their order, once the backend took what it decides alone, see rule.Kernel: it lets through and rejects the traffic of the rules that sniff nothing itself, and captures the rest.
+// The capture has rules to match only when a rule sniffs, or names the flows it captures, see familyCapture.setMatcher; it hands every flow to the handler otherwise, and processRules returns nil.
+// The rules that sniff nothing and let the traffic through or reject it before the first rule that sniffs are left out, their traffic never reaches the capture; those after it are not, the traffic of a rule that sniffs, which the backend captures, may be theirs.
+func processRules(rules []rule.Rule) []rule.Rule {
+	if !slices.ContainsFunc(rules, func(r rule.Rule) bool { return r.Name != "" || r.Sniffs() }) {
+		return nil
+	}
+	var kept []rule.Rule
+	sniffing := false
+	for _, r := range rules {
+		sniffing = sniffing || r.Sniffs()
+		if !sniffing && r.Action != rule.Capture {
+			continue
+		}
+		kept = append(kept, r)
+	}
+	return kept
 }
