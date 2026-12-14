@@ -20,7 +20,6 @@ import (
 	"github.com/wzshiming/netflow/handler/tcp"
 	"github.com/wzshiming/netflow/handler/udp"
 	"github.com/wzshiming/netflow/sniff"
-	"github.com/wzshiming/sni/quicsni/quicid"
 	"github.com/wzshiming/tproxy/bypass"
 	"github.com/wzshiming/tproxy/internal/capture"
 	"github.com/wzshiming/tproxy/internal/mark"
@@ -130,8 +129,8 @@ type familyCapture struct {
 	matcher atomic.Pointer[rule.Matcher]
 	// direct serves the flows the rules let through that the backends captured all the same, for the rules that sniff, see rule.Kernel: it relays them to their target with the sockets of package bypass.
 	direct netflow.Handler
-	// quicIDs are the connection IDs of the QUIC connections the flows of the family were sniffed of, which the sniff.Handler of each of its sockets shares to follow a connection from session to session.
-	quicIDs quicid.Table
+	// handler serves the flows of every socket of the family once it is served, see handlerOf.
+	handler netflow.Handler
 	// stops ends the captures of the sockets that are served, by socket.
 	stops map[io.Closer]func()
 }
@@ -394,7 +393,7 @@ func (f *familyCapture) serveRules(h netflow.Handler, timeout time.Duration) net
 			h.ServeFlow(ctx, flow)
 		}
 	}
-	sniffer := &sniff.Handler{Timeout: timeout, QUICIDs: &f.quicIDs, Handler: netflow.HandlerFunc(func(ctx context.Context, flow netflow.Flow) {
+	sniffer := &sniff.Handler{Timeout: timeout, Handler: netflow.HandlerFunc(func(ctx context.Context, flow netflow.Flow) {
 		s := ctx.Value(sniffingKey{}).(sniffing)
 		s.t.Protocol, s.t.Domain = rule.Protocol(sniff.ProtocolOf(ctx)), netflow.Domain(ctx)
 		if s.t.Protocol == rule.AnyProtocol {
@@ -677,10 +676,18 @@ func (f *familyCapture) prefix() string {
 	return ""
 }
 
+// handlerOf returns the handler of the flows of every socket of f, served by s, see serveRules: one for all of them, whose sniff.Handler follows a QUIC connection from the session of one socket to that of another. The caller holds the lock of the Capture.
+func (f *familyCapture) handlerOf(s *serving) netflow.Handler {
+	if f.handler == nil {
+		f.handler = f.serveRules(s.handler, s.opts.SniffTimeout)
+	}
+	return f.handler
+}
+
 // serveListener starts the capture of the listener of f.
 func (f *familyCapture) serveListener(s *serving) {
 	tcp := &capture.TCP{
-		Handler:             f.serveRules(s.handler, s.opts.SniffTimeout),
+		Handler:             f.handlerOf(s),
 		OriginalDestination: f.rules.OriginalDestination,
 		AnswerTimeout:       s.opts.AnswerTimeout,
 		Logger:              s.opts.Logger,
@@ -692,7 +699,7 @@ func (f *familyCapture) serveListener(s *serving) {
 // servePacket starts the capture of p, a socket of f.
 func (f *familyCapture) servePacket(s *serving, p packetSocket) {
 	udp := &capture.Packet{
-		Handler:      f.serveRules(s.handler, s.opts.SniffTimeout),
+		Handler:      f.handlerOf(s),
 		Flow:         f.rules.PacketFlow,
 		FallbackPort: p.target,
 		MaxSessions:  s.opts.MaxUDPSessions,
