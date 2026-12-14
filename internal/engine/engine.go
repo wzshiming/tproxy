@@ -535,14 +535,28 @@ func (f *familyCapture) stop(socket io.Closer) {
 	socket.Close()
 }
 
-// stopSockets stops every socket of f, see stop.
-func (f *familyCapture) stopSockets() {
-	if f.ln != nil {
-		f.stop(f.ln)
+// stopSockets stops the listener and the sockets of socks, sockets of f, see stop.
+func (f *familyCapture) stopSockets(socks sockets) {
+	if socks.ln != nil {
+		f.stop(socks.ln)
 	}
-	for _, s := range f.packets {
-		f.stop(s.pc)
+	for _, p := range socks.packets {
+		f.stop(p.pc)
 	}
+}
+
+// without returns the listener and the sockets of s that other has not.
+func (s sockets) without(other sockets) sockets {
+	var rest sockets
+	if s.ln != other.ln {
+		rest.ln = s.ln
+	}
+	for _, p := range s.packets {
+		if !slices.ContainsFunc(other.packets, func(q packetSocket) bool { return q.pc == p.pc }) {
+			rest.packets = append(rest.packets, p)
+		}
+	}
+	return rest
 }
 
 // Clean removes the rules left over by a run of the backend that did not shut down cleanly.
@@ -609,7 +623,7 @@ func Serve(ctx context.Context, c *Capture, handler netflow.Handler, opts Option
 	c.serving = &serving{relays: relays, handler: handler, opts: opts}
 	var listeners []string
 	for _, f := range c.families() {
-		f.serve(c.serving)
+		f.serve(c.serving, f.sockets)
 		if f.ln != nil {
 			listeners = append(listeners, f.ln.Addr().String())
 		}
@@ -634,12 +648,12 @@ func Serve(ctx context.Context, c *Capture, handler netflow.Handler, opts Option
 	}
 }
 
-// serve starts the captures of the listener and sockets of f.
-func (f *familyCapture) serve(s *serving) {
-	if f.ln != nil {
+// serve starts the captures of the listener and the sockets of socks, sockets of f.
+func (f *familyCapture) serve(s *serving, socks sockets) {
+	if socks.ln != nil {
 		f.serveListener(s)
 	}
-	for _, p := range f.packets {
+	for _, p := range socks.packets {
 		f.servePacket(s, p)
 	}
 }
