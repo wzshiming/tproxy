@@ -148,17 +148,12 @@ func (ch *familyChange) commit(c *Capture) error {
 	switch {
 	case ch.prev == nil:
 		c.byFamily[ch.family] = ch.next
-		if c.serving != nil {
-			ch.next.serve(c.serving)
-			if ch.next.ln != nil {
-				c.serving.opts.logf("the %sTCP traffic is redirected to %s", ch.next.prefix(), ch.next.ln.Addr())
-			}
-		}
+		ch.next.serveAdded(c.serving, ch.next.sockets)
 		return nil
 	case ch.next == nil:
 		c.byFamily[ch.family] = nil
 		err := machine.remove(ch.prev.rules)
-		ch.prev.stopSockets()
+		ch.prev.stopSockets(ch.prev.sockets)
 		return err
 	}
 	f := ch.next
@@ -166,28 +161,18 @@ func (ch *familyChange) commit(c *Capture) error {
 	f.sockets = ch.sockets
 	f.installed = ch.rules
 	f.setMatcher(ch.cfg.Rules)
-	if prev.ln != nil && prev.ln != f.ln {
-		f.stop(prev.ln)
-	}
-	for _, p := range prev.packets {
-		if !slices.ContainsFunc(f.packets, func(q packetSocket) bool { return q.pc == p.pc }) {
-			f.stop(p.pc)
-		}
-	}
-	if c.serving == nil {
-		return nil
-	}
-	for _, socket := range ch.opened {
-		if socket == f.ln {
-			f.serveListener(c.serving)
-			c.serving.opts.logf("the %sTCP traffic is redirected to %s", f.prefix(), f.ln.Addr())
-			continue
-		}
-		for _, p := range f.packets {
-			if p.pc == socket {
-				f.servePacket(c.serving, p)
-			}
-		}
-	}
+	f.stopSockets(prev.without(f.sockets))
+	f.serveAdded(c.serving, f.sockets.without(prev))
 	return nil
+}
+
+// serveAdded serves added, the sockets an Update opened for f, once c is served: s is nil until then, and Serve serves them.
+func (f *familyCapture) serveAdded(s *serving, added sockets) {
+	if s == nil {
+		return
+	}
+	f.serve(s, added)
+	if added.ln != nil {
+		s.opts.logf("the %sTCP traffic is redirected to %s", f.prefix(), added.ln.Addr())
+	}
 }
