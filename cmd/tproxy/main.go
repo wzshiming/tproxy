@@ -27,50 +27,11 @@ import (
 	"github.com/wzshiming/tproxy/elevated"
 )
 
-// ruleList is the flag of the rules, which are their defaults until a flag sets them.
+// newRuleList returns the flag of the rules, which are defaults until a flag sets them.
 // Each value is a rule in the form of tproxy.ParseRule, or "default" for the defaults; an empty value adds nothing, so that a list given only empty values is empty.
 // A value is one rule: the ports of a rule are separated by commas already.
-type ruleList struct {
-	defaults []tproxy.Rule
-	rules    []tproxy.Rule
-	set      bool
-}
-
-func (l *ruleList) String() string {
-	if l == nil {
-		return ""
-	}
-	rules := l.get()
-	s := make([]string, len(rules))
-	for i, r := range rules {
-		s[i] = r.String()
-	}
-	return strings.Join(s, " ")
-}
-
-// Set adds the rule of v after those of the flags before it, replacing the defaults.
-func (l *ruleList) Set(v string) error {
-	switch v = strings.TrimSpace(v); v {
-	case "":
-	case "default":
-		l.rules = append(l.rules, l.defaults...)
-	default:
-		r, err := tproxy.ParseRule(v)
-		if err != nil {
-			return err
-		}
-		l.rules = append(l.rules, r)
-	}
-	l.set = true
-	return nil
-}
-
-// get returns the rules the flags gave, else the defaults.
-func (l *ruleList) get() []tproxy.Rule {
-	if !l.set {
-		return slices.Clone(l.defaults)
-	}
-	return slices.Clone(l.rules)
+func newRuleList(defaults []tproxy.Rule) *flags.List[tproxy.Rule] {
+	return &flags.List[tproxy.Rule]{Defaults: defaults, Parse: tproxy.ParseRule}
 }
 
 // settings are what the flags set.
@@ -128,7 +89,7 @@ func main() {
 func parseFlags(args []string) settings {
 	s := settings{tproxy: tproxy.DefaultConfig()}
 	cfg := &s.tproxy
-	rules := &ruleList{defaults: cfg.Rules}
+	rules := newRuleList(cfg.Rules)
 	flag.StringVar(&cfg.Backend, "backend", "", fmt.Sprintf("redirect backend that captures the traffic, one of %s (default %q)", strings.Join(tproxy.Backends(), ", "), tproxy.DefaultBackend))
 	flag.StringVar(&cfg.Listen, "listen", "", fmt.Sprintf("address the captured traffic is redirected to (default %s)", tproxy.ListenAddr))
 	flag.Var(rules, "rule", "a rule of what is captured, repeatable: [NAME=][capture:|pass:|reject:][tcp|udp|PROTOCOL|tcp:unknown|udp:unknown][->DESTINATIONS][<-SOURCES], NAME of a capture rule made of lower-case letters, digits, - and _ starting with a letter, none of the words of the rules, which tells a handler of the library the rule that captured a flow, both networks without one, "+
@@ -200,7 +161,7 @@ func parseFlags(args []string) settings {
 		flag.Usage()
 		os.Exit(2)
 	}
-	cfg.Rules = rules.get()
+	cfg.Rules = rules.Values()
 	if err := checkSets(*cfg); err != nil {
 		fmt.Fprintf(stderr, "tproxy: %v\n", err)
 		os.Exit(2)
