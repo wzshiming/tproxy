@@ -13,7 +13,7 @@ import (
 	"github.com/wzshiming/netflow/netset"
 	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
-	"github.com/wzshiming/tproxy/internal/reserved"
+	"github.com/wzshiming/netflow/rule"
 )
 
 // testRules returns the rules that redirect the TCP traffic to tcp, the UDP traffic to udp and the DNS queries, whatever server they are sent to, to dns, a port of 0 redirecting nothing, and that let the UDP traffic to the ports of passed through, in the order the backends get them.
@@ -41,7 +41,7 @@ func testRules(tcp, udp, dns int, passed ...int) spec.Rules {
 // bypassed returns rules with the rules that let the traffic of both networks to the addresses of the machine and to the reserved networks of the family of f through, after the rule of the DNS queries and before the others.
 func bypassed(f *family, rules spec.Rules) spec.Rules {
 	var dsts []netip.Prefix
-	for _, p := range reserved.Prefixes() {
+	for _, p := range rule.ReservedPrefixes() {
 		if p.Addr().Is4() == (f == ipv4) {
 			dsts = append(dsts, p)
 		}

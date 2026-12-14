@@ -12,7 +12,7 @@ import (
 
 	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect"
-	"github.com/wzshiming/tproxy/internal/rule"
+	"github.com/wzshiming/netflow/rule"
 )
 
 // TestUpdate checks that Update changes the rules of a Capture that is served: the sockets that stay keep their ports and their flows, the new ones are served at once, those no rule needs are closed without stopping Serve, and the TCP connections of a listener that is closed go on.

@@ -23,7 +23,7 @@ import (
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/bypass"
 	"github.com/wzshiming/tproxy/elevated"
-	"github.com/wzshiming/tproxy/internal/rule"
+	"github.com/wzshiming/netflow/rule"
 )
 
 // ruleList is the flag of the rules, which are their defaults until a flag sets them.

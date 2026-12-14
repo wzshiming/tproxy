@@ -26,7 +26,7 @@ import (
 	"github.com/wzshiming/netflow/netset"
 	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect"
-	"github.com/wzshiming/tproxy/internal/rule"
+	"github.com/wzshiming/netflow/rule"
 )
 
 // The tests of this file run the calls of the proxy on rules that are not real, on every platform and without privileges. Nothing is redirected, the clients of the tests send straight to the sockets of the relays, and the rules tell the relays a destination of their own. What the packet filter of the system does with real rules is checked by the end to end tests.
@@ -937,7 +937,7 @@ func TestRuleName(t *testing.T) {
 	t.Cleanup(func() { isLocal = old })
 
 	f := &familyCapture{family: redirect.IPv4}
-	f.setMatcher(rule.Of(mustParse(t, "mdns-dns=udp->53<-172.16.0.0/12:5353", "vpn-dns=udp->198.51.100.0/24:53", "dns=udp->53", "pass->10.0.0.0/8", "self=tcp->@local:8080", "office=tcp->192.0.2.0/24", "wifi=tcp<-172.16.0.0/12", "game=tcp<-6000..6999", "tcp"), redirect.IPv4))
+	f.setMatcher(rule.Of(mustParse(t, "mdns-dns=udp->53<-172.16.0.0/12:5353", "vpn-dns=udp->198.51.100.0/24:53", "dns=udp->53", "pass->10.0.0.0/8", "self=tcp->@local:8080", "office=tcp->192.0.2.0/24", "wifi=tcp<-172.16.0.0/12", "game=tcp<-6000..6999", "tcp"), false))
 	for _, test := range []struct {
 		network, target, want string
 		client                string
@@ -987,7 +987,7 @@ func (f rejectFlow) Reject() { *f.rejected = true }
 func TestServeRulesReject(t *testing.T) {
 	rules := mustParse(t, "reject:udp->443", "reject:udp->192.0.2.0/24:53", "udp->53", "reject:tcp->198.51.100.0/24", "reject:udp->853", "tcp")
 	f := &familyCapture{family: redirect.IPv4}
-	f.setMatcher(rule.Of(rules, redirect.IPv4))
+	f.setMatcher(rule.Of(rules, false))
 	for _, test := range []struct {
 		network, target string
 		rejected        bool
@@ -1010,7 +1010,7 @@ func TestServeRulesReject(t *testing.T) {
 		}
 	}
 
-	f.setMatcher(rule.Of(rules[2:3], redirect.IPv4))
+	f.setMatcher(rule.Of(rules[2:3], false))
 	if f.matcher.Load() != nil {
 		t.Error("the rules without a name and without a reject rule are kept for the flows")
 	}
@@ -1030,7 +1030,7 @@ func TestServeRulesSniff(t *testing.T) {
 		})
 	}
 	f := &familyCapture{family: redirect.IPv4, direct: handler("direct")}
-	f.setMatcher(rule.Of(rules, redirect.IPv4))
+	f.setMatcher(rule.Of(rules, false))
 	h := f.serveRules(handler("handler"), 200*time.Millisecond)
 
 	hello := func(name string) func(net.Conn) {
@@ -1078,7 +1078,7 @@ func TestServeRulesSniff(t *testing.T) {
 	}
 
 	// A flow whose rule needs no sniffing is handed over as it is.
-	f.setMatcher(rule.Of(rules[:3], redirect.IPv4))
+	f.setMatcher(rule.Of(rules[:3], false))
 	flow := flowtest.NewFlow("tcp", netip.MustParseAddrPort("1.2.3.4:443"), netip.MustParseAddrPort("192.168.1.5:40000"), nil)
 	direct := netflow.HandlerFunc(func(_ context.Context, f netflow.Flow) { got <- served{by: "handler"}; f.Reject() })
 	f.serveRules(direct, 0).ServeFlow(t.Context(), targetFlow{Flow: flow, network: "udp", target: netip.MustParseAddrPort("1.2.3.4:443")})
@@ -1108,7 +1108,7 @@ func TestRuleNameSource(t *testing.T) {
 		netip.MustParseAddrPort("1.2.3.4:443"): netip.MustParseAddrPort("192.168.1.5:50000"),
 		netip.MustParseAddrPort("1.2.3.5:443"): netip.MustParseAddrPort("10.0.0.5:50000"),
 	}}}
-	f.setMatcher(rule.Of([]rule.Rule{r}, redirect.IPv4))
+	f.setMatcher(rule.Of([]rule.Rule{r}, false))
 	for _, test := range []struct{ target, want string }{
 		{"1.2.3.4:443", "lan"},
 		{"1.2.3.5:443", ""},

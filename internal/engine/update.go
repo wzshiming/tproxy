@@ -9,7 +9,7 @@ import (
 	"slices"
 
 	"github.com/wzshiming/tproxy/internal/redirect"
-	"github.com/wzshiming/tproxy/internal/rule"
+	"github.com/wzshiming/netflow/rule"
 )
 
 // Update replaces the rules of c with the Rules of cfg and the Sets they name, while c is served or before. The Backend, the Listen and the Mark of cfg are those c was opened with, they cannot change.
