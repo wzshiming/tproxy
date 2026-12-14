@@ -874,8 +874,10 @@ func TestOpenRules(t *testing.T) {
 		{Network: rule.UDP, Ports: single(5353), Action: rule.Pass},
 		{Network: rule.UDP, Ports: []rule.PortRange{{First: 8000, Last: 8999}}},
 		{Network: rule.UDP, Ports: single(53)},
-		// The backends capture the traffic of a reject rule as they do that of a capture rule, the capture rejects it.
+		// The backends reject the traffic of a reject rule that sniffs nothing themselves: it needs no socket.
 		{Network: rule.UDP, Ports: single(443), Action: rule.Reject},
+		// That of a reject rule that sniffs is redirected, for the capture to reject it once it knows its protocol.
+		{Network: rule.UDP, Protocol: rule.QUIC, Ports: single(9443), Action: rule.Reject},
 	}}
 	c, err := open(context.Background(), cfg)
 	if err != nil {
@@ -890,7 +892,7 @@ func TestOpenRules(t *testing.T) {
 	for _, s := range f.packets {
 		targets = append(targets, s.target)
 	}
-	if want := []uint16{0, 53, 443}; !slices.Equal(targets, want) {
+	if want := []uint16{0, 53, 9443}; !slices.Equal(targets, want) {
 		t.Fatalf("the sockets are for the ports %v, want %v", targets, want)
 	}
 	port := func(i int) int { return portOf(f.packets[i].pc.LocalAddr()) }
@@ -899,7 +901,8 @@ func TestOpenRules(t *testing.T) {
 		{Network: redirect.UDP, Ports: single(5353)},
 		{Network: redirect.UDP, Ports: []redirect.PortRange{{First: 8000, Last: 8999}}, To: port(0)},
 		{Network: redirect.UDP, Ports: single(53), To: port(1)},
-		{Network: redirect.UDP, Ports: single(443), To: port(2)},
+		{Network: redirect.UDP, Ports: single(443), Reject: true},
+		{Network: redirect.UDP, Ports: single(9443), To: port(2)},
 	}
 	if got := f.installed; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("the rules of the backend are %v, want %v", got, want)
@@ -975,7 +978,8 @@ func (f rejectFlow) Reject() { *f.rejected = true }
 
 // TestServeRulesReject checks that the flows of a reject rule are rejected and never reach the handler, that the others do, and that a flow whose target the backend could not tell is rejected only when no capture rule of its port may have taken it, see rule.Matcher.OfPort.
 func TestServeRulesReject(t *testing.T) {
-	rules := mustParse(t, "reject:udp->443", "reject:udp->192.0.2.0/24:53", "udp->53", "reject:tcp->198.51.100.0/24", "reject:udp->853", "tcp")
+	// The backends reject what these rules reject themselves; the capture matches them all the same once one has a name, for a flow the backend let through to it, as one it could not tell the target of.
+	rules := mustParse(t, "reject:udp->443", "reject:udp->192.0.2.0/24:53", "dns=udp->53", "reject:tcp->198.51.100.0/24", "reject:udp->853", "tcp")
 	f := &familyCapture{family: redirect.IPv4}
 	f.setMatcher(rule.Of(rules, false))
 	for _, test := range []struct {
@@ -1000,9 +1004,9 @@ func TestServeRulesReject(t *testing.T) {
 		}
 	}
 
-	f.setMatcher(rule.Of(rules[2:3], false))
+	f.setMatcher(rule.Of(mustParse(t, "reject:udp->443", "udp->53", "tcp"), false))
 	if f.matcher.Load() != nil {
-		t.Error("the rules without a name and without a reject rule are kept for the flows")
+		t.Error("the rules without a name and without a rule that sniffs are kept for the flows, which the backends decide alone")
 	}
 }
 
@@ -1154,4 +1158,25 @@ func mustParse(t *testing.T, texts ...string) []rule.Rule {
 		rules[i] = r
 	}
 	return rules
+}
+
+// TestOpenRejectOnly checks that rules that only reject what the backend can match open no socket, and have the backend reject that traffic.
+func TestOpenRejectOnly(t *testing.T) {
+	useFakeMachine(t)
+	c, err := open(context.Background(), Config{Rules: mustParse(t, "reject:udp->443")})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer c.Close()
+	f := c.byFamily[redirect.IPv4]
+	if f == nil {
+		t.Fatal("no rules were installed for rules that reject the IPv4 traffic")
+	}
+	if f.ln != nil || len(f.packets) != 0 {
+		t.Fatalf("rules that only reject opened a listener %v and %d sockets", f.ln, len(f.packets))
+	}
+	want := redirect.Rules{{Network: redirect.UDP, Ports: []redirect.PortRange{{First: 443, Last: 443}}, Reject: true}}
+	if got := f.installed; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("the rules of the backend are %v, want %v", got, want)
+	}
 }

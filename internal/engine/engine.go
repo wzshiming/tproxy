@@ -51,16 +51,21 @@ func (cfg Config) resolved() (Config, error) {
 	return cfg, nil
 }
 
-// captures reports whether a rule of cfg captures the traffic of network.
+// captures reports whether a rule of cfg captures or rejects the traffic of network: the backend installs rules for it.
 func (cfg Config) captures(network rule.Network) bool {
 	return rule.Captures(cfg.Rules, network)
 }
 
-// packetTargets returns the destination ports the UDP sockets of cfg are opened for, one socket for each: the port of the rules that capture the datagrams to a single port, whose destination is known by that port where the backend cannot tell it, and 0 for the other rules, which come first.
+// redirects reports whether a rule of the backend redirects the traffic of network to the capture, see rule.Kernel: the capture opens a socket for it. The traffic of the other rules that capture or reject is rejected by the backend itself.
+func (cfg Config) redirects(network rule.Network) bool {
+	return slices.ContainsFunc(rule.Kernel(cfg.Rules), func(r rule.Rule) bool { return r.Action == rule.Capture && r.Network.Matches(network) })
+}
+
+// packetTargets returns the destination ports the UDP sockets of cfg are opened for, one socket for each: the port of the rules of the backend that redirect the datagrams to a single port, see rule.Kernel, whose destination is known by that port where the backend cannot tell it, and 0 for the other rules, which come first.
 func (cfg Config) packetTargets() []uint16 {
 	var targets []uint16
-	for _, r := range cfg.Rules {
-		if !r.Network.Matches(rule.UDP) || !r.Action.Captures() {
+	for _, r := range rule.Kernel(cfg.Rules) {
+		if !r.Network.Matches(rule.UDP) || r.Action != rule.Capture {
 			continue
 		}
 		target := r.Single()
@@ -124,7 +129,7 @@ type familyCapture struct {
 	rules redirect.Redirector
 	// installed are the rules rules redirect with.
 	installed redirect.Rules
-	// matcher matches the rules of the family, see Config.of, when one of them has a name the flows carry, rejects traffic or sniffs; nil otherwise, see setMatcher. An Update changes them while the flows are served.
+	// matcher matches the rules of the family, see Config.of, when one of them has a name the flows carry or sniffs; nil otherwise, see setMatcher. An Update changes them while the flows are served.
 	matcher atomic.Pointer[rule.Matcher]
 	// isLocal reports whether an address is one of the machine, for the rules of @local; nil takes those of its interfaces, see rule.Handler.IsLocal. A test puts a fake in its place.
 	isLocal func(netip.Addr) bool
@@ -214,7 +219,7 @@ func (s sockets) redirectRules(cfg Config, family redirect.Family) redirect.Rule
 		for _, network := range r.Network.Networks() {
 			to := 0
 			switch {
-			case r.Action == rule.Pass:
+			case r.Action != rule.Capture:
 			case network == rule.TCP:
 				to = portOf(s.ln.Addr())
 			case network == rule.UDP:
@@ -225,7 +230,7 @@ func (s sockets) redirectRules(cfg Config, family redirect.Family) redirect.Rule
 					}
 				}
 			}
-			rules = append(rules, redirect.Rule{Network: string(network), Ports: r.Ports, Destinations: r.Destinations, Local: r.Local, SourcePorts: r.SourcePorts, Sources: r.Sources, To: to})
+			rules = append(rules, redirect.Rule{Network: string(network), Ports: r.Ports, Destinations: r.Destinations, Local: r.Local, SourcePorts: r.SourcePorts, Sources: r.Sources, To: to, Reject: r.Action == rule.Reject})
 		}
 	}
 	return rules
@@ -240,7 +245,7 @@ func openSockets(ctx context.Context, cfg Config, family redirect.Family, reuse 
 		suffix = "6"
 	}
 	listen := familyAddr(family, cfg.listenAddr())
-	if cfg.captures(rule.TCP) {
+	if cfg.redirects(rule.TCP) {
 		s.ln = reuse.ln
 		if s.ln == nil {
 			if s.ln, err = lc.Listen(ctx, "tcp"+suffix, listen); err != nil {
@@ -332,9 +337,9 @@ func (c *Capture) families() []*familyCapture {
 	return families
 }
 
-// setMatcher keeps the rules of f for the flows it serves when one of them has a name, rejects traffic or sniffs, see serveRules.
+// setMatcher keeps the rules of f for the flows it serves when one of them has a name or sniffs, see serveRules. The backend decides the rest as the rules do, see rule.Kernel: it rejects the traffic of the reject rules that sniff nothing itself, which never reaches the capture.
 func (f *familyCapture) setMatcher(rules []rule.Rule) {
-	if slices.ContainsFunc(rules, func(r rule.Rule) bool { return r.Name != "" || r.Action == rule.Reject || r.Sniffs() }) {
+	if slices.ContainsFunc(rules, func(r rule.Rule) bool { return r.Name != "" || r.Sniffs() }) {
 		f.matcher.Store(rule.NewMatcher(rules, nil))
 	} else {
 		f.matcher.Store(nil)

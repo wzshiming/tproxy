@@ -134,6 +134,9 @@ func (s *divertSession) handlePacket(packet []byte, addr *windivert.Address, now
 	switch s.rewriteTransport(proto, src, dst, header, addr, now) {
 	case actionDrop:
 		return false
+	case actionRefuse:
+		// More than the ports changed, the checksums are computed from scratch.
+		return windivert.HelperCalcChecksums(packet, addr, 0) == nil
 	case actionReflect:
 		// The checksum of a TCP or UDP header may be left to the network adapter, the address tells whether it was computed. Only one that was can be adjusted for the new ports.
 		valid := addr.TCPChecksum()
@@ -165,6 +168,8 @@ const (
 	actionReflect
 	// actionDrop throws the packet away.
 	actionDrop
+	// actionRefuse injects the packet, which was rewritten into the reset that refuses the connection it opens, into the inbound path.
+	actionRefuse
 )
 
 // rewrite decides what happens to a captured packet. A packet of a flow a client of this machine opened is reflected: its addresses are swapped and one of its ports is replaced, so it arrives at the proxy, or back at the client, with the addresses both ends expect. Everything else the filter let through is left the way it is, see flowTable.
@@ -193,7 +198,7 @@ func (s *divertSession) rewriteTransport(proto uint8, src, dst, header []byte, a
 	if !addr.Outbound() {
 		// The filter only lets the datagrams in that another machine sent, to tell what this machine answers apart from what its clients start. Only those whose answer the rules redirect matter, the filter may take more when it could not test the addresses.
 		// The answer would go from where the datagram was sent to where it came from.
-		if proto == syscall.IPPROTO_UDP && s.rules.decide(spec.UDP, addrOf(dst), dstPort, addrOf(src), srcPort) != 0 {
+		if proto == syscall.IPPROTO_UDP && s.rules.redirects(spec.UDP, addrOf(dst), dstPort, addrOf(src), srcPort) {
 			redirected.receive(src, srcPort, dstPort, now)
 		}
 		return actionPass
@@ -216,7 +221,10 @@ func (s *divertSession) rewriteTransport(proto uint8, src, dst, header []byte, a
 		return s.rewriteKept(proto, src, dst, header, srcPort, dstPort, flags, addr, now)
 	}
 
-	localPort := s.localPort(proto, src, srcPort, dst, dstPort)
+	localPort, reject := s.localPort(proto, src, srcPort, dst, dstPort)
+	if reject {
+		return refuse(proto, src, dst, header, flags, addr)
+	}
 	if localPort == 0 {
 		return actionPass
 	}
@@ -252,7 +260,7 @@ func (s *divertSession) rewriteKept(proto uint8, src, dst, header []byte, srcPor
 	if network == "" {
 		return actionPass
 	}
-	if latest := s.latest.Load(); latest != nil && latest.decide(network, addrOf(src), srcPort, addrOf(dst), dstPort) != 0 {
+	if latest := s.latest.Load(); latest != nil && latest.redirects(network, addrOf(src), srcPort, addrOf(dst), dstPort) {
 		return actionPass
 	}
 	seen, relay, ok := redirected.forwardKept(proto, dst, srcPort, dstPort, flags, now)
@@ -279,13 +287,37 @@ func (s *divertSession) isAnswer(proto uint8, srcPort uint16) bool {
 	return network != "" && s.rules.rules.Relays(network, srcPort)
 }
 
-// localPort is the relay a packet of a client from src and srcPort to dst and dstPort has to be reflected to, 0 when the rules let it through.
-func (s *divertSession) localPort(proto uint8, src []byte, srcPort uint16, dst []byte, dstPort uint16) uint16 {
+// localPort is the relay a packet of a client from src and srcPort to dst and dstPort has to be reflected to, 0 when the rules let it through or reject it, which reject reports.
+func (s *divertSession) localPort(proto uint8, src []byte, srcPort uint16, dst []byte, dstPort uint16) (port uint16, reject bool) {
 	network := networkOf(proto)
 	if network == "" {
-		return 0
+		return 0, false
 	}
-	return uint16(s.rules.decide(network, addrOf(src), srcPort, addrOf(dst), dstPort))
+	to, reject := s.rules.decide(network, addrOf(src), srcPort, addrOf(dst), dstPort)
+	return uint16(to), reject
+}
+
+// refuse rewrites the packet of a client the rules reject. The packet that opens a TCP connection becomes the reset of its destination, reflected back to the client, which is told at once that the connection is refused; the rest of a connection is let through, like the other backends do, since only the opening packet decides. A datagram is thrown away: WinDivert has no answer of ICMP to send back in its place.
+func refuse(proto uint8, src, dst, header []byte, flags uint8, addr *windivert.Address) action {
+	if proto != syscall.IPPROTO_TCP {
+		return actionDrop
+	}
+	if flags&(tcpSYN|tcpACK) != tcpSYN {
+		return actionPass
+	}
+	seq := binary.BigEndian.Uint32(header[4:8])
+	var ports [4]byte
+	copy(ports[:], header[:4])
+	copy(header[0:2], ports[2:4])
+	copy(header[2:4], ports[0:2])
+	// A reset in answer to a SYN acknowledges it and has no sequence number of its own, RFC 9293 3.10.7.1.
+	binary.BigEndian.PutUint32(header[4:8], 0)
+	binary.BigEndian.PutUint32(header[8:12], seq+1)
+	header[13] = tcpRST | tcpACK
+	binary.BigEndian.PutUint16(header[14:16], 0)
+	binary.BigEndian.PutUint16(header[18:20], 0)
+	reflect(src, dst, addr)
+	return actionRefuse
 }
 
 // networkOf returns the network of the rules of a protocol, empty for one no rule matches.

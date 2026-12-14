@@ -851,7 +851,7 @@ func TestE2ECaptureDestination(t *testing.T) {
 	expectNoDestination(t, fwd.destinations, 0)
 }
 
-// TestE2EReject refuses the connections to a port of the test destination and captures the others: a rejected connection is reset without reaching the handler.
+// TestE2EReject refuses the connections to a port of the test destination and captures the others: the rule that rejects tells the traffic by nothing the client sends, the system refuses its connections, which never reach the capture.
 func TestE2EReject(t *testing.T) {
 	requirePrivileges(t)
 
@@ -867,17 +867,13 @@ func TestE2EReject(t *testing.T) {
 	roundTrip(t, conn, []byte("hello-reject"))
 	expectDestination(t, fwd.destinations, testDestinationAddr)
 
-	// The capture establishes the connection before it rejects it, the reset ends it at once.
 	rejected, err := net.DialTimeout("tcp", testDestinationHalfClose, 2*time.Second)
 	if err == nil {
-		defer rejected.Close()
-		rejected.SetReadDeadline(time.Now().Add(5 * time.Second))
-		if _, err = rejected.Read(make([]byte, 1)); err == nil {
-			t.Fatal("the rejected connection was answered")
-		}
+		rejected.Close()
+		t.Fatal("the rejected connection was established")
 	}
-	if errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("the rejected connection was left open: %v", err)
+	if !isRefused(err) {
+		t.Fatalf("the rejected connection was not refused: %v", err)
 	}
 	expectNoDestination(t, fwd.destinations, 300*time.Millisecond)
 }

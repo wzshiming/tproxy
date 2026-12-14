@@ -74,8 +74,8 @@ func newRuleSet(rules spec.Rules) ruleSet {
 	return set
 }
 
-// decide returns the local port the traffic of network from srcPort of src to port of dst is redirected to, 0 when it is let through, like spec.Rules.Decide does for the traffic WinDivert sees.
-func (s ruleSet) decide(network string, src netip.Addr, srcPort uint16, dst netip.Addr, port uint16) int {
+// decide returns the local port the traffic of network from srcPort of src to port of dst is redirected to, 0 when it is let through or rejected, which reject reports, like spec.Rules.Decide does for the traffic WinDivert sees.
+func (s ruleSet) decide(network string, src netip.Addr, srcPort uint16, dst netip.Addr, port uint16) (to int, reject bool) {
 	for i, r := range s.rules {
 		if r.Network != network || len(r.Ports) != 0 && !s.ports[i].Contains(port) || len(r.SourcePorts) != 0 && !s.srcPorts[i].Contains(srcPort) {
 			continue
@@ -84,10 +84,16 @@ func (s ruleSet) decide(network string, src netip.Addr, srcPort uint16, dst neti
 			continue
 		}
 		if r.AnyDestination() || s.sets[i].Contains(dst) {
-			return r.To
+			return r.To, r.Reject
 		}
 	}
-	return 0
+	return 0, false
+}
+
+// redirects reports whether s redirects the traffic of network from srcPort of src to port of dst.
+func (s ruleSet) redirects(network string, src netip.Addr, srcPort uint16, dst netip.Addr, port uint16) bool {
+	to, _ := s.decide(network, src, srcPort, dst, port)
+	return to != 0
 }
 
 // addresses reports whether a rule of s matches the traffic by its addresses, its destinations or its sources, which the filter may have to leave out, see Redirector.open.
@@ -108,7 +114,7 @@ func (w *Redirector) filter(rules ruleSet, withDsts bool) string {
 	}
 	var outbound []string
 	for _, network := range spec.Networks {
-		if !rules.rules.Redirects(network) {
+		if !rules.rules.Decides(network) {
 			continue
 		}
 		// The answers of the relays, they are reflected again so the client sees them coming from the address it asked for.
@@ -145,7 +151,7 @@ func clause(tests ...string) string {
 	return "(" + strings.Join(kept, " and ") + ")"
 }
 
-// redirectedExpr is the test that holds for the traffic of network that rules, evaluated in order, redirect: the traffic of a rule that redirects and of no rule that lets it through before it. fields are those of a packet the rules decide by, see Redirector.filter for withDsts.
+// redirectedExpr is the test that holds for the traffic of network that rules, evaluated in order, redirect or reject: the traffic of a rule that redirects or rejects and of no rule that lets it through before it. fields are those of a packet the rules decide by, see Redirector.filter for withDsts.
 func redirectedExpr(network string, rules ruleSet, fields packetFields, withDsts bool) string {
 	var alternatives, passed []string
 	for i, r := range rules.rules {
@@ -157,7 +163,7 @@ func redirectedExpr(network string, rules ruleSet, fields packetFields, withDsts
 			// The rule matches nothing WinDivert sees.
 			continue
 		}
-		if r.To == 0 {
+		if r.To == 0 && !r.Reject {
 			if dsts == nil && srcs == nil && len(r.Ports) == 0 && len(r.SourcePorts) == 0 {
 				// Nothing after it is redirected.
 				break

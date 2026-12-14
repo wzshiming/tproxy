@@ -205,13 +205,36 @@ func (s ruleset) filterRules(buf *strings.Builder) {
 	f := s.f
 	// The traffic of the proxy has to leave the machine directly or it would be redirected to the proxy again.
 	fmt.Fprintf(buf, "pass out quick on ! $lo %s proto { tcp, udp } %s\n", f.af, f.proxy(s.m))
-	// passed are the rules of lo0 that let the datagrams of the rules of sources through, they come after every rule that redirects, see translatedFrom.
+	// passed are the rules of lo0 that let the datagrams of the rules of sources through or reject them, they come after every rule that redirects, see translatedFrom.
 	var passed []string
+	// lastTCPReject is the last rule that rejects TCP, -1 when none does. The TCP traffic to the addresses of the machine leaves through lo0 alone, and pf lets it through there unless a rule blocks it: the TCP rules before it let what they match through lo0 again, the rule that rejects would decide otherwise, with no state, which is what pf does with it when nothing matches.
+	lastTCPReject := -1
+	for i, r := range s.rules {
+		if r.Reject && r.Network == spec.TCP {
+			lastTCPReject = i
+		}
+	}
 	for i, r := range s.rules {
 		ports := portList(r)
 		src := s.srcs[i]
 		for _, dst := range s.dsts[i] {
+			if r.Network == spec.TCP && !r.Reject && i < lastTCPReject {
+				fmt.Fprintf(buf, "pass out quick on $lo %s proto tcp from %s to %s port %s no state\n", f.af, src, dst, ports)
+			}
 			switch {
+			case r.Reject:
+				// The traffic the rule rejects is blocked wherever it leaves through, and its sender told at once: with a reset for TCP, with a port unreachable message of ICMP for UDP. Only the packet that opens a TCP connection is, like the rules that redirect. A datagram the rule rejects keeps its source on lo0, the rule of lo0 comes after every rule that redirects with the rules that let them through, see translatedFrom.
+				flags := ""
+				if r.Network == spec.TCP {
+					flags = " flags S/SA"
+				}
+				fmt.Fprintf(buf, "block return out quick on ! $lo %s proto %s from %s to %s port %s%s\n", f.af, r.Network, src, dst, ports, flags)
+				rule := fmt.Sprintf("block return out quick on $lo %s proto %s from %s to %s port %s%s\n", f.af, r.Network, src, dst, ports, flags)
+				if s.translated(i) {
+					passed = append(passed, rule)
+				} else {
+					buf.WriteString(rule)
+				}
 			case r.To == 0:
 				fmt.Fprintf(buf, "pass out quick on ! $lo %s proto %s from %s to %s port %s\n", f.af, r.Network, src, dst, ports)
 				if r.Network == spec.UDP {

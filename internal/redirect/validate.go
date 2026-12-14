@@ -11,7 +11,7 @@ import (
 
 // checkRedirect validates the arguments of Redirector.Redirect, they end up in firewall rules so they must never be taken on trust.
 func checkRedirect(family spec.Family, rules spec.Rules) error {
-	redirects := false
+	decides := false
 	for _, r := range rules {
 		if err := checkPrefixes(family, "destination", r.Destinations); err != nil {
 			return err
@@ -30,10 +30,13 @@ func checkRedirect(family spec.Family, rules spec.Rules) error {
 		if r.To < 0 || r.To > 65535 {
 			return fmt.Errorf("invalid %s port %d", r.Network, r.To)
 		}
-		redirects = redirects || r.To != 0
+		if r.Reject && r.To != 0 {
+			return fmt.Errorf("a %s rule that rejects the traffic redirects it to port %d", r.Network, r.To)
+		}
+		decides = decides || r.To != 0 || r.Reject
 	}
-	if !redirects {
-		return errors.New("there is no port to redirect the traffic to")
+	if !decides {
+		return errors.New("no rule redirects or rejects the traffic")
 	}
 	return nil
 }

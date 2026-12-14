@@ -14,7 +14,7 @@ import (
 
 // Redirector drives nft(8).
 //
-// All the work happens in a table of its own, tproxy_nat of the family, with a single chain hooked into the nat output hook. The table is replaced as a whole in one transaction of nft, the traffic of the machine never meets half of the rules or none, and is deleted as a whole: no rule of the system is ever touched.
+// All the work happens in a table of its own, tproxy_nat of the family, with a chain hooked into the nat output hook, and one hooked into the filter output hook that rejects what the rules reject when they reject anything. The table is replaced as a whole in one transaction of nft, the traffic of the machine never meets half of the rules or none, and is deleted as a whole: no rule of the system is ever touched.
 //
 // The nat hook only sees the packet that opens a flow, the rest of the flow follows what the connection tracking of the kernel remembers of it, as with the iptables backend: what the machine answers to a flow another machine opened never reaches the rules, and neither does a connection that is older than them.
 type Redirector struct {

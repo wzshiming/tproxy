@@ -36,8 +36,10 @@ type Rule struct {
 	SourcePorts []PortRange
 	// Sources are the networks of the family of the Redirector the rule matches the sources of, valid and masked. Without them the rule matches every source.
 	Sources []netip.Prefix
-	// To is the local port the traffic the rule matches is redirected to, 0 lets it reach its destination.
+	// To is the local port the traffic the rule matches is redirected to, 0 lets it reach its destination, or refuses it with Reject.
 	To int
+	// Reject refuses the traffic the rule matches instead of letting it reach its destination, To is 0 then: the system answers the packet that opens a flow, TCP and UDP alike, as a port no socket listens on.
+	Reject bool
 }
 
 // AnyDestination reports whether the rule matches every destination.
@@ -93,9 +95,12 @@ func (r Rule) Single() uint16 {
 
 func (r Rule) String() string {
 	var b strings.Builder
-	if r.To == 0 {
+	switch {
+	case r.Reject:
+		b.WriteString("reject ")
+	case r.To == 0:
 		b.WriteString("pass ")
-	} else {
+	default:
 		b.WriteString("redirect ")
 	}
 	b.WriteString(r.Network)
@@ -159,6 +164,16 @@ func (rs Rules) Redirects(network string) bool {
 	return slices.ContainsFunc(rs, func(r Rule) bool { return r.Network == network && r.To != 0 })
 }
 
+// Rejects reports whether a rule rejects traffic of network.
+func (rs Rules) Rejects(network string) bool {
+	return slices.ContainsFunc(rs, func(r Rule) bool { return r.Network == network && r.Reject })
+}
+
+// Decides reports whether a rule redirects or rejects traffic of network: the rules of other networks let it all through.
+func (rs Rules) Decides(network string) bool {
+	return rs.Redirects(network) || rs.Rejects(network)
+}
+
 // Ports returns the local ports the rules redirect the traffic of network to, sorted and free of duplicates.
 func (rs Rules) Ports(network string) []int {
 	var ports []int
@@ -171,14 +186,14 @@ func (rs Rules) Ports(network string) []int {
 	return slices.Compact(ports)
 }
 
-// Decide returns the local port the traffic of network from src to dst is redirected to, 0 when it reaches its destination. local tells whether dst is an address of the machine itself.
-func (rs Rules) Decide(network string, src, dst netip.AddrPort, local bool) int {
+// Decide returns the local port the traffic of network from src to dst is redirected to, 0 when it reaches its destination or is rejected, which reject reports. local tells whether dst is an address of the machine itself.
+func (rs Rules) Decide(network string, src, dst netip.AddrPort, local bool) (to int, reject bool) {
 	for _, r := range rs {
 		if r.Matches(network, src, dst, local) {
-			return r.To
+			return r.To, r.Reject
 		}
 	}
-	return 0
+	return 0, false
 }
 
 // Relays reports whether port is a local port the rules redirect the traffic of network to.
@@ -186,11 +201,11 @@ func (rs Rules) Relays(network string, port uint16) bool {
 	return port != 0 && slices.ContainsFunc(rs, func(r Rule) bool { return r.Network == network && r.To == int(port) })
 }
 
-// Trim returns the rules that decide anything, in order: the rules that let traffic through after the last rule of their network that redirects it change nothing, the traffic no rule matches reaches its destination as well.
+// Trim returns the rules that decide anything, in order: the rules that let traffic through after the last rule of their network that redirects or rejects it change nothing, the traffic no rule matches reaches its destination as well.
 func (rs Rules) Trim() Rules {
 	last := map[string]int{}
 	for i, r := range rs {
-		if r.To != 0 {
+		if r.To != 0 || r.Reject {
 			last[r.Network] = i
 		}
 	}

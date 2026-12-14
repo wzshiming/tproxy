@@ -265,7 +265,7 @@ func TestFilterRuleOrder(t *testing.T) {
 		{"192.168.1.1", 444, 1082},
 		{"1.2.3.4", 444, 1081},
 	} {
-		if got := rules.decide(spec.TCP, netip.MustParseAddr("192.0.2.1"), 50000, netip.MustParseAddr(test.dst), test.port); got != test.want {
+		if got, _ := rules.decide(spec.TCP, netip.MustParseAddr("192.0.2.1"), 50000, netip.MustParseAddr(test.dst), test.port); got != test.want {
 			t.Errorf("the traffic to %s port %d goes to %d, want %d", test.dst, test.port, got, test.want)
 		}
 	}
@@ -318,7 +318,7 @@ func TestFilterSources(t *testing.T) {
 		{spec.TCP, "10.1.2.3", 6000, 443, 1080},
 		{spec.TCP, "192.168.1.2", 5000, 443, 1080},
 	} {
-		if got := rules.decide(test.network, netip.MustParseAddr(test.src), test.srcPort, netip.MustParseAddr("1.2.3.4"), test.dstPort); got != test.want {
+		if got, _ := rules.decide(test.network, netip.MustParseAddr(test.src), test.srcPort, netip.MustParseAddr("1.2.3.4"), test.dstPort); got != test.want {
 			t.Errorf("the %s traffic from %s port %d to port %d goes to %d, want %d", test.network, test.src, test.srcPort, test.dstPort, got, test.want)
 		}
 	}
@@ -355,5 +355,39 @@ func TestFilterMark(t *testing.T) {
 	}
 	if strings.Contains(filter, "40000") {
 		t.Errorf("the filter has the default reserved ports:\n%s", filter)
+	}
+}
+
+// TestFilterReject checks that the filter takes the traffic the rules reject, as it takes the traffic they redirect, even of a network no rule redirects, and that decide tells it apart.
+func TestFilterReject(t *testing.T) {
+	w := &Redirector{}
+	rules := newRuleSet(spec.Rules{
+		{Network: spec.TCP, Ports: []spec.PortRange{{First: 22, Last: 22}}},
+		{Network: spec.TCP, Ports: []spec.PortRange{{First: 81, Last: 81}}, Reject: true},
+		{Network: spec.UDP, Ports: []spec.PortRange{{First: 443, Last: 443}}, Reject: true},
+		{Network: spec.TCP, To: 1080},
+	})
+	want := "ip and !loopback and (outbound and ((tcp and tcp.SrcPort == 1080) or " +
+		"(tcp and (tcp.SrcPort < 40000 or tcp.SrcPort > 44999) and ((tcp.DstPort == 81 and tcp.DstPort != 22) or tcp.DstPort != 22)) or " +
+		"(udp and (udp.SrcPort < 40000 or udp.SrcPort > 44999) and udp.DstPort == 443)))"
+	if got := w.filter(rules, true); got != want {
+		t.Errorf("the filter is\n%s\nwant\n%s", got, want)
+	}
+	for _, test := range []struct {
+		network string
+		port    uint16
+		to      int
+		reject  bool
+	}{
+		{spec.TCP, 22, 0, false},
+		{spec.TCP, 81, 0, true},
+		{spec.TCP, 443, 1080, false},
+		{spec.UDP, 443, 0, true},
+		{spec.UDP, 53, 0, false},
+	} {
+		to, reject := rules.decide(test.network, netip.MustParseAddr("192.0.2.1"), 50000, netip.MustParseAddr("1.2.3.4"), test.port)
+		if to != test.to || reject != test.reject {
+			t.Errorf("decide(%s, %d) = %d, %v; want %d, %v", test.network, test.port, to, reject, test.to, test.reject)
+		}
 	}
 }

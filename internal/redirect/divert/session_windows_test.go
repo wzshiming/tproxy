@@ -643,3 +643,35 @@ func TestRewriteDraining(t *testing.T) {
 		tcpPacket(other, testLocal, 50004, 2080, tcpSYN))
 	expectPassed(t, old, tcpPacket(testLocal, other, 50004, 443, tcpACK), true)
 }
+
+// TestRewriteReject checks that the packet that opens a connection the rules reject is turned into the reset of its destination, reflected back to the client, that the rest of such a connection is let through, and that a datagram the rules reject is thrown away.
+func TestRewriteReject(t *testing.T) {
+	defer redirected.reset()
+	session := &divertSession{rules: newRuleSet(spec.Rules{
+		{Network: spec.TCP, Ports: []spec.PortRange{{First: 81, Last: 81}}, Reject: true},
+		{Network: spec.UDP, Ports: []spec.PortRange{{First: 443, Last: 443}}, Reject: true},
+		{Network: spec.TCP, To: 1080},
+	})}
+
+	syn := tcpPacket(testLocal, testRemote, 50000, 81, tcpSYN)
+	binary.BigEndian.PutUint32(syn[24:28], 0x01020304)
+	binary.BigEndian.PutUint16(syn[34:36], 64240)
+	got, outbound := captured(session, syn, true)
+	if got != actionRefuse || outbound {
+		t.Fatalf("rewrite of a SYN the rules reject = %v, outbound %v; want %v, inbound", got, outbound, actionRefuse)
+	}
+	want := tcpPacket(testRemote, testLocal, 81, 50000, tcpRST|tcpACK)
+	binary.BigEndian.PutUint32(want[28:32], 0x01020305)
+	if !bytes.Equal(syn, want) {
+		t.Fatalf("the reset is\n%v\nwant\n%v", syn, want)
+	}
+
+	expectPassed(t, session, tcpPacket(testLocal, testRemote, 50000, 81, tcpACK), true)
+	if got, _ := captured(session, udpPacket(testLocal, testRemote, 50000, 443), true); got != actionDrop {
+		t.Fatalf("rewrite of a datagram the rules reject = %v, want %v", got, actionDrop)
+	}
+	// What no rule rejects is still redirected.
+	expectReflected(t, session,
+		tcpPacket(testLocal, testRemote, 50001, 443, tcpSYN),
+		tcpPacket(testRemote, testLocal, 50001, 1080, tcpSYN))
+}

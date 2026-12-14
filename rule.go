@@ -25,7 +25,7 @@ const (
 	ActionCapture = rule.Capture
 	// ActionPass lets the traffic reach its destination.
 	ActionPass = rule.Pass
-	// ActionReject refuses the traffic: it is captured, and the Capture resets its TCP connections and drops its UDP datagrams instead of handing them to the handler.
+	// ActionReject refuses the traffic. A rule that tells the traffic by nothing the client sends, by no Protocol and no Domains, is left to the backend: the system refuses the TCP connections and the UDP datagrams before they reach the proxy, with an ICMP port unreachable message on Linux, a reset or an ICMP message on macOS, a reset on Windows, which drops the datagrams. Any other rule has the traffic captured, and the Capture resets its TCP connections and drops its UDP datagrams once it tells the traffic matches, instead of handing them to the handler.
 	ActionReject = rule.Reject
 )
 

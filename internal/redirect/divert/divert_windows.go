@@ -138,7 +138,7 @@ func (w *Redirector) checkDraining() {
 	latest := w.latest.Load()
 	redirects := func(proto uint8, src netip.AddrPort, addr netip.Addr, port uint16) bool {
 		network := networkOf(proto)
-		return network != "" && latest.decide(network, src.Addr(), src.Port(), addr, port) != 0
+		return network != "" && latest.redirects(network, src.Addr(), src.Port(), addr, port)
 	}
 	if !redirected.kept(w.ipv6, redirects, time.Now()) {
 		w.stopDraining()

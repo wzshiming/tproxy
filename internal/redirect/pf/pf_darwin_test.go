@@ -593,3 +593,48 @@ func TestAnchorRulesetSources(t *testing.T) {
 		}
 	}
 }
+
+// TestAnchorRulesetReject checks that a rule that rejects is a rule that lets the traffic through to the translation rules, and blocks it with a return among the filter rules, on lo0 as well, where the TCP rules before it let their traffic through again.
+func TestAnchorRulesetReject(t *testing.T) {
+	pf := &Redirector{f: ipv4}
+	rules := spec.Rules{
+		{Network: spec.TCP, Ports: []spec.PortRange{{First: 22, Last: 22}}},
+		{Network: spec.TCP, Ports: []spec.PortRange{{First: 81, Last: 81}}, Reject: true},
+		{Network: spec.UDP, Ports: []spec.PortRange{{First: 443, Last: 443}}, Reject: true},
+		{Network: spec.TCP, To: 1080},
+		{Network: spec.UDP, To: 1081},
+	}
+	ruleset := pf.anchorRuleset(rules)
+	checkRuleset(t, ruleset, "-a", anchorName)
+	order := []string{
+		"no nat on $lo inet proto udp from any to any port 443",
+		"nat on $lo inet proto udp from any to any port 1:65535 -> 127.64.0.0/10 port 45000:65535 random",
+		"no rdr on $lo inet proto tcp from any to any port 22",
+		"no rdr on $lo inet proto tcp from any to any port 81",
+		"no rdr on $lo inet proto udp from any to any port 443",
+		"rdr on $lo inet proto tcp from any to any port 1:65535 -> 127.0.0.1 port 1080",
+		"rdr on $lo inet proto udp from any to any port 1:65535 -> 127.0.0.1 port 1081",
+		"pass out quick on $lo inet proto tcp from any to any port 22 no state",
+		"pass out quick on ! $lo inet proto tcp from any to any port 22",
+		"block return out quick on ! $lo inet proto tcp from any to any port 81 flags S/SA",
+		"block return out quick on $lo inet proto tcp from any to any port 81 flags S/SA",
+		"block return out quick on ! $lo inet proto udp from any to any port 443",
+		"block return out quick on $lo inet proto udp from any to any port 443",
+		"pass out quick on ! $lo route-to $lo inet proto tcp from any to any port 1:65535 flags S/SA keep state",
+		"pass out quick on ! $lo route-to $lo inet proto udp from any to any port 1:65535 no state",
+	}
+	at := -1
+	for _, want := range order {
+		i := strings.Index(ruleset, want+"\n")
+		if i < 0 {
+			t.Fatalf("the ruleset is missing %q:\n%s", want, ruleset)
+		}
+		if i < at {
+			t.Fatalf("%q comes too early:\n%s", want, ruleset)
+		}
+		at = i
+	}
+	if strings.Count(ruleset, "out quick on $lo inet proto tcp") != 2 {
+		t.Errorf("a TCP rule after the last rule that rejects TCP lets its traffic through lo0:\n%s", ruleset)
+	}
+}

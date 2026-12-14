@@ -19,7 +19,19 @@ const (
 	chainName = "output"
 	// natPriority is the priority of the chain, the one the nat OUTPUT chain of iptables has.
 	natPriority = -100
+	// rejectChainName is the chain of the table that rejects what the rules reject, hooked into the filter output hook: a chain of the nat type cannot reject.
+	rejectChainName = "rejects"
+	// filterPriority is the priority of the reject chain, the one the filter OUTPUT chain of iptables has.
+	filterPriority = 0
+	// rejectMark is the bit of the mark of a connection the chain of the rules sets on the flows they reject, the one the iptables backend sets.
+	rejectMark = "0x20000000"
 )
+
+// markReject marks the connection of the packet as one the rules reject and leaves the chain.
+const markReject = "ct mark set ct mark | " + rejectMark + " return"
+
+// rejectRule rejects the packet that opens a connection marked by markReject: with the port unreachable message of ICMP, which tells the sender at once, a reset is lost on the loopback interface. The messages of ICMP the rejection sends belong to the connection too, they are not new.
+const rejectRule = "ct state new ct mark & " + rejectMark + " == " + rejectMark + " reject"
 
 // family is one address family of the rules: the family of the table, the matches of the destination and the source addresses and the address a redirect statement sends its traffic to.
 type family struct {
@@ -55,7 +67,11 @@ func replaceTable(f *family, m mark.Mark, rules spec.Rules, local bool) string {
 	for _, rule := range chainRules(f, m, rules, local) {
 		b.WriteString("\t\t" + rule + "\n")
 	}
-	b.WriteString("\t}\n}\n")
+	b.WriteString("\t}\n")
+	if rules.Rejects(spec.TCP) || rules.Rejects(spec.UDP) {
+		fmt.Fprintf(&b, "\tchain %s {\n\t\ttype filter hook output priority %d; policy accept;\n\t\t%s\n\t}\n", rejectChainName, filterPriority, rejectRule)
+	}
+	b.WriteString("}\n")
 	return b.String()
 }
 
@@ -69,7 +85,7 @@ func chainRules(f *family, m mark.Mark, rules spec.Rules, local bool) []string {
 	return chain
 }
 
-// matchRules returns the nft rules of a rule: one for its destinations and one for the addresses of the machine, when local is set and it matches them, each matching its sources and its source ports as well, which jump to its target. A rule whose destinations none of them is left matches nothing. A rule that redirects TCP only starts the redirection of a connection with the packet that opens it.
+// matchRules returns the nft rules of a rule: one for its destinations and one for the addresses of the machine, when local is set and it matches them, each matching its sources and its source ports as well, which jump to its target: a rule that rejects marks the connection with rejectMark, the reject chain rejects it. A rule whose destinations none of them is left matches nothing. A rule that redirects or rejects TCP only starts with the packet that opens a connection.
 func matchRules(f *family, r spec.Rule, local bool) []string {
 	var protos []string
 	if len(r.SourcePorts) != 0 {
@@ -87,10 +103,13 @@ func matchRules(f *family, r spec.Rule, local bool) []string {
 		src = f.saddr + " " + set(prefixes(r.Sources)) + " "
 	}
 	target := "return"
-	if r.To != 0 {
-		target = "redirect to :" + strconv.Itoa(r.To)
+	if r.To != 0 || r.Reject {
+		target = markReject
+		if r.To != 0 {
+			target = "redirect to :" + strconv.Itoa(r.To)
+		}
 		if r.Network == spec.TCP {
-			// Only the packet that opens a connection starts a redirection, see the TCP rules of the iptables backend: the middle of a connection that was open before would reach the proxy otherwise, which could only reset it.
+			// Only the packet that opens a connection starts a redirection or a rejection, see the TCP rules of the iptables backend: the middle of a connection that was open before would reach the proxy otherwise, which could only reset it.
 			target = synMatch + " " + target
 		}
 	}
