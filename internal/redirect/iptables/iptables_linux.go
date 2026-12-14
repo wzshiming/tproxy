@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect/netfilter"
@@ -20,16 +19,13 @@ import (
 //
 // The nat table only sees the packet that opens a flow, the rest of the flow follows what the connection tracking of the kernel remembers of it. What the machine answers to a flow another machine opened never reaches the rules and stays the way it is, and so does a connection that is older than the rules. A UDP flow that is older is left alone when the kernel was tracking it by then, which a machine with a firewall does, and is redirected from its next datagram on otherwise: nothing tells the first datagram of a flow from the others.
 type Redirector struct {
-	mut sync.Mutex
+	*netfilter.Backend
 	// ipset keeps the destinations of a rule in a single rule, it is optional because the ipset command is not installed everywhere.
 	ipset bool
 	// f is the family whose traffic is redirected, its rules are installed by its own command.
 	f *family
 	// mark is the mark of the traffic of the proxy, which the rules let out.
 	mark mark.Mark
-
-	// flows tells where the datagrams that were redirected to the UDP relay were meant to go.
-	flows *netfilter.Flows
 }
 
 // openKernel opens the connection tracking of the kernel, a test puts a kernel of its own behind it.
@@ -37,7 +33,7 @@ var openKernel = netfilter.OpenKernel
 
 // newRedirector returns the redirector of the traffic of the family f, ipset tells whether the ipset command is installed.
 func newRedirector(f *family, ipset bool, m mark.Mark) *Redirector {
-	return &Redirector{ipset: ipset, f: f, mark: m, flows: netfilter.NewFlows(f.relayHost, func() (netfilter.Kernel, error) {
+	return &Redirector{ipset: ipset, f: f, mark: m, Backend: netfilter.NewBackend(f.relayHost, func() (netfilter.Kernel, error) {
 		return openKernel()
 	})}
 }
@@ -58,38 +54,14 @@ func New(family spec.Family, m mark.Mark) (*Redirector, error) {
 	return newRedirector(f, err == nil, m), nil
 }
 
-// Redirect installs the rules that send the traffic of the machine to the proxy.
+// Redirect installs the rules that send the traffic of the machine to the proxy, in place of those that are there.
 func (r *Redirector) Redirect(rules spec.Rules) error {
-	r.mut.Lock()
-	defer r.mut.Unlock()
-
-	if udp := rules.Ports(spec.UDP); len(udp) != 0 {
-		// Nothing is changed when the datagrams could not be forwarded. A relay of the datagrams of a rule of a single port knows where they were sent but for the address: it reads the address from the connection tracking where it can, and answers on its own where it cannot.
-		if err := r.flows.Track(udp[0]); err != nil && !singlePorts(rules.Of(spec.UDP)) {
+	return r.Replace(rules, func() error {
+		if err := r.cleanup(); err != nil {
 			return err
 		}
-	}
-
-	if err := r.cleanup(); err != nil {
-		return err
-	}
-	if err := r.install(rules); err != nil {
-		return err
-	}
-
-	// A flow that was redirected to a relay that is gone goes by the new rules from its next datagram on, the flows of a relay that stays go on.
-	r.flows.Forget(rules.Ports(spec.UDP)...)
-	return nil
-}
-
-// singlePorts reports whether every rule of rules that redirects matches a single port, see spec.Rule.Single.
-func singlePorts(rules spec.Rules) bool {
-	for _, rule := range rules {
-		if rule.To != 0 && rule.Single() == 0 {
-			return false
-		}
-	}
-	return true
+		return r.install(rules)
+	})
 }
 
 // install installs the rules, the REDIRECT target sends the traffic to the loopback address of the family. They go in with a single run of iptables-restore where it can, which installs all of them or none, the traffic of the machine never meets half of them. They go in one after the other otherwise.
@@ -194,16 +166,7 @@ func addRule(add func(args []string) error, rl spec.Rule, dstSet, srcSet string)
 
 // Close removes the rules, whatever is left over from an earlier run is removed as well.
 func (r *Redirector) Close() error {
-	r.mut.Lock()
-	defer r.mut.Unlock()
-
-	err := r.cleanup()
-	if err == nil {
-		// Nothing listens where the kernel still sends the flows that were redirected, they leave directly from their next datagram on.
-		r.flows.Forget()
-	}
-	r.flows.Close()
-	return err
+	return r.Remove(r.cleanup)
 }
 
 // cleanup removes the rules of the family on a best effort basis, most of them are not there when nothing was installed, and then checks that none of them is left. The ports the rules sent the datagrams of the machine to are told to the flows as stale.
@@ -221,7 +184,7 @@ func (r *Redirector) cleanup() error {
 		if err != nil {
 			continue
 		}
-		r.flows.Stale(packetPorts(listed)...)
+		r.Flows.Stale(packetPorts(listed)...)
 	}
 
 	// A jump carries the comment of this package, one to the chain of a version before is removed whoever owns the chain.
