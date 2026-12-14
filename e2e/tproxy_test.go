@@ -78,9 +78,9 @@ func TestE2ERulePorts(t *testing.T) {
 
 	fwd := startForwarder(t)
 	runTProxy(t, testOptions{Dialer: fwd, Rules: parseRules(
-		passOutside(testDestination+"/32")+",local",
-		"pass:tcp:7000-7999",
-		"tcp:7000-8999",
+		passOutside(testDestination+"/32")+",@local",
+		"pass:tcp->7000..7999",
+		"tcp->7000..8999",
 	)})
 	requireRedirectionInstalled(t)
 
@@ -272,8 +272,8 @@ func TestE2EUDPBypassPort(t *testing.T) {
 
 	fwd := startForwarder(t)
 	runTProxy(t, testOptions{Dialer: fwd, Rules: parseRules(
-		passOutside(testDestination+"/32")+",local",
-		"pass:udp:67-68,137-138,1900,5353",
+		passOutside(testDestination+"/32")+",@local",
+		"pass:udp->67..68,137..138,1900,5353",
 		"tcp",
 		"udp",
 	)})
@@ -300,7 +300,7 @@ func TestE2EUDPSeveralDestinations(t *testing.T) {
 	)
 	// The address next to the test destination is redirected as well.
 	fwd := startForwarder(t)
-	runTProxy(t, testOptions{Dialer: fwd, Verbose: true, Rules: parseRules(passOutside(testDestination+"/31")+",local", "tcp", "udp")})
+	runTProxy(t, testOptions{Dialer: fwd, Verbose: true, Rules: parseRules(passOutside(testDestination+"/31")+",@local", "tcp", "udp")})
 
 	socket := listenClientUDP(t)
 	exchange := func(round string, destinations ...string) {
@@ -524,7 +524,7 @@ func TestE2EUDPListenConfig(t *testing.T) {
 		ListenConfig: network,
 		Verbose:      true,
 		// The address next to the test destination is redirected as well.
-		Rules: parseRules(passOutside(testDestination+"/31")+",local", "tcp", "udp"),
+		Rules: parseRules(passOutside(testDestination+"/31")+",@local", "tcp", "udp"),
 	})
 
 	socket := listenClientUDP(t)
@@ -819,7 +819,7 @@ func TestE2EManyBypassNetworks(t *testing.T) {
 	}
 
 	fwd := startForwarder(t)
-	runTProxy(t, testOptions{Dialer: fwd, Rules: parseRules(passOutside("1.2.0.0/22", odd...)+",local", "tcp")})
+	runTProxy(t, testOptions{Dialer: fwd, Rules: parseRules(passOutside("1.2.0.0/22", odd...)+",@local", "tcp")})
 
 	conn := dialDestination(t, testDestinationAddr)
 	roundTrip(t, conn, []byte("hello-tproxy"))
@@ -849,6 +849,83 @@ func TestE2ECaptureDestination(t *testing.T) {
 		t.Error("the connection to a bypassed address was answered")
 	}
 	expectNoDestination(t, fwd.destinations, 0)
+}
+
+// TestE2EReject refuses the connections to a port of the test destination and captures the others: a rejected connection is reset without reaching the handler.
+func TestE2EReject(t *testing.T) {
+	requirePrivileges(t)
+
+	fwd := startForwarder(t)
+	runTProxy(t, testOptions{Dialer: fwd, Rules: parseRules(
+		passOutside(testDestination+"/32")+",@local",
+		"reject:tcp->"+testDestinationHalfClose,
+		"tcp",
+	)})
+	requireRedirectionInstalled(t)
+
+	conn := dialDestination(t, testDestinationAddr)
+	roundTrip(t, conn, []byte("hello-reject"))
+	expectDestination(t, fwd.destinations, testDestinationAddr)
+
+	// The capture establishes the connection before it rejects it, the reset ends it at once.
+	rejected, err := net.DialTimeout("tcp", testDestinationHalfClose, 2*time.Second)
+	if err == nil {
+		defer rejected.Close()
+		rejected.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, err = rejected.Read(make([]byte, 1)); err == nil {
+			t.Fatal("the rejected connection was answered")
+		}
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the rejected connection was left open: %v", err)
+	}
+	expectNoDestination(t, fwd.destinations, 300*time.Millisecond)
+}
+
+// TestE2EDomains decides the connections to the test destination by the protocol and the domain their client sends first: the backend captures them all, and the capture rejects those of a domain the rules reject, hands those the rules capture to the handler, and lets the others through itself, to a destination nothing answers.
+func TestE2EDomains(t *testing.T) {
+	requirePrivileges(t)
+
+	fwd := startForwarder(t)
+	runTProxy(t, testOptions{Dialer: fwd, Rules: parseRules(
+		passOutside(testDestination+"/32")+",@local",
+		"reject:http->blocked.example,*.blocked.example",
+		"captured=tcp->*.captured.example",
+		"pass:http",
+		"tcp",
+	)})
+	requireRedirectionInstalled(t)
+
+	request := func(host string) []byte { return []byte("GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n") }
+	for _, payload := range [][]byte{request("www.captured.example"), []byte("hello-other-protocol")} {
+		conn := dialDestination(t, testDestinationAddr)
+		roundTrip(t, conn, payload)
+		expectDestination(t, fwd.destinations, testDestinationAddr)
+	}
+
+	for _, test := range []struct {
+		host     string
+		rejected bool
+	}{
+		{"blocked.example", true},
+		{"WWW.Blocked.Example", true},
+		// Let through to the test destination, which nothing answers.
+		{"other.example", false},
+	} {
+		conn := dialDestination(t, testDestinationAddr)
+		if _, err := conn.Write(request(test.host)); err != nil {
+			t.Fatalf("failed to send the request of %s: %v", test.host, err)
+		}
+		conn.SetReadDeadline(time.Now().Add(time.Second))
+		n, err := conn.Read(make([]byte, 1))
+		switch {
+		case err == nil:
+			t.Fatalf("the request of %s was answered with %d bytes", test.host, n)
+		case test.rejected && errors.Is(err, os.ErrDeadlineExceeded):
+			t.Fatalf("the request of %s was left open, want it reset", test.host)
+		}
+		expectNoDestination(t, fwd.destinations, 300*time.Millisecond)
+	}
 }
 
 // TestE2ESources captures the connections to the test destination by their sources: the rules let those from a source port through, and capture those from the address of the machine the connections come from alone.
@@ -901,7 +978,7 @@ func TestE2EUDPSources(t *testing.T) {
 	fwd := startForwarder(t)
 	runTProxy(t, testOptions{Dialer: fwd, Rules: parseRules(
 		"pass:udp<-"+strconv.Itoa(port),
-		"udp->"+testDestination+"<-"+src.String()+",1-"+strconv.Itoa(port-1)+","+strconv.Itoa(port+1)+"-65535",
+		"udp->"+testDestination+"<-"+src.String()+":1.."+strconv.Itoa(port-1)+","+src.String()+":"+strconv.Itoa(port+1)+"..65535",
 		// The tests wait for the TCP traffic to be redirected.
 		"tcp->"+testDestination,
 	)})
@@ -954,7 +1031,7 @@ func TestE2EUpdate(t *testing.T) {
 	fwd := startForwarder(t)
 	watcher := &logWatcher{t: t, marker: redirectedMarker, ready: make(chan struct{})}
 	target := tproxy.Sets{"target": {netip.MustParsePrefix(testDestination + "/32")}}
-	opts := testOptions{Dialer: fwd, Rules: parseRules("tcp->target"), Sets: target, Logger: log.New(watcher, "[e2e] ", log.LstdFlags)}
+	opts := testOptions{Dialer: fwd, Rules: parseRules("tcp->@target"), Sets: target, Logger: log.New(watcher, "[e2e] ", log.LstdFlags)}
 	c, err := opts.open(context.Background())
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -984,7 +1061,7 @@ func TestE2EUpdate(t *testing.T) {
 	roundTrip(t, conn, []byte("before"))
 	expectDestination(t, fwd.destinations, testDestinationAddr)
 
-	if err := c.Update(context.Background(), opts.config(parseRules("tcp->target", "udp->target"), target)); err != nil {
+	if err := c.Update(context.Background(), opts.config(parseRules("tcp->@target", "udp->@target"), target)); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
 	if answer := roundTripUDP(t, testDestinationUDP, []byte("hello-udp")); string(answer) != "hello-udp" {
@@ -995,7 +1072,7 @@ func TestE2EUpdate(t *testing.T) {
 
 	// The set does not hold the destination any more, the connection that was captured goes on.
 	elsewhere := tproxy.Sets{"target": {netip.MustParsePrefix("1.2.3.5/32")}}
-	if err := c.Update(context.Background(), opts.config(parseRules("tcp->target", "udp->target"), elsewhere)); err != nil {
+	if err := c.Update(context.Background(), opts.config(parseRules("tcp->@target", "udp->@target"), elsewhere)); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
 	if direct, err := net.DialTimeout("tcp", testDestinationAddr, 2*time.Second); err == nil {
@@ -1008,7 +1085,7 @@ func TestE2EUpdate(t *testing.T) {
 	if err := c.Update(context.Background(), opts.config(parseRules("pass->"+testDestination), nil)); err == nil {
 		t.Error("Update succeeded with rules that capture nothing")
 	}
-	if err := c.Update(context.Background(), opts.config(parseRules("tcp->target"), nil)); err == nil {
+	if err := c.Update(context.Background(), opts.config(parseRules("tcp->@target"), nil)); err == nil {
 		t.Error("Update succeeded with a rule of a set it has not")
 	}
 	select {

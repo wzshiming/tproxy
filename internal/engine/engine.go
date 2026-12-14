@@ -17,6 +17,11 @@ import (
 
 	"github.com/wzshiming/netflow"
 	"github.com/wzshiming/netflow/flowlog"
+	"github.com/wzshiming/netflow/handler/tcp"
+	"github.com/wzshiming/netflow/handler/udp"
+	"github.com/wzshiming/netflow/sniff"
+	"github.com/wzshiming/sni/quicsni/quicid"
+	"github.com/wzshiming/tproxy/bypass"
 	"github.com/wzshiming/tproxy/internal/capture"
 	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect"
@@ -57,7 +62,7 @@ func (cfg Config) captures(network rule.Network) bool {
 func (cfg Config) packetTargets() []uint16 {
 	var targets []uint16
 	for _, r := range cfg.Rules {
-		if !r.Network.Matches(rule.UDP) || r.Action != rule.Capture {
+		if !r.Network.Matches(rule.UDP) || !r.Action.Captures() {
 			continue
 		}
 		target := r.Single()
@@ -121,8 +126,12 @@ type familyCapture struct {
 	rules redirect.Redirector
 	// installed are the rules rules redirect with.
 	installed redirect.Rules
-	// named matches the rules of the family, see Config.of, when one of them has a name the flows carry; nil otherwise. An Update changes them while the flows are served.
-	named atomic.Pointer[rule.Matcher]
+	// matcher matches the rules of the family, see Config.of, when one of them has a name the flows carry, rejects traffic or sniffs; nil otherwise, see setMatcher. An Update changes them while the flows are served.
+	matcher atomic.Pointer[rule.Matcher]
+	// direct serves the flows the rules let through that the backends captured all the same, for the rules that sniff, see rule.Kernel: it relays them to their target with the sockets of package bypass.
+	direct netflow.Handler
+	// quicIDs are the connection IDs of the QUIC connections the flows of the family were sniffed of, which the sniff.Handler of each of its sockets shares to follow a connection from session to session.
+	quicIDs quicid.Table
 	// stops ends the captures of the sockets that are served, by socket.
 	stops map[io.Closer]func()
 }
@@ -193,14 +202,14 @@ func openFamily(ctx context.Context, cfg Config, family redirect.Family) (*famil
 	if !cfg.captures(rule.TCP) && !cfg.captures(rule.UDP) {
 		return nil, nil
 	}
-	f := &familyCapture{family: family}
+	f := &familyCapture{family: family, direct: directHandler(cfg.Mark)}
 	s, opened, err := openSockets(ctx, cfg, family, sockets{})
 	if err != nil {
 		closeAll(opened)
 		return nil, err
 	}
 	f.sockets = s
-	f.setNamed(cfg.Rules)
+	f.setMatcher(cfg.Rules)
 	f.installed = s.redirectRules(cfg, family)
 	// Every socket is open by now: what is redirected from here on waits in them for Serve.
 	if f.rules, err = machine.install(cfg, family, f.installed); err != nil {
@@ -218,8 +227,9 @@ func (f *familyCapture) redirectRules(cfg Config) redirect.Rules {
 // redirectRules returns the rules of the backends of cfg for the traffic of family, see Config.of, which redirect to the listener and the sockets of s.
 func (s sockets) redirectRules(cfg Config, family redirect.Family) redirect.Rules {
 	cfg = cfg.of(family)
-	rules := make(redirect.Rules, 0, len(cfg.Rules))
-	for _, r := range cfg.Rules {
+	kernel := rule.Kernel(cfg.Rules)
+	rules := make(redirect.Rules, 0, len(kernel))
+	for _, r := range kernel {
 		for _, network := range r.Network.Networks() {
 			to := 0
 			switch {
@@ -346,47 +356,104 @@ func (c *Capture) families() []*familyCapture {
 	return families
 }
 
-// setNamed keeps the rules of f for the names of its flows when one of them has a name, see ruleName.
-func (f *familyCapture) setNamed(rules []rule.Rule) {
-	if rule.Named(rules) {
-		f.named.Store(rule.NewMatcher(rules, nil))
+// setMatcher keeps the rules of f for the flows it serves when one of them has a name, rejects traffic or sniffs, see serveRules.
+func (f *familyCapture) setMatcher(rules []rule.Rule) {
+	if slices.ContainsFunc(rules, func(r rule.Rule) bool { return r.Name != "" || r.Action == rule.Reject || r.Sniffs() }) {
+		f.matcher.Store(rule.NewMatcher(rules, nil))
 	} else {
-		f.named.Store(nil)
+		f.matcher.Store(nil)
 	}
 }
 
-// nameFlows returns h with the ctx of each flow carrying the name of the rule that captured it, see rule.WithName.
-func (f *familyCapture) nameFlows(h netflow.Handler) netflow.Handler {
-	return netflow.HandlerFunc(func(ctx context.Context, flow netflow.Flow) {
-		if name := f.ruleName(flow); name != "" {
-			ctx = rule.WithName(ctx, name)
+// directHandler returns the handler that relays a flow to its target with the sockets of package bypass of m, which the redirection leaves alone.
+func directHandler(m mark.Mark) netflow.Handler {
+	d := &bypass.Dialer{Mark: m}
+	l := &bypass.ListenConfig{Mark: m}
+	mux := netflow.NewServeMux()
+	mux.Handle("tcp", "", &tcp.Handler{DialContext: d.DialContext})
+	mux.Handle("udp", "", &udp.Handler{ListenPacket: l.ListenPacket})
+	return mux
+}
+
+// serveRules returns h with each flow served as the rule of f that matches it says, see ruleOf: the flow of a reject rule is rejected and never reaches h, the ctx of the flow of a capture rule carries its name, see rule.WithName.
+// A flow whose rule depends on its protocol or its domain, see rule.Matcher.Find, is accepted and sniffed first, within timeout, by the sniff.Handler of netflow, and its ctx carries the domain found, see netflow.Domain. The backends capture such flows by their addresses and ports alone, see rule.Kernel: one the rules let through is relayed to its target, as if it had not been captured.
+func (f *familyCapture) serveRules(h netflow.Handler, timeout time.Duration) netflow.Handler {
+	serve := func(ctx context.Context, flow netflow.Flow, r rule.Rule, ok, sniffed, known bool) {
+		switch {
+		case ok && r.Action == rule.Reject:
+			flow.Reject()
+		case ok:
+			if r.Name != "" {
+				ctx = rule.WithName(ctx, r.Name)
+			}
+			h.ServeFlow(ctx, flow)
+		case sniffed && known:
+			// The flow of an unknown target has nowhere to be relayed to but the handler.
+			f.direct.ServeFlow(ctx, flow)
+		default:
+			h.ServeFlow(ctx, flow)
 		}
-		h.ServeFlow(ctx, flow)
+	}
+	sniffer := &sniff.Handler{Timeout: timeout, QUICIDs: &f.quicIDs, Handler: netflow.HandlerFunc(func(ctx context.Context, flow netflow.Flow) {
+		s := ctx.Value(sniffingKey{}).(sniffing)
+		s.t.Protocol, s.t.Domain = rule.Protocol(sniff.ProtocolOf(ctx)), netflow.Domain(ctx)
+		if s.t.Protocol == rule.AnyProtocol {
+			// A flow that could not be read tells nothing either.
+			s.t.Protocol = rule.Unknown
+		}
+		r, ok, _ := ruleOf(s.m, s.t, s.known)
+		serve(ctx, flow, r, ok, true, s.known)
+	})}
+	return netflow.HandlerFunc(func(ctx context.Context, flow netflow.Flow) {
+		m := f.matcher.Load()
+		if m == nil {
+			h.ServeFlow(ctx, flow)
+			return
+		}
+		t, known := f.traffic(m, flow)
+		r, ok, needs := ruleOf(m, t, known)
+		if needs {
+			sniffer.ServeFlow(context.WithValue(ctx, sniffingKey{}, sniffing{m, t, known}), flow)
+			return
+		}
+		serve(ctx, flow, r, ok, false, known)
 	})
 }
 
-// ruleName returns the name of the rule of f that captured flow, empty when it has none.
-// The rules are matched again with the target of the flow, as the redirection did. A flow whose target the backend could not tell, an unspecified address with the port of its socket, was captured by a rule of that port whatever its destinations: the first one that captures it is taken.
-// A flow that was captured just before an Update is named by the rules of the Update.
-func (f *familyCapture) ruleName(flow netflow.Flow) string {
-	named := f.named.Load()
-	if named == nil {
-		return ""
-	}
+// sniffingKey is the key of the sniffing of a flow in its ctx, which serveRules hands to the sniff.Handler and gets back with the flow sniffed.
+type sniffingKey struct{}
+
+// sniffing is the flow serveRules sniffs: the rules it is matched by, its traffic and whether its target is known, see ruleOf.
+type sniffing struct {
+	m     *rule.Matcher
+	t     rule.Traffic
+	known bool
+}
+
+// traffic returns the traffic of flow, which the rules of m match, and whether its target is known: a backend that could not tell it gives an unspecified address with the port of its socket.
+func (f *familyCapture) traffic(m *rule.Matcher, flow netflow.Flow) (rule.Traffic, bool) {
 	t := rule.Traffic{Network: rule.Network(flow.Network()), Dst: flow.Target(), Src: f.source(flow)}
 	if t.Dst.Addr().IsUnspecified() {
-		if r, ok := named.FirstOfPort(rule.Capture, t); ok {
-			return r.Name
-		}
-		return ""
+		return t, false
 	}
-	if named.Local() {
+	if m.Local() {
 		t.Local = isLocal(t.Dst.Addr())
 	}
-	if r, ok := named.First(t); ok && r.Action == rule.Capture {
-		return r.Name
+	return t, true
+}
+
+// ruleOf returns the rule of m that captured t, a capture or a reject rule, and whether it knows one, unless t is to be sniffed first, which sniff reports, see rule.Matcher.Find.
+// The rules are matched again with the target of the flow, as the redirection did, and with what sniffing found. A flow whose target the backend could not tell, known false, is matched by its port, its source and what sniffing found, see rule.Matcher.OfPort: of the rules that may have taken it, a capture rule comes first, which leaves the doubt to the handler rather than reject a flow a capture rule may have taken, and a reject rule last.
+// A flow that was captured just before an Update is served by the rules of the Update.
+func ruleOf(m *rule.Matcher, t rule.Traffic, known bool) (r rule.Rule, ok, sniff bool) {
+	if !known {
+		return m.OfPort(t)
 	}
-	return ""
+	r, ok, sniff = m.Find(t)
+	if !ok || !r.Action.Captures() {
+		return rule.Rule{}, false, sniff
+	}
+	return r, true, false
 }
 
 // source returns the source of flow, the address and the port its client sends from: the backend tells it, see redirect.FlowSourcer, an invalid one when it does not know it, and the client of the flow is its source otherwise.
@@ -519,6 +586,7 @@ type Options struct {
 	AnswerTimeout   time.Duration
 	MaxUDPSessions  int
 	SessionQueueLen int
+	SniffTimeout    time.Duration
 	Logger          flowlog.Logger
 }
 
@@ -612,7 +680,7 @@ func (f *familyCapture) prefix() string {
 // serveListener starts the capture of the listener of f.
 func (f *familyCapture) serveListener(s *serving) {
 	tcp := &capture.TCP{
-		Handler:             f.nameFlows(s.handler),
+		Handler:             f.serveRules(s.handler, s.opts.SniffTimeout),
 		OriginalDestination: f.rules.OriginalDestination,
 		AnswerTimeout:       s.opts.AnswerTimeout,
 		Logger:              s.opts.Logger,
@@ -624,7 +692,7 @@ func (f *familyCapture) serveListener(s *serving) {
 // servePacket starts the capture of p, a socket of f.
 func (f *familyCapture) servePacket(s *serving, p packetSocket) {
 	udp := &capture.Packet{
-		Handler:      f.nameFlows(s.handler),
+		Handler:      f.serveRules(s.handler, s.opts.SniffTimeout),
 		Flow:         f.rules.PacketFlow,
 		FallbackPort: p.target,
 		MaxSessions:  s.opts.MaxUDPSessions,

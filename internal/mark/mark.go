@@ -39,7 +39,7 @@ func (m Mark) OrDefault() Mark {
 func (m Mark) Check() error {
 	m = m.OrDefault()
 	if !m.Ports.IsValid() || m.Ports.First == 0 || m.Ports.Last >= ephemeralPorts {
-		return fmt.Errorf("the reserved ports %d-%d are no range of ports from 1 to %d", m.Ports.First, m.Ports.Last, ephemeralPorts-1)
+		return fmt.Errorf("the reserved ports %d..%d are no range of ports from 1 to %d", m.Ports.First, m.Ports.Last, ephemeralPorts-1)
 	}
 	return checkValue(m.Value)
 }

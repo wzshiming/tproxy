@@ -38,15 +38,15 @@ type Config struct {
 	// The redirected traffic has to reach it: it is the host of ListenAddr with a port of the caller, or every address on Unix without a rule that captures UDP to any port.
 	Listen string
 	// Rules decide which outgoing traffic is captured, nothing is captured without them; DefaultConfig sets them to DefaultRules.
-	// They are evaluated in their order, the first rule that matches the traffic decides with its Action: ActionCapture captures it, ActionPass lets it through. The traffic no rule matches is let through.
-	// Open refuses a rule that is never reached, because an earlier rule matches all of its traffic: tcp:443 after tcp, for one.
+	// They are evaluated in their order, the first rule that matches the traffic decides with its Action: ActionCapture captures it, ActionPass lets it through, ActionReject refuses it. The traffic no rule matches is let through.
+	// Open refuses a rule that is never reached, because an earlier rule matches all of its traffic: tcp->443 after tcp, for one.
 	// A rule that captures the DNS queries, the UDP datagrams to port 53, comes before the rules that let the local networks through to capture the queries to the server of the local network, of the machine itself or of a VPN, such as the 100.100.100.100 of Tailscale.
 	//
 	// The TCP connections are captured through a listener, the UDP datagrams through a socket of their own for each port that a rule of a single port captures, such as the port 53 of the DNS queries, and a socket for the rest.
 	// The datagrams of a socket of a single port are served as "udp" flows to that port, which a netflow.ServeMux serves with a pattern such as ":53", even where the backend cannot tell the address they were sent to, on a Linux kernel without nf_conntrack_netlink: the target of their flow is 0.0.0.0, or [::] for IPv6, with that port, and the handler answers them on its own.
 	// The other datagrams need the backend to tell where they were sent, Open fails with an error that wraps errors.ErrUnsupported otherwise.
 	Rules []Rule
-	// Sets are the sets of networks the Rules name among their destinations, as "tcp->office#office" names the set office, see Sets. Open refuses a rule that names a set Sets has not.
+	// Sets are the sets of networks the Rules name among their destinations, as "office=tcp->@office" names the set office, see Sets. Open refuses a rule that names a set Sets has not.
 	Sets Sets
 	// Mark tells the traffic of the proxy apart from the traffic of its clients, the rules let it out instead of capturing it; the zero Mark is bypass.DefaultMark.
 	// The sockets of the handler that reach the destinations have to be those of a bypass.Dialer and a bypass.ListenConfig of the same Mark, see package bypass. Another program that marks its traffic the same way, or binds its sockets to the same ports on macOS and Windows, is let out as well.
@@ -121,6 +121,9 @@ type Options struct {
 	MaxUDPSessions int
 	// SessionQueueLen is how many datagrams a UDP session holds for its handler; a datagram arriving at a full queue is dropped. 0 means 128.
 	SessionQueueLen int
+	// SniffTimeout is how long a flow whose rule depends on its protocol or its domain waits for its client to send what tells them, see ParseRule; 0 means 300ms.
+	// A protocol whose server speaks first, such as SMTP, waits that long before it is served.
+	SniffTimeout time.Duration
 	// Logger reports what happens; a *log.Logger is one, and nil, a nil *log.Logger included, logs with log.Default, as in package flowlog.
 	Logger flowlog.Logger
 }

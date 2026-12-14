@@ -19,11 +19,11 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/wzshiming/netflow/netset"
 	"github.com/wzshiming/netflow/relay"
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/bypass"
 	"github.com/wzshiming/tproxy/elevated"
+	"github.com/wzshiming/tproxy/internal/rule"
 )
 
 // ruleList is the flag of the rules, which are their defaults until a flag sets them.
@@ -130,14 +130,20 @@ func parseFlags(args []string) settings {
 	rules := &ruleList{defaults: cfg.Rules}
 	flag.StringVar(&cfg.Backend, "backend", "", fmt.Sprintf("redirect backend that captures the traffic, one of %s (default %q)", strings.Join(tproxy.Backends(), ", "), tproxy.DefaultBackend))
 	flag.StringVar(&cfg.Listen, "listen", "", fmt.Sprintf("address the captured traffic is redirected to (default %s)", tproxy.ListenAddr))
-	flag.Var(rules, "rule", "a rule of what is captured, repeatable: [pass:|capture:][tcp|udp][:PORTS][->DESTINATIONS][<-SOURCES], both networks without one, PORTS a comma-separated list of ports and ranges such as 8000-8999, every port without them, "+
-		"DESTINATIONS a comma-separated list of CIDRs, IPs, names of sets of -set, \"reserved\" for the blocks reserved by the IANA and \"local\" for the addresses of the machine itself, every destination without them, "+
-		"SOURCES a comma-separated list of CIDRs, IPs and names of sets the traffic comes from, and of source ports and ranges, every source without them, such as 'tcp<-192.168.1.0/24' or 'pass:udp<-5000-5999'. A rule with destinations or sources is quoted for the shell, which reads > and < as redirections. "+
-		"The rules are evaluated in their order, the first rule that matches decides, a pass rule letting the traffic through, and what no rule matches is let through. "+
-		"Any given replace the defaults, which \"default\" names, such as -rule default -rule udp to capture the UDP traffic as well, -rule udp:53 -rule default to capture the DNS queries to every server, "+
+	flag.Var(rules, "rule", "a rule of what is captured, repeatable: [NAME=][capture:|pass:|reject:][tcp|udp|PROTOCOL|tcp:unknown|udp:unknown][->DESTINATIONS][<-SOURCES], NAME of a capture rule made of lower-case letters, digits, - and _ starting with a letter, none of the words of the rules, which tells a handler of the library the rule that captured a flow, both networks without one, "+
+		"PROTOCOL one of tls, http, http2, ssh, socks4 and socks5 over TCP, or quic over UDP, told by what the client sends first, or unknown for none of them, of both networks or of one, "+
+		"DESTINATIONS a comma-separated list of networks, domains, ports, or networks and domains with their port, the traffic to one of the networks or the domains and to one of the ports, every destination and every port without them: "+
+		"a network a CIDR or an IP of IPv4 or IPv6, without zone and IPv4 never mapped into IPv6, @NAME of a set of -set, @reserved for the blocks reserved by the IANA or @local for the addresses of the machine itself, "+
+		"a domain such as example.com or localhost, in lower case, * in it matching any characters, dots included, such as *.example.com for the domains under example.com, the server name of TLS and QUIC or the Host of HTTP, "+
+		"a port a number or a range such as 8000..8999, a network with its port NETWORK:PORT, [NETWORK]:PORT for IPv6, written for every network with every port, "+
+		"such as 'udp->53', 'tcp->10.0.0.0/8:8000..8999', 'tcp->10.0.0.0/8:80,10.0.0.0/8:443', 'udp->[::1]:53,127.0.0.1:53' or 'tcp->::/0' for the IPv6 connections alone, "+
+		"SOURCES written as DESTINATIONS, of the networks and the source ports the traffic comes from, such as 'tcp<-192.168.1.0/24' or 'pass:udp<-5000..5999'. A rule with destinations or sources is quoted for the shell, which reads > and < as redirections. "+
+		"The rules are evaluated in their order, the first rule that matches decides, a pass rule letting the traffic through, a reject rule refusing it, resetting a TCP connection and dropping the UDP datagrams, such as 'reject:udp->443' for QUIC, and what no rule matches is let through. "+
+		"A rule of a protocol or of domains, such as 'reject:tls->*.ads.example:443' or 'pass:ssh', has every connection to its ports captured and read for -sniff-timeout before the rules decide, what they let through then relayed directly. "+
+		"Any given replace the defaults, which \"default\" names, such as -rule default -rule udp to capture the UDP traffic as well, -rule 'udp->53' -rule default to capture the DNS queries to every server, "+
 		"or -rule 'tcp->10.1.0.0/16' -rule default to capture the connections to 10.1.0.0/16 within the reserved blocks the defaults let through")
-	flag.Func("set", "a named set of networks the rules name among their destinations or their sources, repeatable: NAME=DESTINATIONS, NAME made of letters, digits, - and _ starting with a letter, DESTINATIONS a comma-separated list of CIDRs and IPs, "+
-		"such as -set office=10.1.0.0/16,192.0.2.7 -rule 'tcp->office' -rule default", func(value string) error {
+	flag.Func("set", "a named set of networks the rules name among their destinations or their sources as @NAME, repeatable: NAME=DESTINATIONS, NAME made as the NAME of a rule, DESTINATIONS a comma-separated list of CIDRs and IPs of IPv4 and IPv6, "+
+		"such as -set office=10.1.0.0/16,192.0.2.7 -rule 'tcp->@office' -rule default", func(value string) error {
 		name, list, ok := strings.Cut(value, "=")
 		if !ok {
 			return errors.New("want NAME=DESTINATIONS")
@@ -147,13 +153,9 @@ func parseFlags(args []string) settings {
 		}
 		var set []netip.Prefix
 		for item := range strings.SplitSeq(list, ",") {
-			p, err := netip.ParsePrefix(item)
+			p, err := rule.ParseNetwork(strings.TrimSpace(item))
 			if err != nil {
-				addr, aerr := netip.ParseAddr(item)
-				if aerr != nil {
-					return fmt.Errorf("%q is no CIDR or IP", item)
-				}
-				p = netip.PrefixFrom(addr, addr.BitLen())
+				return err
 			}
 			set = append(set, p)
 		}
@@ -176,12 +178,12 @@ func parseFlags(args []string) settings {
 		cfg.Mark.Value = uint32(n)
 		return bypass.Mark{Value: cfg.Mark.Value}.Check()
 	})
-	flag.Func("reserved-ports", "range of local ports the sockets of the proxy are bound to on macOS and Windows, which the rules let out instead of capturing them, FIRST-LAST below 49152; no program may use them (default 40000-44999)", func(value string) error {
-		ports, err := netset.ParsePorts(value)
+	flag.Func("reserved-ports", "range of local ports the sockets of the proxy are bound to on macOS and Windows, which the rules let out instead of capturing them, FIRST..LAST below 49152; no program may use them (default 40000..44999)", func(value string) error {
+		ranges, err := rule.ParsePorts(value)
 		if err != nil {
 			return err
 		}
-		if ranges := ports.Ranges(); len(ranges) == 1 {
+		if len(ranges) == 1 {
 			cfg.Mark.Ports = ranges[0]
 			return bypass.Mark{Ports: cfg.Mark.Ports}.Check()
 		}
@@ -206,6 +208,7 @@ func parseFlags(args []string) settings {
 		os.Exit(2)
 	}
 	s.relay.ReadyAddrs = readyAddrs(*cfg, s.relay.ReadyPort)
+	s.serve.SniffTimeout = s.relay.SniffTimeout
 	s.serve.Logger = log.Default()
 	return s
 }
@@ -273,7 +276,7 @@ func checkDNSFlags(fs *flag.FlagSet, rules []tproxy.Rule) error {
 			(len(r.Ports) == 0 || slices.ContainsFunc(r.Ports, func(p tproxy.PortRange) bool { return p.Contains(53) }))
 	})
 	if !captures {
-		return fmt.Errorf("%s apply to the DNS queries the rules capture, and no rule captures those over UDP: add -rule udp:53 before the others, such as -rule udp:53 -rule default", strings.Join(set, ", "))
+		return fmt.Errorf("%s apply to the DNS queries the rules capture, and no rule captures those over UDP: add -rule 'udp->53' before the others, such as -rule 'udp->53' -rule default", strings.Join(set, ", "))
 	}
 	return nil
 }

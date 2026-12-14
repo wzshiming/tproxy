@@ -57,24 +57,105 @@ func (m *Matcher) Local() bool {
 // First returns the first rule of m that matches t, and whether one does, see First.
 func (m *Matcher) First(t Traffic) (Rule, bool) {
 	for i, r := range m.rules {
-		if !m.matchesPort(i, t) || !m.matchesSource(i, t) {
-			continue
-		}
-		if m.any[i] || (r.Local && t.Local) || m.dsts[i].Contains(t.Dst.Addr().Unmap()) {
+		if m.match(i, t) == matched {
 			return r, true
 		}
 	}
 	return Rule{}, false
 }
 
-// FirstOfPort returns the first rule of m with action that matches the network, the destination port and the source of t, whatever its destinations, and whether one does: the rule that may have taken traffic whose destination is not known, only its port.
-func (m *Matcher) FirstOfPort(action Action, t Traffic) (Rule, bool) {
+// Find returns the first rule of m that matches t, and whether one does, as First, unless t has not been sniffed and the first rule that may match it depends on what the capture would find in the first bytes or datagrams of its client, its protocol or its domain, see Rule.Sniffs: sniff reports it then, and no rule is returned. Traffic that was sniffed has a Protocol, Unknown at least, and is never to be sniffed.
+func (m *Matcher) Find(t Traffic) (r Rule, ok, sniff bool) {
 	for i, r := range m.rules {
-		if r.Action == action && m.matchesPort(i, t) && m.matchesSource(i, t) {
-			return r, true
+		switch m.match(i, t) {
+		case matched:
+			return r, true, false
+		case mayMatch:
+			return Rule{}, false, true
 		}
 	}
-	return Rule{}, false
+	return Rule{}, false, false
+}
+
+// match is what a rule tells of traffic.
+type match uint8
+
+const (
+	// unmatched is the traffic the rule does not match.
+	unmatched match = iota
+	// matched is the traffic the rule matches.
+	matched
+	// mayMatch is the traffic that has not been sniffed, which the rule matches or not by what sniffing finds.
+	mayMatch
+)
+
+// match returns what the rule i of m tells of t: a rule of a Protocol may match t that has not been sniffed, neither a Protocol nor a Domain, if it matches its destination by its address or by its Domains; one of Domains alone may match it if it does not match its address.
+func (m *Matcher) match(i int, t Traffic) match {
+	r := m.rules[i]
+	if !m.matchesPort(i, t) || !m.matchesSource(i, t) {
+		return unmatched
+	}
+	addr := m.matchesAddr(i, t)
+	if t.Protocol == AnyProtocol && t.Domain == "" {
+		switch {
+		case r.Protocol == AnyProtocol && addr:
+			return matched
+		case addr || len(r.Domains) != 0:
+			return mayMatch
+		}
+		return unmatched
+	}
+	if r.Protocol.Matches(t.Protocol) && (addr || matchesDomains(r.Domains, t.Domain)) {
+		return matched
+	}
+	return unmatched
+}
+
+// matchesAddr reports whether the rule i of m matches the destination address of t, or every destination address: that of Domains alone is not one.
+func (m *Matcher) matchesAddr(i int, t Traffic) bool {
+	r := m.rules[i]
+	return m.any[i] || (r.Local && t.Local) || m.dsts[i].Contains(t.Dst.Addr().Unmap())
+}
+
+// OfPort returns the rule of m that captured t, whose destination address is not known, only its port, and whether it knows one, unless t is to be sniffed first, which sniff reports, as Find does.
+// The rules that match the network, the port and the source of t are taken in their order, until one is sure to match it whatever its address: one of every destination, or of a domain of t. Of those, one that captures is taken first, which leaves the doubt to the handler, then one that lets t through, and one that rejects it last. A rule that would only match t by its address is no less likely than another, but one that lets the traffic through and sniffs nothing is left out: the backends match it, they would have left t alone. A rule of a protocol, or of domains alone, matches t that was sniffed and has them; t is to be sniffed when such a rule comes before the one that is sure to match it, and no capture rule.
+// A rule that lets t through is not returned: ok is false then, as for no rule.
+func (m *Matcher) OfPort(t Traffic) (r Rule, ok, sniff bool) {
+	sniffed := t.Protocol != AnyProtocol || t.Domain != ""
+	reject := -1
+	pass := false
+	for i, r := range m.rules {
+		if !m.matchesPort(i, t) || !m.matchesSource(i, t) {
+			continue
+		}
+		if !sniffed && r.Sniffs() {
+			return Rule{}, false, true
+		}
+		if !r.Protocol.Matches(t.Protocol) {
+			continue
+		}
+		sure := m.any[i] || matchesDomains(r.Domains, t.Domain)
+		if !sure && (len(r.Destinations) == 0 && !r.Local || r.Action == Pass && !r.Sniffs()) {
+			continue
+		}
+		switch r.Action {
+		case Capture:
+			return r, true, false
+		case Reject:
+			if reject < 0 {
+				reject = i
+			}
+		case Pass:
+			pass = true
+		}
+		if sure {
+			break
+		}
+	}
+	if pass || reject < 0 {
+		return Rule{}, false, false
+	}
+	return m.rules[reject], true, false
 }
 
 // matchesPort reports whether the rule i of m matches the network and the destination port of t.

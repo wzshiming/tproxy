@@ -181,7 +181,7 @@ func (ch *familyChange) commit(c *Capture) error {
 	prev := f.sockets
 	f.sockets = ch.sockets
 	f.installed = ch.rules
-	f.setNamed(ch.cfg.Rules)
+	f.setMatcher(ch.cfg.Rules)
 	if prev.ln != nil && prev.ln != f.ln {
 		f.stop(prev.ln)
 	}

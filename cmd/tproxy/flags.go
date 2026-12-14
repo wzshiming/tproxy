@@ -99,7 +99,7 @@ func relayFlags(fs *flag.FlagSet, c *relay.Config) {
 	dnsFilterFlag(fs, c, "dns-filter-ipv4", dns.FilterA(nil), "answer DNS queries without IPv4 addresses, so that clients connect over IPv6 alone: for a network or proxy out that has no IPv4 (A queries get no records, A records and ipv4hint are taken out of other replies)")
 	dnsFilterFlag(fs, c, "dns-filter-ipv6", dns.FilterAAAA(nil), "answer DNS queries without IPv6 addresses, so that clients connect over IPv4 alone: for a network or proxy out that has no IPv6 (AAAA queries get no records, AAAA records and ipv6hint are taken out of other replies)")
 	fs.BoolVar(&c.Sniff, "sniff", false, "find the domain of each TCP flow and UDP session in what its client sends first, the server name of TLS and QUIC or the Host of HTTP, and log the flow with it; a TCP flow is then accepted before its target is dialled, and a protocol whose server speaks first waits -sniff-timeout to be served")
-	fs.DurationVar(&c.SniffTimeout, "sniff-timeout", 0, "how long -sniff waits for the client to send what tells the domain (0 means 300ms)")
+	fs.DurationVar(&c.SniffTimeout, "sniff-timeout", 0, "how long -sniff, and a rule of a protocol or of domains, wait for the client to send what tells the domain and the protocol (0 means 300ms)")
 	fs.DurationVar(&c.TCPHalfCloseIdle, "tcp-half-close-idle", 0, "how long a half-closed TCP connection may idle (0 means 60s)")
 	fs.DurationVar(&c.UDPIdle, "udp-idle", 0, "how long a UDP session may idle (0 means 60s)")
 	if c.ICMP {

@@ -100,13 +100,13 @@ func (o testOptions) rules() []tproxy.Rule {
 	var rules []tproxy.Rule
 	if o.DNS != "" {
 		// The DNS queries are captured whatever server they are sent to.
-		rules = parseRules("udp:53")
+		rules = parseRules("udp->53")
 	}
 	rules = append(rules, parseRules(passOutside(testDestination6+"/128"))...)
 	if o.Rules != nil {
 		return append(rules, o.Rules...)
 	}
-	rules = append(rules, parseRules(passOutside(testDestination+"/32")+",local", "tcp")...)
+	rules = append(rules, parseRules(passOutside(testDestination+"/32")+",@local", "tcp")...)
 	if o.UDP {
 		rules = append(rules, parseRules("udp")...)
 	}
