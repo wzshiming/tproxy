@@ -349,11 +349,16 @@ func (c *Capture) families() []*familyCapture {
 
 // setMatcher keeps the rules of f for the flows it serves when one of them has a name or sniffs, see serveRules. The backend decides the rest as the rules do, see kernel: it rejects the traffic of the reject rules that sniff nothing itself, which never reaches the capture.
 func (f *familyCapture) setMatcher(rules []rule.Rule) {
-	if slices.ContainsFunc(rules, func(r rule.Rule) bool { return r.Name != "" || r.Sniffs() }) {
+	if matchesFlows(rules) {
 		f.matcher.Store(rule.NewMatcher(rules, nil))
 	} else {
 		f.matcher.Store(nil)
 	}
+}
+
+// matchesFlows reports whether the capture matches its flows by rules: one of them has a name the flows carry, or sniffs, which the backend cannot match. The backend decides the flows of the other rules alone.
+func matchesFlows(rules []rule.Rule) bool {
+	return slices.ContainsFunc(rules, func(r rule.Rule) bool { return r.Name != "" || r.Sniffs() })
 }
 
 // directHandler returns the handler that relays a flow to its target with the sockets of package bypass of m, which the redirection leaves alone.

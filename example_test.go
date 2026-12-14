@@ -12,6 +12,7 @@ import (
 
 	"github.com/wzshiming/netflow"
 	"github.com/wzshiming/netflow/handler/tcp"
+	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/netflow/sniff"
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/bypass"
@@ -37,9 +38,9 @@ func Example_domains() {
 	log.Fatal(tproxy.Serve(context.Background(), c, &sniff.Handler{Handler: mux}, tproxy.Options{}))
 }
 
-// The rules may name what they capture, and the handler serve the flows of each name in its own way, see RuleName: here a RuleMux sends the connections to the networks of the office through a proxy of the office, the others out directly.
-func ExampleRuleMux() {
-	var rules tproxy.RuleMux
+// The rules may name what they capture, and the handler serve the flows of each name in its own way, see RuleName: here a rule.Mux of netflow sends the connections to the networks of the office through a proxy of the office, the others out directly.
+func Example_ruleNames() {
+	var rules rule.Mux
 	rules.Handle("office", &tcp.Handler{DialContext: dialOfficeProxy})
 	rules.Handle("", &tcp.Handler{DialContext: bypass.NewDialer().DialContext})
 
