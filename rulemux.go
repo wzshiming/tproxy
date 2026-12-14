@@ -6,7 +6,7 @@ import (
 	"sync"
 
 	"github.com/wzshiming/netflow"
-	"github.com/wzshiming/tproxy/internal/rule"
+	"github.com/wzshiming/netflow/rule"
 )
 
 // RuleMux is a flow multiplexer by the rule that captured the flow. It dispatches each flow by the Name of that rule, as RuleName returns it, to the handler of that name, and rejects a flow whose name has no handler, unless the pattern "" has one.

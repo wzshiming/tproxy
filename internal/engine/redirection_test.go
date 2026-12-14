@@ -5,9 +5,9 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect"
-	"github.com/wzshiming/tproxy/internal/rule"
 )
 
 // testPorts are the local ports rules redirect to: TCP that of the TCP traffic, UDP that of the datagrams to every port and DNS that of the DNS queries, 0 for none.

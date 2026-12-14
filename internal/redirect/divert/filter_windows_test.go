@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	"github.com/wzshiming/netflow/netset"
+	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
-	"github.com/wzshiming/tproxy/internal/reserved"
 )
 
 // testDestination is the only address the filter tests redirect.
@@ -60,7 +60,7 @@ func bypassed(cidrs []string, rules spec.Rules) spec.Rules {
 // reservedOf returns the reserved networks of a family.
 func reservedOf(ipv6 bool) []string {
 	var cidrs []string
-	for _, p := range reserved.Prefixes() {
+	for _, p := range rule.ReservedPrefixes() {
 		if p.Addr().Is6() == ipv6 {
 			cidrs = append(cidrs, p.String())
 		}

@@ -19,12 +19,12 @@ import (
 	"github.com/wzshiming/netflow/flowlog"
 	"github.com/wzshiming/netflow/handler/tcp"
 	"github.com/wzshiming/netflow/handler/udp"
+	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/netflow/sniff"
 	"github.com/wzshiming/tproxy/bypass"
 	"github.com/wzshiming/tproxy/internal/capture"
 	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect"
-	"github.com/wzshiming/tproxy/internal/rule"
 )
 
 // Config is tproxy.Config, see there.
@@ -39,14 +39,14 @@ type Config struct {
 // resolved returns cfg with the sets its rules name resolved, see rule.Resolve, and no Sets; it reports why cfg cannot be opened.
 func (cfg Config) resolved() (Config, error) {
 	if err := rule.Check(cfg.Rules, cfg.Sets); err != nil {
-		return Config{}, err
+		return Config{}, fmt.Errorf("tproxy: %w", err)
 	}
 	if err := cfg.Mark.Check(); err != nil {
 		return Config{}, fmt.Errorf("tproxy: %w", err)
 	}
 	rules, err := rule.Resolve(cfg.Rules, cfg.Sets)
 	if err != nil {
-		return Config{}, err
+		return Config{}, fmt.Errorf("tproxy: %w", err)
 	}
 	cfg.Rules, cfg.Sets = rules, nil
 	return cfg, nil
@@ -79,7 +79,7 @@ func (cfg Config) packetTargets() []uint16 {
 
 // of returns cfg for the traffic of family, see rule.Of.
 func (cfg Config) of(family redirect.Family) Config {
-	cfg.Rules = rule.Of(cfg.Rules, family)
+	cfg.Rules = rule.Of(cfg.Rules, family == redirect.IPv6)
 	return cfg
 }
 

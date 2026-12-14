@@ -115,7 +115,7 @@ func TestInboundAnswer(t *testing.T) {
 		expectHeard(t, heard, client.String()+" "+payload)
 		tun.expect(t, netip.MustParseAddrPort(tunServer), client, "answer:"+payload)
 	}
-	expectNothingAtRelay(t, relay)
+	expectNothingAtRelay(t, relay, "answer:")
 
 	// And what the program sends is still redirected.
 	if _, err := local.Write([]byte("outgoing again")); err != nil {
@@ -160,12 +160,21 @@ func expectAtRelay(t *testing.T, relay net.PacketConn, want string) {
 	}
 }
 
-func expectNothingAtRelay(t *testing.T, relay net.PacketConn) {
+// expectNothingAtRelay checks that the relay receives no datagram of the test, one whose payload starts with prefix, for a while.
+// The rules redirect every UDP datagram of the machine, so what its other programs send, such as the QUIC of its services, may reach the relay as well: it is logged and left alone.
+func expectNothingAtRelay(t *testing.T, relay net.PacketConn, prefix string) {
 	t.Helper()
 	buf := make([]byte, 2048)
 	relay.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	if n, from, err := relay.ReadFrom(buf); err == nil {
-		t.Fatalf("the relay received %q from %s", buf[:n], from)
+	for {
+		n, from, err := relay.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		if strings.HasPrefix(string(buf[:n]), prefix) {
+			t.Fatalf("the relay received %q from %s", buf[:n], from)
+		}
+		t.Logf("the relay received %q from %s, which is not of the test", buf[:n], from)
 	}
 }
 

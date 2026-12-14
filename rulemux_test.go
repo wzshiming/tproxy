@@ -7,7 +7,7 @@ import (
 
 	"github.com/wzshiming/netflow"
 	"github.com/wzshiming/netflow/flowtest"
-	"github.com/wzshiming/tproxy/internal/rule"
+	"github.com/wzshiming/netflow/rule"
 )
 
 func TestRuleMux(t *testing.T) {
