@@ -19,12 +19,12 @@ import (
 	"github.com/wzshiming/netflow/flowlog"
 	"github.com/wzshiming/netflow/handler/tcp"
 	"github.com/wzshiming/netflow/handler/udp"
+	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/netflow/sniff"
 	"github.com/wzshiming/tproxy/bypass"
 	"github.com/wzshiming/tproxy/internal/capture"
 	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect"
-	"github.com/wzshiming/netflow/rule"
 )
 
 // Config is tproxy.Config, see there.

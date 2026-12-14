@@ -11,9 +11,9 @@ import (
 	"testing"
 
 	"github.com/wzshiming/netflow/netset"
+	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect/spec"
-	"github.com/wzshiming/netflow/rule"
 )
 
 // testRules returns the rules that redirect the TCP traffic to tcp, the UDP traffic to udp and the DNS queries, whatever server they are sent to, to dns, a port of 0 redirecting nothing, and that let the UDP traffic to the ports of passed through, in the order the backends get them.

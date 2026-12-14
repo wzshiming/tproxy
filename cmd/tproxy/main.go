@@ -20,10 +20,10 @@ import (
 	"syscall"
 
 	"github.com/wzshiming/netflow/relay"
+	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/bypass"
 	"github.com/wzshiming/tproxy/elevated"
-	"github.com/wzshiming/netflow/rule"
 )
 
 // ruleList is the flag of the rules, which are their defaults until a flag sets them.
