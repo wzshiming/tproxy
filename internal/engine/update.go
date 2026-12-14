@@ -47,7 +47,7 @@ func (c *Capture) Update(ctx context.Context, cfg Config) error {
 		}
 		ch, err := c.prepare(ctx, cfg, family)
 		if err != nil {
-			if family == redirect.IPv6 && c.v6 == nil && noIPv6(err) {
+			if family == redirect.IPv6 && c.byFamily[redirect.IPv6] == nil && noIPv6(err) {
 				// The rules capture the IPv6 traffic for the first time, the machine or the backend has none: Open would leave it alone as well.
 				noIPv6Now = true
 				continue
@@ -90,25 +90,9 @@ type familyChange struct {
 	rules redirect.Rules
 }
 
-// family returns the capture of family, nil when no rule captures it.
-func (c *Capture) family(family redirect.Family) *familyCapture {
-	if family == redirect.IPv6 {
-		return c.v6
-	}
-	return c.v4
-}
-
-func (c *Capture) setFamily(family redirect.Family, f *familyCapture) {
-	if family == redirect.IPv6 {
-		c.v6 = f
-	} else {
-		c.v4 = f
-	}
-}
-
 // prepare opens what the capture of family needs for cfg and installs its rules, see familyChange; it returns nil when the family is captured neither before nor after.
 func (c *Capture) prepare(ctx context.Context, cfg Config, family redirect.Family) (*familyChange, error) {
-	prev := c.family(family)
+	prev := c.byFamily[family]
 	cfg = cfg.of(family)
 	captures := cfg.captures(rule.TCP) || cfg.captures(rule.UDP)
 	switch {
@@ -163,7 +147,7 @@ func (ch *familyChange) rollback() error {
 func (ch *familyChange) commit(c *Capture) error {
 	switch {
 	case ch.prev == nil:
-		c.setFamily(ch.family, ch.next)
+		c.byFamily[ch.family] = ch.next
 		if c.serving != nil {
 			ch.next.serve(c.serving)
 			if ch.next.ln != nil {
@@ -172,7 +156,7 @@ func (ch *familyChange) commit(c *Capture) error {
 		}
 		return nil
 	case ch.next == nil:
-		c.setFamily(ch.family, nil)
+		c.byFamily[ch.family] = nil
 		err := machine.remove(ch.prev.rules)
 		ch.prev.stopSockets()
 		return err
