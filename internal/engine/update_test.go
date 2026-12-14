@@ -45,7 +45,7 @@ func TestUpdate(t *testing.T) {
 	if dnsOnly.TCP != 0 || dnsOnly.DNS != withDNS.DNS {
 		t.Fatalf("the rules redirect to %+v, want the DNS relay of the port %d alone", dnsOnly, withDNS.DNS)
 	}
-	if c.v4.ln != nil {
+	if c.byFamily[redirect.IPv4].ln != nil {
 		t.Fatal("the listener is kept without a rule of the TCP traffic")
 	}
 	if conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(ports.TCP)), time.Second); err == nil {
@@ -96,8 +96,8 @@ func TestUpdateFails(t *testing.T) {
 		t.Fatalf("the refused rules redirect to %+v, want a relay of the UDP traffic", refused)
 	}
 	rules.expect(t, 0, ports, refused, ports)
-	if len(c.v4.packets) != 1 || portOf(c.v4.packets[0].pc.LocalAddr()) != ports.DNS {
-		t.Fatalf("the sockets are %v after a failed Update, want the DNS relay of the port %d alone", c.v4.packets, ports.DNS)
+	if len(c.byFamily[redirect.IPv4].packets) != 1 || portOf(c.byFamily[redirect.IPv4].packets[0].pc.LocalAddr()) != ports.DNS {
+		t.Fatalf("the sockets are %v after a failed Update, want the DNS relay of the port %d alone", c.byFamily[redirect.IPv4].packets, ports.DNS)
 	}
 	// The socket of the refused rules is closed again.
 	if pc, err := net.ListenPacket("udp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(refused.UDP))); err != nil {
@@ -148,7 +148,7 @@ func TestUpdateFamilies(t *testing.T) {
 	call := startServe(t, testHandler(dialer, nil, dialer.asked), Config{Rules: v4Only}, testOptions(t))
 	c := call.capture
 	fake.waitRedirects(t, 1)
-	if c.v6 != nil {
+	if c.byFamily[redirect.IPv6] != nil {
 		t.Fatal("the IPv6 traffic is captured without a rule of it")
 	}
 
@@ -167,7 +167,7 @@ func TestUpdateFamilies(t *testing.T) {
 	if err := c.Update(context.Background(), Config{Rules: v4Only}); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if c.v6 != nil {
+	if c.byFamily[redirect.IPv6] != nil {
 		t.Fatal("the IPv6 traffic is still captured without a rule of it")
 	}
 	fake.createdMut.Lock()
@@ -178,7 +178,7 @@ func TestUpdateFamilies(t *testing.T) {
 	if err := c.Update(context.Background(), Config{Rules: testRules(false, false)}); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if c.v6 == nil {
+	if c.byFamily[redirect.IPv6] == nil {
 		t.Fatal("the IPv6 traffic is not captured again")
 	}
 }
@@ -195,7 +195,7 @@ func TestUpdateSets(t *testing.T) {
 	defer c.Close()
 	installed := func() []netip.Prefix {
 		t.Helper()
-		m := c.v4.matcher.Load()
+		m := c.byFamily[redirect.IPv4].matcher.Load()
 		if m == nil || len(m.Rules()) != 1 || m.Rules()[0].Sets != nil {
 			t.Fatalf("the rules of the IPv4 traffic are %v, want the rule of the set office, resolved", m)
 		}
