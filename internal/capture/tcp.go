@@ -76,12 +76,8 @@ func (p *TCP) capture(ctx context.Context, g *sync.WaitGroup, conn net.Conn, tcp
 		return
 	}
 	f := capture.NewFlow("tcp", capture.AddrPortOf(dst), capture.AddrPortOf(tcpConn.RemoteAddr()),
-		func() (net.Conn, error) { return withHalfClose(conn, tcpConn), nil },
-		func() {
-			// The client learns of it the way it would from the destination.
-			_ = tcpConn.SetLinger(0)
-			conn.Close()
-		})
+		func() (net.Conn, error) { return flowConnOf(conn, tcpConn), nil },
+		capture.Refuse{Reject: func() { reset(conn, tcpConn) }})
 	g.Go(func() { capture.Serve(ctx, p.Handler, f, p.answerTimeout(), flowlog.OrDefault(p.Logger)) })
 }
 
@@ -110,18 +106,35 @@ func tcpConnOf(conn net.Conn) *net.TCPConn {
 	return nil
 }
 
-// halfClosing is a wrapped connection that shuts down its sending half with the TCP connection it wraps.
-type halfClosing struct {
+// reset closes conn, which is or wraps tcpConn, with a reset, the way the client would learn from the destination that it refuses the connection.
+func reset(conn net.Conn, tcpConn *net.TCPConn) error {
+	_ = tcpConn.SetLinger(0)
+	return conn.Close()
+}
+
+// flowConn is a wrapped connection, the conn of a "tcp" flow, that shuts down its sending half and resets with the TCP connection it wraps.
+type flowConn struct {
 	net.Conn
 	tcp *net.TCPConn
 }
 
-func (c halfClosing) CloseWrite() error { return c.tcp.CloseWrite() }
+var _ netflow.TCPConn = flowConn{}
 
-// withHalfClose returns conn in a form a handler can pass the end of a direction on to, as the conn of a "tcp" flow has to. A wrapper that cannot shut down its sending half on its own does it with the TCP connection it wraps, tcpConn.
-func withHalfClose(conn net.Conn, tcpConn *net.TCPConn) net.Conn {
-	if _, ok := conn.(interface{ CloseWrite() error }); ok {
-		return conn
+// CloseWrite shuts down the sending half with the wrapper's own CloseWrite, if it has one, or else with the TCP connection.
+func (c flowConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
 	}
-	return halfClosing{Conn: conn, tcp: tcpConn}
+	return c.tcp.CloseWrite()
+}
+
+// Reset closes the connection with a reset.
+func (c flowConn) Reset() error { return reset(c.Conn, c.tcp) }
+
+// flowConnOf returns conn, which is or wraps tcpConn, as the conn of a "tcp" flow, one a handler can end a direction of and reset: tcpConn itself, which can, or else conn with both done with tcpConn.
+func flowConnOf(conn net.Conn, tcpConn *net.TCPConn) net.Conn {
+	if conn == net.Conn(tcpConn) {
+		return tcpConn
+	}
+	return flowConn{Conn: conn, tcp: tcpConn}
 }
