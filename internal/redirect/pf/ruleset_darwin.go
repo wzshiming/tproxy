@@ -223,13 +223,13 @@ func (s ruleset) filterRules(buf *strings.Builder) {
 			}
 			switch {
 			case r.Reject:
-				// The traffic the rule rejects is blocked wherever it leaves through, and its sender told at once: with a reset for TCP, with a port unreachable message of ICMP for UDP. Only the packet that opens a TCP connection is, like the rules that redirect. A datagram the rule rejects keeps its source on lo0, the rule of lo0 comes after every rule that redirects with the rules that let them through, see translatedFrom.
-				flags := ""
+				// The traffic the rule rejects is blocked wherever it leaves through. A TCP connection is refused at once with a reset, only from the packet that opens it on, like the rules that redirect. A datagram is dropped: an unconnected socket, which most of them are, ignores a port unreachable message of ICMP anyway. A datagram the rule rejects keeps its source on lo0, the rule of lo0 comes after every rule that redirects with the rules that let them through, see translatedFrom.
+				block, flags := "block drop", ""
 				if r.Network == spec.TCP {
-					flags = " flags S/SA"
+					block, flags = "block return", " flags S/SA"
 				}
-				fmt.Fprintf(buf, "block return out quick on ! $lo %s proto %s from %s to %s port %s%s\n", f.af, r.Network, src, dst, ports, flags)
-				rule := fmt.Sprintf("block return out quick on $lo %s proto %s from %s to %s port %s%s\n", f.af, r.Network, src, dst, ports, flags)
+				fmt.Fprintf(buf, "%s out quick on ! $lo %s proto %s from %s to %s port %s%s\n", block, f.af, r.Network, src, dst, ports, flags)
+				rule := fmt.Sprintf("%s out quick on $lo %s proto %s from %s to %s port %s%s\n", block, f.af, r.Network, src, dst, ports, flags)
 				if s.translated(i) {
 					passed = append(passed, rule)
 				} else {

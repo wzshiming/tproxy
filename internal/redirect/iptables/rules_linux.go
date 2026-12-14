@@ -78,12 +78,14 @@ func jumpRules(rules spec.Rules) [][]string {
 	return jumps
 }
 
-// rejectMark is the bit of the mark of the connection tracking that the chain of this package sets on a flow the rules reject, for rejectRule to reject it: the nat table cannot reject a packet, the filter table, which sees it after, can. The other bits of the mark are left alone.
+// rejectMark is the bit of the mark of the connection tracking that the chain of this package sets on a flow the rules reject, for rejectRules to refuse it: the nat table cannot reject a packet, the filter table, which sees it after, can. The other bits of the mark are left alone.
 const rejectMark = "0x20000000/0x20000000"
 
-// rejectRule rejects in the filter OUTPUT chain what the chain of this package marked with rejectMark, the packet that opens a flow, of TCP and of UDP alike, as a port no socket listens on: the client is refused at once. The packet is dropped before its flow is tracked, so the next packet of the flow goes through the nat table again.
-// It matches the packet that opens the flow alone: the ICMP error that refuses it is of the same flow, and carries its mark.
-var rejectRule = []string{"-m", "conntrack", "--ctstate", "NEW", "-m", "connmark", "--mark", rejectMark, "-j", "REJECT"}
+// rejectRules refuse in the filter OUTPUT chain what the chain of this package marked with rejectMark, the packet that opens a flow. A TCP connection is rejected as a port no socket listens on, with an ICMP port unreachable message: the client is refused at once, a reset is lost on the loopback interface. A datagram is dropped: an unconnected socket, which most of them are, ignores the message anyway. The packet is dropped before its flow is tracked, so the next packet of the flow goes through the nat table again. The messages of ICMP the rejection sends belong to the flow, they are not new.
+var rejectRules = [][]string{
+	{"-p", "tcp", "-m", "conntrack", "--ctstate", "NEW", "-m", "connmark", "--mark", rejectMark, "-j", "REJECT"},
+	{"-p", "udp", "-m", "conntrack", "--ctstate", "NEW", "-m", "connmark", "--mark", rejectMark, "-j", "DROP"},
+}
 
 // localMatch matches what the machine sends to an address of its own. It is not built into every kernel.
 var localMatch = []string{"-m", "addrtype", "--dst-type", "LOCAL"}
@@ -238,11 +240,15 @@ func rule(prefix []string, spec []string) []string {
 	return append(args, "-m", "comment", "--comment", ruleComment)
 }
 
-// batch is the input of iptables-restore that creates the chain of this package with rules in it, and hooks it into the nat OUTPUT chain with jumps; with reject, it adds rejectRule to the filter OUTPUT chain first, so that it is there before a flow is marked. Every rule carries the comment of this package, see rule.
+// batch is the input of iptables-restore that creates the chain of this package with rules in it, and hooks it into the nat OUTPUT chain with jumps; with reject, it adds rejectRules to the filter OUTPUT chain first, so that it is there before a flow is marked. Every rule carries the comment of this package, see rule.
 func batch(rules, jumps [][]string, reject bool) string {
 	var b strings.Builder
 	if reject {
-		b.WriteString("*filter\n" + strings.Join(rule([]string{"-A", "OUTPUT"}, rejectRule), " ") + "\nCOMMIT\n")
+		b.WriteString("*filter\n")
+		for _, args := range rejectRules {
+			b.WriteString(strings.Join(rule([]string{"-A", "OUTPUT"}, args), " ") + "\n")
+		}
+		b.WriteString("COMMIT\n")
 	}
 	b.WriteString("*nat\n:" + chainName + " - [0:0]\n")
 	for _, args := range rules {

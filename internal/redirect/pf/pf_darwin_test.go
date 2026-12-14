@@ -594,7 +594,7 @@ func TestAnchorRulesetSources(t *testing.T) {
 	}
 }
 
-// TestAnchorRulesetReject checks that a rule that rejects is a rule that lets the traffic through to the translation rules, and blocks it with a return among the filter rules, on lo0 as well, where the TCP rules before it let their traffic through again.
+// TestAnchorRulesetReject checks that a rule that rejects is a rule that lets the traffic through to the translation rules, and blocks it among the filter rules, a TCP connection with a return, a datagram with a drop, on lo0 as well, where the TCP rules before it let their traffic through again.
 func TestAnchorRulesetReject(t *testing.T) {
 	pf := &Redirector{f: ipv4}
 	rules := spec.Rules{
@@ -618,8 +618,8 @@ func TestAnchorRulesetReject(t *testing.T) {
 		"pass out quick on ! $lo inet proto tcp from any to any port 22",
 		"block return out quick on ! $lo inet proto tcp from any to any port 81 flags S/SA",
 		"block return out quick on $lo inet proto tcp from any to any port 81 flags S/SA",
-		"block return out quick on ! $lo inet proto udp from any to any port 443",
-		"block return out quick on $lo inet proto udp from any to any port 443",
+		"block drop out quick on ! $lo inet proto udp from any to any port 443",
+		"block drop out quick on $lo inet proto udp from any to any port 443",
 		"pass out quick on ! $lo route-to $lo inet proto tcp from any to any port 1:65535 flags S/SA keep state",
 		"pass out quick on ! $lo route-to $lo inet proto udp from any to any port 1:65535 no state",
 	}

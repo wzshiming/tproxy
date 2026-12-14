@@ -429,7 +429,7 @@ func readTestLog(t *testing.T, path string) string {
 	return string(data)
 }
 
-// TestReject checks that a rule that rejects marks the connection and returns, and that the table rejects what is marked in a chain of the filter type, only when a rule rejects.
+// TestReject checks that a rule that rejects marks the connection and returns, and that the table rejects the TCP connections that are marked and drops the datagrams in a chain of the filter type, only when a rule rejects.
 func TestReject(t *testing.T) {
 	rules := spec.Rules{
 		{Network: spec.TCP, Ports: []spec.PortRange{{First: 81, Last: 81}}, Reject: true},
@@ -446,7 +446,7 @@ func TestReject(t *testing.T) {
 		}
 	}
 	table := replaceTable(ipv4, mark.Mark{}, rules, true)
-	if !strings.Contains(table, "chain rejects {\n\t\ttype filter hook output priority 0; policy accept;\n\t\tct state new ct mark & 0x20000000 == 0x20000000 reject\n\t}\n") {
+	if !strings.Contains(table, "chain rejects {\n\t\ttype filter hook output priority 0; policy accept;\n\t\tmeta l4proto tcp ct state new ct mark & 0x20000000 == 0x20000000 reject\n\t\tmeta l4proto udp ct state new ct mark & 0x20000000 == 0x20000000 drop\n\t}\n") {
 		t.Errorf("the table of rules that reject has no reject chain:\n%s", table)
 	}
 	if table := replaceTable(ipv4, mark.Mark{}, rules[2:], true); strings.Contains(table, "chain rejects") {

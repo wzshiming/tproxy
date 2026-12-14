@@ -105,8 +105,10 @@ func (r *Redirector) installAtOnce(rules spec.Rules) bool {
 func (r *Redirector) installEach(rules spec.Rules) error {
 	f := r.f
 	if rejects(rules) {
-		if err := f.run(rule([]string{"-t", "filter", "-A", "OUTPUT"}, rejectRule)...); err != nil {
-			return err
+		for _, args := range rejectRules {
+			if err := f.run(rule([]string{"-t", "filter", "-A", "OUTPUT"}, args)...); err != nil {
+				return err
+			}
 		}
 	}
 	if err := f.run("-t", "nat", "-N", chainName); err != nil {
@@ -169,7 +171,7 @@ func addRule(add func(args []string) error, rl spec.Rule, dstSet, srcSet string)
 	return nil
 }
 
-// rejects reports whether a rule rejects traffic, which rejectRule rejects.
+// rejects reports whether a rule rejects traffic, which rejectRules refuse.
 func rejects(rules spec.Rules) bool {
 	return rules.Rejects(spec.TCP) || rules.Rejects(spec.UDP)
 }
@@ -212,9 +214,11 @@ func (r *Redirector) cleanup() error {
 		_ = f.run("-t", "nat", "-F", chain)
 		_ = f.run("-t", "nat", "-X", chain)
 	}
-	for range 16 {
-		if err := f.run(rule([]string{"-t", "filter", "-D", "OUTPUT"}, rejectRule)...); err != nil {
-			break
+	for _, args := range rejectRules {
+		for range 16 {
+			if err := f.run(rule([]string{"-t", "filter", "-D", "OUTPUT"}, args)...); err != nil {
+				break
+			}
 		}
 	}
 	if r.ipset {
@@ -227,8 +231,10 @@ func (r *Redirector) cleanup() error {
 			return fmt.Errorf("failed to remove the jump to the %s chain from the nat OUTPUT chain of %s", jump[len(jump)-1], f.command)
 		}
 	}
-	if f.run(rule([]string{"-t", "filter", "-C", "OUTPUT"}, rejectRule)...) == nil {
-		return fmt.Errorf("failed to remove the rule that rejects the flows the rules reject from the filter OUTPUT chain of %s", f.command)
+	for _, args := range rejectRules {
+		if f.run(rule([]string{"-t", "filter", "-C", "OUTPUT"}, args)...) == nil {
+			return fmt.Errorf("failed to remove a rule that refuses the flows the rules reject from the filter OUTPUT chain of %s", f.command)
+		}
 	}
 	for _, chain := range chains {
 		if f.run("-t", "nat", "-S", chain) == nil {

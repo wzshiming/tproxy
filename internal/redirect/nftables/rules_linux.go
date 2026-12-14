@@ -19,7 +19,7 @@ const (
 	chainName = "output"
 	// natPriority is the priority of the chain, the one the nat OUTPUT chain of iptables has.
 	natPriority = -100
-	// rejectChainName is the chain of the table that rejects what the rules reject, hooked into the filter output hook: a chain of the nat type cannot reject.
+	// rejectChainName is the chain of the table that refuses what the rules reject, hooked into the filter output hook: a chain of the nat type cannot reject.
 	rejectChainName = "rejects"
 	// filterPriority is the priority of the reject chain, the one the filter OUTPUT chain of iptables has.
 	filterPriority = 0
@@ -30,8 +30,11 @@ const (
 // markReject marks the connection of the packet as one the rules reject and leaves the chain.
 const markReject = "ct mark set ct mark | " + rejectMark + " return"
 
-// rejectRule rejects the packet that opens a connection marked by markReject: with the port unreachable message of ICMP, which tells the sender at once, a reset is lost on the loopback interface. The messages of ICMP the rejection sends belong to the connection too, they are not new.
-const rejectRule = "ct state new ct mark & " + rejectMark + " == " + rejectMark + " reject"
+// rejectRules refuse the packet that opens a connection marked by markReject. A TCP connection is rejected with the port unreachable message of ICMP, which tells the client at once, a reset is lost on the loopback interface. A datagram is dropped: an unconnected socket, which most of them are, ignores the message anyway. The messages of ICMP the rejection sends belong to the connection too, they are not new.
+var rejectRules = []string{
+	"meta l4proto tcp ct state new ct mark & " + rejectMark + " == " + rejectMark + " reject",
+	"meta l4proto udp ct state new ct mark & " + rejectMark + " == " + rejectMark + " drop",
+}
 
 // family is one address family of the rules: the family of the table, the matches of the destination and the source addresses and the address a redirect statement sends its traffic to.
 type family struct {
@@ -69,7 +72,11 @@ func replaceTable(f *family, m mark.Mark, rules spec.Rules, local bool) string {
 	}
 	b.WriteString("\t}\n")
 	if rules.Rejects(spec.TCP) || rules.Rejects(spec.UDP) {
-		fmt.Fprintf(&b, "\tchain %s {\n\t\ttype filter hook output priority %d; policy accept;\n\t\t%s\n\t}\n", rejectChainName, filterPriority, rejectRule)
+		fmt.Fprintf(&b, "\tchain %s {\n\t\ttype filter hook output priority %d; policy accept;\n", rejectChainName, filterPriority)
+		for _, rule := range rejectRules {
+			b.WriteString("\t\t" + rule + "\n")
+		}
+		b.WriteString("\t}\n")
 	}
 	b.WriteString("}\n")
 	return b.String()
