@@ -859,8 +859,16 @@ func TestPacketServerListenIdle(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if _, err := listen.opened()[0].WriteTo([]byte("late"), echo); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("writing to the socket of the idle session returned %v, want net.ErrClosed", err)
+	// The session ends before its socket is closed, which may take a moment more.
+	for {
+		_, err := listen.opened()[0].WriteTo([]byte("late"), echo)
+		if errors.Is(err, net.ErrClosed) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("writing to the socket of the idle session returned %v, want net.ErrClosed", err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	if got := roundTripPacket(t, client, relay, "two"); got != "echo:two" {

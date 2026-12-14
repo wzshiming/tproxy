@@ -3,6 +3,8 @@ package e2e
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -43,6 +45,21 @@ func TestE2EDirect(t *testing.T) {
 		return
 	case "machine":
 		dialDirect(t)
+		return
+	}
+
+	side := twoMachines(t)
+	runSides(t, side(networkNS, "destination"), side(machineNS, "machine"))
+}
+
+// TestE2EDirectSniffed checks that a connection the backend captures for a rule that sniffs, and that the rules let through once its client sent what tells its protocol, is relayed to its destination by the capture itself, which the handler never sees: the Dialer of the handler refuses every connection.
+func TestE2EDirectSniffed(t *testing.T) {
+	switch os.Getenv(sideEnv) {
+	case "destination":
+		serveDestination(t)
+		return
+	case "machine":
+		dialDirectSniffed(t)
 		return
 	}
 
@@ -407,6 +424,52 @@ func dialDirect(t *testing.T) {
 		t.Fatalf("the destination saw the client itself at %s, the connection was not captured", seen)
 	}
 	t.Logf("the client is %s, the destination was reached from %s", conn.LocalAddr(), seen)
+}
+
+// refusingDialer refuses every connection.
+type refusingDialer struct{}
+
+func (refusingDialer) DialContext(context.Context, string, string) (net.Conn, error) {
+	return nil, errors.New("the handler dials nothing")
+}
+
+// dialDirectSniffed is the machine whose traffic is captured, see TestE2EDirectSniffed.
+func dialDirectSniffed(t *testing.T) {
+	requirePrivileges(t)
+	runTProxy(t, testOptions{Dialer: refusingDialer{}, Verbose: true, Rules: parseRules(
+		passOutside(testDestination+"/32")+",@local",
+		"pass:ssh",
+		"tcp",
+	)})
+	requireRedirectionInstalled(t)
+
+	hello := []byte("SSH-2.0-tproxy-e2e\r\n")
+	conn := dialDestination(t, testDestinationAddr)
+	if _, err := conn.Write(hello); err != nil {
+		t.Fatalf("failed to send the version of SSH: %v", err)
+	}
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	reader := bufio.NewReader(conn)
+	seen, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("the destination did not answer: %v", err)
+	}
+	if seen = strings.TrimSpace(seen); seen == conn.LocalAddr().String() {
+		t.Fatalf("the destination saw the client itself at %s, the connection was not captured", seen)
+	}
+	got := make([]byte, len(hello))
+	if _, err := io.ReadFull(reader, got); err != nil || !bytes.Equal(got, hello) {
+		t.Fatalf("the destination echoed %q, %v, want the version of SSH", got, err)
+	}
+	t.Logf("the client is %s, the destination was reached from %s", conn.LocalAddr(), seen)
+
+	// A connection of another protocol goes to the handler, whose Dialer refuses it.
+	other := dialDestination(t, testDestinationAddr)
+	other.Write([]byte("hello-other"))
+	other.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if n, err := other.Read(make([]byte, 1)); err == nil {
+		t.Fatalf("the connection the handler cannot dial was answered with %d bytes", n)
+	}
 }
 
 // dialBeforeProxy is the machine whose traffic is captured, with a connection that is older than the proxy.

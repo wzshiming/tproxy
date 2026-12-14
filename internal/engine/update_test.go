@@ -195,7 +195,7 @@ func TestUpdateSets(t *testing.T) {
 	defer c.Close()
 	installed := func() []netip.Prefix {
 		t.Helper()
-		m := c.v4.named.Load()
+		m := c.v4.matcher.Load()
 		if m == nil || len(m.Rules()) != 1 || m.Rules()[0].Sets != nil {
 			t.Fatalf("the rules of the IPv4 traffic are %v, want the rule of the set office, resolved", m)
 		}

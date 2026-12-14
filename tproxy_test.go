@@ -17,7 +17,7 @@ func TestDefaultConfig(t *testing.T) {
 	for _, r := range cfg.Rules {
 		texts = append(texts, r.String())
 	}
-	if want := []string{"pass->reserved,local", "pass:udp:67-68,137-138,1900,5353", "tcp"}; !slices.Equal(texts, want) {
+	if want := []string{"pass->@reserved,@local", "pass:udp->67..68,137..138,1900,5353", "tcp"}; !slices.Equal(texts, want) {
 		t.Errorf("the default rules are %q, want %q", texts, want)
 	}
 	for _, test := range []struct {
@@ -39,7 +39,7 @@ func TestDefaultConfig(t *testing.T) {
 
 // TestDecideSets checks that Decide knows the sets of the Config, and that a rule of a set the Config has not matches nothing.
 func TestDecideSets(t *testing.T) {
-	office, err := ParseRule("tcp->office")
+	office, err := ParseRule("tcp->@office")
 	if err != nil {
 		t.Fatal(err)
 	}

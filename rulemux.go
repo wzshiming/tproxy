@@ -16,7 +16,7 @@ import (
 //	rules.Handle("", direct)
 //	err := tproxy.Serve(ctx, c, &rules, tproxy.Options{})
 //
-// A pattern is the Name of a rule, such as "office" for the rule tcp->10.0.0.0/8#office, or "" for any flow: those of the rules without a name, and those of a name no other pattern has.
+// A pattern is the Name of a rule, such as "office" for the rule office=tcp->10.0.0.0/8, or "" for any flow: those of the rules without a name, and those of a name no other pattern has.
 //
 // A RuleMux is a netflow.Handler, so one can serve a pattern of a netflow.ServeMux or of a netflow.DomainMux, and they a pattern of a RuleMux, to dispatch the flows of a rule by their network, destination or domain.
 //

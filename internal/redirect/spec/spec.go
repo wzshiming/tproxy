@@ -128,11 +128,14 @@ func (r Rule) String() string {
 	return b.String()
 }
 
-// portsString returns the ports separated by ",".
+// portsString returns the ports separated by ",", a range with ".." between its first and its last port, as the rules write them.
 func portsString(ranges []PortRange) string {
 	ports := make([]string, len(ranges))
 	for i, p := range ranges {
-		ports[i] = p.String()
+		ports[i] = strconv.Itoa(int(p.First))
+		if p.Last != p.First {
+			ports[i] += ".." + strconv.Itoa(int(p.Last))
+		}
 	}
 	return strings.Join(ports, ",")
 }

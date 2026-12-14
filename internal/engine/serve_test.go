@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/wzshiming/netflow"
 	"github.com/wzshiming/netflow/flowlog"
+	"github.com/wzshiming/netflow/flowtest"
 	"github.com/wzshiming/netflow/handler/tcp"
 	"github.com/wzshiming/netflow/handler/udp"
 	"github.com/wzshiming/netflow/netset"
@@ -425,6 +427,37 @@ func TestOpenFails(t *testing.T) {
 		t.Fatalf("open after the failure: %v", err)
 	}
 	c.Close()
+}
+
+// TestOpenSniffed checks the rules of the backends for rules that sniff, see rule.Kernel: those that capture or reject without their protocol, and without their destinations where they have domains, those that let the traffic through left out; and that the rules are kept for the flows, which are sniffed.
+func TestOpenSniffed(t *testing.T) {
+	useFakeMachine(t)
+	rules := mustParse(t, "pass->@reserved", "pass:tls->example.com", "reject:quic->*.ads.example", "tls->10.0.0.0/8:443,example.net:443", "tcp->22")
+	c, err := open(context.Background(), Config{Rules: rules})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer c.Close()
+	if len(c.v4.installed) == 0 || len(c.v4.installed[0].Destinations) == 0 {
+		t.Fatalf("the rules of the backend are %v, want the reserved networks let through first", c.v4.installed)
+	}
+	var got []string
+	for _, r := range c.v4.installed {
+		got = append(got, fmt.Sprintf("%s %v %v to=%v", r.Network, r.Ports, r.Destinations, r.To != 0))
+	}
+	want := []string{
+		fmt.Sprintf("tcp [] %v to=false", c.v4.installed[0].Destinations),
+		fmt.Sprintf("udp [] %v to=false", c.v4.installed[0].Destinations),
+		"udp [] [] to=true",
+		"tcp [443] [] to=true",
+		"tcp [22] [] to=true",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("the rules of the backend are\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if c.v4.matcher.Load() == nil || c.v6 != nil && c.v6.matcher.Load() == nil {
+		t.Error("the rules that sniff are not kept for the flows")
+	}
 }
 
 // TestOpenDestinations checks the rules of the backends of each family: a rule of both networks becomes one of each, the destinations of a rule are those of the family in the simplest form, sorted, those of IPv4 mapped into IPv6 taken for IPv4, and a rule of destinations of the other family alone is left out.
@@ -842,7 +875,8 @@ func TestOpenRules(t *testing.T) {
 		{Network: rule.UDP, Ports: single(5353), Action: rule.Pass},
 		{Network: rule.UDP, Ports: []rule.PortRange{{First: 8000, Last: 8999}}},
 		{Network: rule.UDP, Ports: single(53)},
-		{Network: rule.UDP, Ports: single(443)},
+		// The backends capture the traffic of a reject rule as they do that of a capture rule, the capture rejects it.
+		{Network: rule.UDP, Ports: single(443), Action: rule.Reject},
 	}}
 	c, err := open(context.Background(), cfg)
 	if err != nil {
@@ -873,6 +907,17 @@ func TestOpenRules(t *testing.T) {
 	}
 }
 
+// flowRule returns the rule of f that captured flow, as serveRules finds it without sniffing, and whether it knows one.
+func flowRule(f *familyCapture, flow netflow.Flow) (rule.Rule, bool) {
+	m := f.matcher.Load()
+	if m == nil {
+		return rule.Rule{}, false
+	}
+	t, known := f.traffic(m, flow)
+	r, ok, _ := ruleOf(m, t, known)
+	return r, ok
+}
+
 // targetFlow is a flow of a network from a client to a target, it serves nothing else.
 type targetFlow struct {
 	netflow.Flow
@@ -887,23 +932,12 @@ func (f targetFlow) Client() netip.AddrPort { return f.client }
 
 // TestRuleName checks the name of the rule a flow is told it was captured by: the first rule that matches its target, the addresses of the machine included, none for a rule without a name, and for a target the backend could not tell the first rule of its port.
 func TestRuleName(t *testing.T) {
-	parse := func(texts ...string) []rule.Rule {
-		var rules []rule.Rule
-		for _, text := range texts {
-			r, err := rule.Parse(text)
-			if err != nil {
-				t.Fatalf("Parse(%q): %v", text, err)
-			}
-			rules = append(rules, r)
-		}
-		return rules
-	}
 	old := isLocal
 	isLocal = func(addr netip.Addr) bool { return addr == netip.MustParseAddr("192.168.1.5") }
 	t.Cleanup(func() { isLocal = old })
 
 	f := &familyCapture{family: redirect.IPv4}
-	f.setNamed(rule.Of(parse("udp:53<-172.16.0.0/12,5353#mdns-dns", "udp:53->198.51.100.0/24#vpn-dns", "udp:53#dns", "pass->10.0.0.0/8", "tcp:8080->local#self", "tcp->192.0.2.0/24#office", "tcp<-172.16.0.0/12#wifi", "tcp<-6000-6999#game", "tcp"), redirect.IPv4))
+	f.setMatcher(rule.Of(mustParse(t, "mdns-dns=udp->53<-172.16.0.0/12:5353", "vpn-dns=udp->198.51.100.0/24:53", "dns=udp->53", "pass->10.0.0.0/8", "self=tcp->@local:8080", "office=tcp->192.0.2.0/24", "wifi=tcp<-172.16.0.0/12", "game=tcp<-6000..6999", "tcp"), redirect.IPv4))
 	for _, test := range []struct {
 		network, target, want string
 		client                string
@@ -928,16 +962,128 @@ func TestRuleName(t *testing.T) {
 			test.client = "192.168.1.5:40000"
 		}
 		flow := targetFlow{network: test.network, target: netip.MustParseAddrPort(test.target), client: netip.MustParseAddrPort(test.client)}
-		if got := f.ruleName(flow); got != test.want {
-			t.Errorf("the rule of %s %s is named %q, want %q", test.network, test.target, got, test.want)
+		if r, _ := flowRule(f, flow); r.Name != test.want {
+			t.Errorf("the rule of %s %s is named %q, want %q", test.network, test.target, r.Name, test.want)
 		}
 	}
 
 	var got string
-	h := f.nameFlows(netflow.HandlerFunc(func(ctx context.Context, _ netflow.Flow) { got = rule.NameOf(ctx) }))
+	h := f.serveRules(netflow.HandlerFunc(func(ctx context.Context, _ netflow.Flow) { got = rule.NameOf(ctx) }), 0)
 	h.ServeFlow(context.Background(), targetFlow{network: "tcp", target: netip.MustParseAddrPort("192.0.2.7:443")})
 	if got != "office" {
 		t.Errorf("the handler was told the rule %q, want office", got)
+	}
+}
+
+// rejectFlow is a targetFlow that remembers whether it was rejected.
+type rejectFlow struct {
+	targetFlow
+	rejected *bool
+}
+
+func (f rejectFlow) Reject() { *f.rejected = true }
+
+// TestServeRulesReject checks that the flows of a reject rule are rejected and never reach the handler, that the others do, and that a flow whose target the backend could not tell is rejected only when no capture rule of its port may have taken it, see rule.Matcher.OfPort.
+func TestServeRulesReject(t *testing.T) {
+	rules := mustParse(t, "reject:udp->443", "reject:udp->192.0.2.0/24:53", "udp->53", "reject:tcp->198.51.100.0/24", "reject:udp->853", "tcp")
+	f := &familyCapture{family: redirect.IPv4}
+	f.setMatcher(rule.Of(rules, redirect.IPv4))
+	for _, test := range []struct {
+		network, target string
+		rejected        bool
+	}{
+		{"udp", "1.1.1.1:443", true},
+		{"udp", "0.0.0.0:443", true},
+		{"udp", "192.0.2.1:53", true},
+		{"udp", "1.1.1.1:53", false},
+		{"udp", "0.0.0.0:53", false},
+		{"udp", "0.0.0.0:853", true},
+		{"tcp", "198.51.100.7:443", true},
+		{"tcp", "1.2.3.4:443", false},
+	} {
+		var rejected, served bool
+		h := f.serveRules(netflow.HandlerFunc(func(context.Context, netflow.Flow) { served = true }), 0)
+		flow := rejectFlow{targetFlow{network: test.network, target: netip.MustParseAddrPort(test.target), client: netip.MustParseAddrPort("192.168.1.5:40000")}, &rejected}
+		h.ServeFlow(context.Background(), flow)
+		if rejected != test.rejected || served == test.rejected {
+			t.Errorf("the flow of %s to %s was rejected %v and served %v, want rejected %v", test.network, test.target, rejected, served, test.rejected)
+		}
+	}
+
+	f.setMatcher(rule.Of(rules[2:3], redirect.IPv4))
+	if f.matcher.Load() != nil {
+		t.Error("the rules without a name and without a reject rule are kept for the flows")
+	}
+}
+
+// TestServeRulesSniff checks that the flows whose rule depends on their protocol or their domain are sniffed and served as that rule says: rejected, handed to the handler with their name and their domain, or relayed to their target where the rules let them through; the others are not sniffed.
+func TestServeRulesSniff(t *testing.T) {
+	rules := mustParse(t, "reject:tls->*.ads.example", "pass:ssh", "web=http->*.example.com", "pass->example.org", "strange=tcp:unknown->443", "tcp")
+	type served struct{ by, name, domain string }
+	got := make(chan served, 1)
+	handler := func(by string) netflow.Handler {
+		return netflow.HandlerFunc(func(ctx context.Context, flow netflow.Flow) {
+			got <- served{by, rule.NameOf(ctx), netflow.Domain(ctx)}
+			if conn, err := netflow.Accept(flow); err == nil {
+				conn.Close()
+			}
+		})
+	}
+	f := &familyCapture{family: redirect.IPv4, direct: handler("direct")}
+	f.setMatcher(rule.Of(rules, redirect.IPv4))
+	h := f.serveRules(handler("handler"), 200*time.Millisecond)
+
+	hello := func(name string) func(net.Conn) {
+		return func(c net.Conn) { tls.Client(c, &tls.Config{ServerName: name}).Handshake() }
+	}
+	write := func(s string) func(net.Conn) { return func(c net.Conn) { c.Write([]byte(s)) } }
+	type sniffTest struct {
+		name string
+		send func(net.Conn)
+		want served
+	}
+	tests := []sniffTest{
+		{"tls of a domain the rules reject", hello("x.ads.example"), served{}},
+		{"tls of another domain", hello("www.example.net"), served{"handler", "", "www.example.net"}},
+		{"ssh", write("SSH-2.0-test\r\n"), served{"direct", "", ""}},
+		{"http of a domain the rules name", write("GET / HTTP/1.1\r\nHost: www.example.com\r\n\r\n"), served{"handler", "web", "www.example.com"}},
+		{"http of a domain the rules let through", write("GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"), served{"direct", "", "example.org"}},
+		{"another protocol", write("hello"), served{"handler", "strange", ""}},
+		{"a client that sends nothing", func(net.Conn) {}, served{"handler", "strange", ""}},
+	}
+	// A flow whose target the backend could not tell is matched by its port and what sniffing finds as well, and what the rules let through goes to the handler, which the target cannot be relayed to.
+	for _, target := range []string{"1.2.3.4:443", "0.0.0.0:443"} {
+		for _, test := range tests {
+			if test.want.by == "direct" && target == "0.0.0.0:443" {
+				test.want.by = "handler"
+			}
+			t.Run(target+" "+test.name, func(t *testing.T) {
+				conn, client := net.Pipe()
+				defer client.Close()
+				go test.send(client)
+				flow := flowtest.NewFlow("tcp", netip.MustParseAddrPort(target), netip.MustParseAddrPort("192.168.1.5:40000"), conn)
+				h.ServeFlow(t.Context(), flow)
+				select {
+				case s := <-got:
+					if s != test.want {
+						t.Errorf("the flow was served %+v, want %+v", s, test.want)
+					}
+				default:
+					if test.want != (served{}) {
+						t.Errorf("the flow was not served, want %+v", test.want)
+					}
+				}
+			})
+		}
+	}
+
+	// A flow whose rule needs no sniffing is handed over as it is.
+	f.setMatcher(rule.Of(rules[:3], redirect.IPv4))
+	flow := flowtest.NewFlow("tcp", netip.MustParseAddrPort("1.2.3.4:443"), netip.MustParseAddrPort("192.168.1.5:40000"), nil)
+	direct := netflow.HandlerFunc(func(_ context.Context, f netflow.Flow) { got <- served{by: "handler"}; f.Reject() })
+	f.serveRules(direct, 0).ServeFlow(t.Context(), targetFlow{Flow: flow, network: "udp", target: netip.MustParseAddrPort("1.2.3.4:443")})
+	if s := <-got; s.by != "handler" || flow.Accepted() {
+		t.Errorf("a flow no rule sniffs was served %+v, accepted %v, want handed over unaccepted", s, flow.Accepted())
 	}
 }
 
@@ -954,7 +1100,7 @@ func (s sourcer) FlowSource(network string, client, target netip.AddrPort) (neti
 
 // TestRuleNameSource checks that the rules of sources are matched with the source of a flow the backend tells, which its client is not where the backend does not keep it, and match no flow whose source the backend does not know.
 func TestRuleNameSource(t *testing.T) {
-	r, err := rule.Parse("tcp<-192.168.1.0/24#lan")
+	r, err := rule.Parse("lan=tcp<-192.168.1.0/24")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -962,7 +1108,7 @@ func TestRuleNameSource(t *testing.T) {
 		netip.MustParseAddrPort("1.2.3.4:443"): netip.MustParseAddrPort("192.168.1.5:50000"),
 		netip.MustParseAddrPort("1.2.3.5:443"): netip.MustParseAddrPort("10.0.0.5:50000"),
 	}}}
-	f.setNamed(rule.Of([]rule.Rule{r}, redirect.IPv4))
+	f.setMatcher(rule.Of([]rule.Rule{r}, redirect.IPv4))
 	for _, test := range []struct{ target, want string }{
 		{"1.2.3.4:443", "lan"},
 		{"1.2.3.5:443", ""},
@@ -971,8 +1117,8 @@ func TestRuleNameSource(t *testing.T) {
 		// The client is the one the reflection of Windows hands out: the address of the destination.
 		target := netip.MustParseAddrPort(test.target)
 		flow := targetFlow{network: "tcp", target: target, client: netip.AddrPortFrom(target.Addr(), 50000)}
-		if got := f.ruleName(flow); got != test.want {
-			t.Errorf("the rule of the flow to %s is named %q, want %q", test.target, got, test.want)
+		if r, _ := flowRule(f, flow); r.Name != test.want {
+			t.Errorf("the rule of the flow to %s is named %q, want %q", test.target, r.Name, test.want)
 		}
 	}
 }
@@ -1004,4 +1150,18 @@ func TestOpenMark(t *testing.T) {
 	if len(got) != 0 {
 		t.Fatalf("rules were installed for a Mark that was refused: %+v", got)
 	}
+}
+
+// mustParse returns the rules of texts, see rule.Parse, and fails t when one is no rule.
+func mustParse(t *testing.T, texts ...string) []rule.Rule {
+	t.Helper()
+	rules := make([]rule.Rule, len(texts))
+	for i, text := range texts {
+		r, err := rule.Parse(text)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", text, err)
+		}
+		rules[i] = r
+	}
+	return rules
 }

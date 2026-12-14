@@ -17,12 +17,12 @@ func TestRuleMux(t *testing.T) {
 	}
 	m := &RuleMux{}
 	m.Handle("office", handler("office"))
-	m.HandleFunc("dns.v4", handler("dns.v4").ServeFlow)
+	m.HandleFunc("dns-v4", handler("dns-v4").ServeFlow)
 	m.Handle("", handler("any"))
 
 	for _, test := range []struct{ name, want string }{
 		{"office", "office"},
-		{"dns.v4", "dns.v4"},
+		{"dns-v4", "dns-v4"},
 		{"other", "any"},
 		{"", "any"},
 		// Names are matched as they are written.
