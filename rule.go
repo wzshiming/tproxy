@@ -112,7 +112,22 @@ func ParseRule(s string) (Rule, error) {
 // The reserved blocks are such as 10.0.0.0/8, 127.0.0.0/8, 192.168.0.0/16, fc00::/7 and fe80::/10; the NAT64 prefix 64:ff9b::/96 is not among them: an IPv6-only network reaches the IPv4 Internet through it.
 // Each call returns rules of its own.
 func DefaultRules() []Rule {
-	return rule.Defaults()
+	rules := make([]Rule, len(defaultRules))
+	for i, text := range defaultRules {
+		r, err := rule.Parse(text)
+		if err != nil {
+			panic(err)
+		}
+		rules[i] = r
+	}
+	return rules
+}
+
+// defaultRules are the rules of DefaultRules, in the form ParseRule reads.
+var defaultRules = []string{
+	"pass->@reserved,@local",
+	"pass:udp->67..68,137..138,1900,5353",
+	"tcp",
 }
 
 // RuleName returns the Name of the rule that captured the flow of ctx, the ctx Serve hands the handler the flow with; empty when the rule has none.

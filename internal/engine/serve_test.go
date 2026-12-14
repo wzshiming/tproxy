@@ -930,7 +930,7 @@ func (f targetFlow) Client() netip.AddrPort { return f.client }
 // TestRuleName checks the name of the rule a flow is told it was captured by: the first rule that matches its target, the addresses of the machine included, none for a rule without a name, and for a target the backend could not tell the first rule of its port.
 func TestRuleName(t *testing.T) {
 	f := &familyCapture{family: redirect.IPv4, isLocal: func(addr netip.Addr) bool { return addr == netip.MustParseAddr("192.168.1.5") }}
-	f.setMatcher(rule.Of(mustParse(t, "mdns-dns=udp->53<-172.16.0.0/12:5353", "vpn-dns=udp->198.51.100.0/24:53", "dns=udp->53", "pass->10.0.0.0/8", "self=tcp->@local:8080", "office=tcp->192.0.2.0/24", "wifi=tcp<-172.16.0.0/12", "game=tcp<-6000..6999", "tcp"), false))
+	f.setMatcher(ofFamily(mustParse(t, "mdns-dns=udp->53<-172.16.0.0/12:5353", "vpn-dns=udp->198.51.100.0/24:53", "dns=udp->53", "pass->10.0.0.0/8", "self=tcp->@local:8080", "office=tcp->192.0.2.0/24", "wifi=tcp<-172.16.0.0/12", "game=tcp<-6000..6999", "tcp"), false))
 	for _, test := range []struct {
 		network, target, want string
 		client                string
@@ -976,12 +976,12 @@ type rejectFlow struct {
 
 func (f rejectFlow) Reject() { *f.rejected = true }
 
-// TestServeRulesReject checks that the flows of a reject rule are rejected and never reach the handler, that the others do, and that a flow whose target the backend could not tell is rejected only when no capture rule of its port may have taken it, see rule.Matcher.OfPort.
+// TestServeRulesReject checks that the flows of a reject rule are rejected and never reach the handler, that the others do, and that a flow whose target the backend could not tell is rejected only when no capture rule of its port may have taken it, see ofPort.
 func TestServeRulesReject(t *testing.T) {
 	// The backends reject what these rules reject themselves; the capture matches them all the same once one has a name, for a flow the backend let through to it, as one it could not tell the target of.
 	rules := mustParse(t, "reject:udp->443", "reject:udp->192.0.2.0/24:53", "dns=udp->53", "reject:tcp->198.51.100.0/24", "reject:udp->853", "tcp")
 	f := &familyCapture{family: redirect.IPv4}
-	f.setMatcher(rule.Of(rules, false))
+	f.setMatcher(ofFamily(rules, false))
 	for _, test := range []struct {
 		network, target string
 		rejected        bool
@@ -1004,7 +1004,7 @@ func TestServeRulesReject(t *testing.T) {
 		}
 	}
 
-	f.setMatcher(rule.Of(mustParse(t, "reject:udp->443", "udp->53", "tcp"), false))
+	f.setMatcher(ofFamily(mustParse(t, "reject:udp->443", "udp->53", "tcp"), false))
 	if f.matcher.Load() != nil {
 		t.Error("the rules without a name and without a rule that sniffs are kept for the flows, which the backends decide alone")
 	}
@@ -1024,7 +1024,7 @@ func TestServeRulesSniff(t *testing.T) {
 		})
 	}
 	f := &familyCapture{family: redirect.IPv4, direct: handler("direct")}
-	f.setMatcher(rule.Of(rules, false))
+	f.setMatcher(ofFamily(rules, false))
 	h := f.serveRules(handler("handler"), 200*time.Millisecond)
 
 	hello := func(name string) func(net.Conn) {
@@ -1072,7 +1072,7 @@ func TestServeRulesSniff(t *testing.T) {
 	}
 
 	// A flow whose rule needs no sniffing is handed over as it is.
-	f.setMatcher(rule.Of(rules[:3], false))
+	f.setMatcher(ofFamily(rules[:3], false))
 	flow := flowtest.NewFlow("tcp", netip.MustParseAddrPort("1.2.3.4:443"), netip.MustParseAddrPort("192.168.1.5:40000"), nil)
 	direct := netflow.HandlerFunc(func(_ context.Context, f netflow.Flow) { got <- served{by: "handler"}; f.Reject() })
 	f.serveRules(direct, 0).ServeFlow(t.Context(), targetFlow{Flow: flow, network: "udp", target: netip.MustParseAddrPort("1.2.3.4:443")})
@@ -1102,7 +1102,7 @@ func TestRuleNameSource(t *testing.T) {
 		netip.MustParseAddrPort("1.2.3.4:443"): netip.MustParseAddrPort("192.168.1.5:50000"),
 		netip.MustParseAddrPort("1.2.3.5:443"): netip.MustParseAddrPort("10.0.0.5:50000"),
 	}}}
-	f.setMatcher(rule.Of([]rule.Rule{r}, false))
+	f.setMatcher(ofFamily([]rule.Rule{r}, false))
 	for _, test := range []struct{ target, want string }{
 		{"1.2.3.4:443", "lan"},
 		{"1.2.3.5:443", ""},
