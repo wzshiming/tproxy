@@ -68,7 +68,7 @@ func (cfg Config) packetTargets() []uint16 {
 		if !r.Network.Matches(rule.UDP) || r.Action != rule.Capture {
 			continue
 		}
-		target := single(r)
+		target := redirect.Rule{Ports: r.Ports}.Single()
 		if slices.Contains(targets, target) {
 			continue
 		}
@@ -232,15 +232,15 @@ func kernelRules(cfg Config, tcp int, udp func(target uint16) int) redirect.Rule
 	rules := make(redirect.Rules, 0, len(installed))
 	for _, r := range installed {
 		for _, network := range r.Network.Networks() {
-			to := 0
+			kr := redirect.Rule{Network: string(network), Ports: r.Ports, Destinations: r.Destinations, Local: r.Local, SourcePorts: r.SourcePorts, Sources: r.Sources, Reject: r.Action == rule.Reject}
 			switch {
 			case r.Action != rule.Capture:
 			case network == rule.TCP:
-				to = tcp
+				kr.To = tcp
 			case network == rule.UDP:
-				to = udp(single(r))
+				kr.To = udp(kr.Single())
 			}
-			rules = append(rules, redirect.Rule{Network: string(network), Ports: r.Ports, Destinations: r.Destinations, Local: r.Local, SourcePorts: r.SourcePorts, Sources: r.Sources, To: to, Reject: r.Action == rule.Reject})
+			rules = append(rules, kr)
 		}
 	}
 	return rules
