@@ -404,9 +404,9 @@ func TestCheckDNSFlags(t *testing.T) {
 		if err := fs.Parse(test.args); err != nil {
 			t.Fatalf("Parse(%q): %v", test.args, err)
 		}
-		err := checkDNSFlags(fs, test.rules)
+		err := flags.CheckDNS(fs, test.rules, "")
 		if (err == nil) != test.ok {
-			t.Errorf("checkDNSFlags(%q, %v) = %v, want ok %v", test.args, test.rules, err, test.ok)
+			t.Errorf("flags.CheckDNS(%q, %v) = %v, want ok %v", test.args, test.rules, err, test.ok)
 		}
 	}
 }
