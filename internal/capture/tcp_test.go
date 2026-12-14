@@ -364,6 +364,12 @@ func serveTCP(t *testing.T, h netflow.Handler, dst net.Addr, answerTimeout time.
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
+	return serveTCPOn(t, ln, h, dst, answerTimeout)
+}
+
+// serveTCPOn serves the connections of ln as serveTCP does.
+func serveTCPOn(t *testing.T, ln net.Listener, h netflow.Handler, dst net.Addr, answerTimeout time.Duration) net.Listener {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	capture := &TCP{
@@ -422,6 +428,27 @@ func TestTCPFlow(t *testing.T) {
 // TestTCPReject checks that a rejected flow resets the client.
 func TestTCPReject(t *testing.T) {
 	ln := serveTCP(t, netflow.RejectHandler(), &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 80}, 0)
+	assertReset(t, ln)
+}
+
+// TestTCPResetOfAWrappedConn checks that the Reset of an accepted conn that wraps the TCP connection resets the client, and its CloseWrite ends what the client reads.
+func TestTCPResetOfAWrappedConn(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	wrapped := &wrappingListener{Listener: inner, wrap: func(conn net.Conn) net.Conn { return &wrappedConn{Conn: conn} }}
+	ln := serveTCPOn(t, wrapped, netflow.HandlerFunc(func(_ context.Context, f netflow.Flow) {
+		conn, err := f.(netflow.TCPFlow).AcceptTCP()
+		if err != nil {
+			t.Errorf("AcceptTCP: %v", err)
+			return
+		}
+		if _, ok := conn.(flowConn); !ok {
+			t.Errorf("the conn of a wrapped connection is a %T, want a flowConn", conn)
+		}
+		conn.Reset()
+	}), &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 80}, 0)
 	assertReset(t, ln)
 }
 
