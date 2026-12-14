@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/wzshiming/elevate"
+	"github.com/wzshiming/netflow/flags"
 	"github.com/wzshiming/netflow/relay"
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/elevated"
@@ -395,7 +396,7 @@ func TestCheckDNSFlags(t *testing.T) {
 	} {
 		fs := flag.NewFlagSet("tproxy", flag.ContinueOnError)
 		var c relay.Config
-		relayFlags(fs, &c)
+		flags.Relay(fs, &c)
 		if err := fs.Parse(test.args); err != nil {
 			t.Fatalf("Parse(%q): %v", test.args, err)
 		}

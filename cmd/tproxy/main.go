@@ -19,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/wzshiming/netflow/flags"
 	"github.com/wzshiming/netflow/relay"
 	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/tproxy"
@@ -190,7 +191,8 @@ func parseFlags(args []string) settings {
 		return errors.New("want a single range")
 	})
 	flag.BoolVar(&s.clean, "clean", false, "remove the rules left over by an earlier run and exit")
-	relayFlags(flag.CommandLine, &s.relay)
+	flags.Relay(flag.CommandLine, &s.relay)
+	flag.Lookup("sniff-timeout").Usage = "how long -sniff, and a rule of a protocol or of domains, wait for the client to send what tells the domain and the protocol (0 means 300ms)"
 	// The flag set exits on an argument that is no flag of it, and on -h.
 	flag.CommandLine.Parse(args)
 	if flag.NArg() != 0 {
