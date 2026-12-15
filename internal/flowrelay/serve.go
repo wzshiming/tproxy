@@ -1,5 +1,5 @@
 // Package flowrelay relays the flows of a capture of package tproxy from a helper with administrator privileges to the process that serves them, the Serve of package elevated:
-// the helper, the Run of a Relayer, opens the capture and relays each flow over loopback, and the process serves them with its own handler, opens its sockets out of the capture through the helper with Escape, and changes the rules of the capture with Capture.Update.
+// the helper, the Run of a Relayer, opens the capture and relays each flow over loopback, or passes the socket of a TCP flow itself where sockets pass, see passing.go, and the process serves them with its own handler, opens its sockets out of the capture through the helper with Escape, and changes the rules of the capture with Capture.Update.
 // It knows nothing of how the helper gets its privileges: Options.Run runs it, in a child or in the very process.
 package flowrelay
 
@@ -15,6 +15,7 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -49,7 +50,7 @@ type Options struct {
 
 // The lines the helper of Serve says to it among those it logs.
 const (
-	// helloLine, the address of its socket service and its secret in hex, comes first.
+	// helloLine, the address of its socket service, its secret in hex and, where it listens on one, the path of its Unix socket, see passing.go, comes first.
 	helloLine = "tproxy-elevated-relay"
 	// upLine, the backend of the capture, comes once the capture is open.
 	upLine = "tproxy-elevated-up"
@@ -59,7 +60,8 @@ const (
 const defaultAnswerTimeout = 30 * time.Second
 
 // Serve captures the traffic cfg describes in the helper opts.Run runs and serves each of its flows with handler in this process, until ctx ends or the capture stops: it is Start, then Wait.
-// The helper opens the capture with tproxy.Open and serves it with tproxy.Serve, relaying each flow to this process over loopback, so handler is that of this process, with its state, whether the helper runs in a child or in this very process:
+// The helper opens the capture with tproxy.Open and serves it with tproxy.Serve, relaying each flow to this process over loopback, so handler is that of this process, with its state, whether the helper runs in a child or in this very process;
+// on Linux and macOS it passes the socket of a TCP flow to this process instead, over a Unix socket in a directory only this user may enter, which neither process then copies the bytes of:
 // a TCP flow is a stream, half-closes and resets passed on both ways, and a UDP flow carries its datagrams with the addresses they were sent to and from; a flow refused with Reject, Drop or RejectICMP is refused so in the helper.
 // The sockets handler and the rest of this process open while the traffic is captured have to stay out of the capture: opts.Escape opens them through the helper, whose sockets are those of package bypass of cfg.Mark.
 //
@@ -110,9 +112,9 @@ func Start(ctx context.Context, cfg tproxy.Config, handler netflow.Handler, opts
 	}
 	inner, cancel := context.WithCancel(ctx)
 	c := &Capture{ctx: ctx, cancel: cancel, up: make(chan struct{}), done: make(chan struct{})}
-	server := &flowServer{ln: ln, handler: handler, answerTimeout: answerTimeout, logger: logger, ready: make(chan struct{})}
+	server := &flowServer{handler: handler, answerTimeout: answerTimeout, logger: logger, ready: make(chan struct{})}
 	var served sync.WaitGroup
-	served.Go(func() { server.serve(inner) })
+	served.Go(func() { server.serve(inner, ln) })
 
 	var gen uint64
 	escape := opts.Escape
@@ -125,15 +127,23 @@ func Start(ctx context.Context, cfg tproxy.Config, handler netflow.Handler, opts
 	out.line = func(line string) {
 		fields := strings.Fields(line)
 		switch {
-		case len(fields) == 3 && fields[0] == helloLine && c.addr == "":
+		case (len(fields) == 3 || len(fields) == 4) && fields[0] == helloLine && c.addr == "":
 			secret, err := parseSecret(fields[2])
 			if err != nil {
 				last = err.Error()
 				return
 			}
 			server.setSecret(secret)
+			unix := ""
+			if len(fields) == 4 && passSockets {
+				// The TCP flows come over the Unix socket of the helper, see passing.go.
+				unix = fields[3]
+				served.Go(func() {
+					receiveFlows(inner, unix, secret, func(conn *net.UnixConn) { server.serveConn(inner, conn) })
+				})
+			}
 			c.addr, c.secret = fields[1], secret
-			gen = escape.set(fields[1], secret)
+			gen = escape.set(fields[1], unix, secret)
 		case len(fields) == 2 && fields[0] == upLine && c.addr != "":
 			select {
 			case <-c.up:
@@ -276,9 +286,8 @@ func (w *lineWriter) Flush() {
 	w.buf.Reset()
 }
 
-// flowServer serves the flows the helper relays.
+// flowServer serves the flows the helper relays, over loopback and over the channel of opFlows, see passing.go.
 type flowServer struct {
-	ln            net.Listener
 	handler       netflow.Handler
 	answerTimeout time.Duration
 	logger        netflow.Logger
@@ -295,11 +304,11 @@ func (s *flowServer) setSecret(secret []byte) {
 	})
 }
 
-func (s *flowServer) serve(ctx context.Context) {
+func (s *flowServer) serve(ctx context.Context, ln net.Listener) {
 	var flows sync.WaitGroup
 	defer flows.Wait()
 	for {
-		conn, err := s.ln.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
@@ -340,6 +349,14 @@ func (s *flowServer) serveConn(ctx context.Context, conn net.Conn) {
 		}
 		if network == "udp" {
 			return newFrameConn(conn, net.UDPAddrFromAddrPort(target), net.UDPAddrFromAddrPort(client)), nil
+		}
+		if uc, ok := conn.(*net.UnixConn); ok {
+			// The socket of the flow comes next, see handOff.
+			_, tc, err := receiveTCP(uc)
+			if err != nil {
+				return nil, err
+			}
+			conn = tc
 		}
 		return &streamConn{Conn: conn, local: net.TCPAddrFromAddrPort(target), remote: net.TCPAddrFromAddrPort(client)}, nil
 	}
@@ -581,16 +598,40 @@ func (r Relayer) Run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	secret := newSecret()
-	service := &socketService{secret: secret, dialer: dialer, listen: listen}
+	flows := newFlowChannel()
+	service := &socketService{secret: secret, dialer: dialer, listen: listen, flows: flows}
 	var served sync.WaitGroup
 	served.Go(func() { service.serve(ctx, ln) })
+	hello := fmt.Sprintf("%s %s %s", helloLine, ln.Addr(), hex.EncodeToString(secret))
+	var (
+		unixLn  *net.UnixListener
+		unixDir string
+	)
+	if passSockets {
+		// The TCP sockets of Escape and the TCP flows pass over a Unix socket, see passing.go.
+		if unixLn, unixDir, err = listenUnixSockets(); err != nil {
+			fmt.Fprintf(out, "tproxy: relaying TCP over loopback: %v\n", err)
+		} else {
+			served.Go(func() { service.serve(ctx, unixLn) })
+			hello += " " + unixLn.Addr().String()
+		}
+	}
 	defer func() {
 		cancel()
 		ln.Close()
+		if unixLn != nil {
+			unixLn.Close()
+		}
 		served.Wait()
+		if unixDir != "" {
+			os.RemoveAll(unixDir)
+		}
 	}()
-	if _, err := fmt.Fprintf(out, "%s %s %s\n", helloLine, ln.Addr(), hex.EncodeToString(secret)); err != nil {
+	if _, err := fmt.Fprintln(out, hello); err != nil {
 		return err
+	}
+	if unixLn != nil {
+		flows.wait(ctx)
 	}
 
 	dropped := false
@@ -630,26 +671,39 @@ func (r Relayer) Run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	opts := s.serve
 	opts.Logger = log.New(out, "", 0)
-	err = serve(ctx, c, &flowRelay{addr: s.flows, secret: secret}, opts)
+	err = serve(ctx, c, &flowRelay{addr: s.flows, flows: flows, secret: secret}, opts)
 	if ctx.Err() != nil {
 		return nil
 	}
 	return err
 }
 
-// flowRelay is the handler of the helper: it relays each flow to the process that called Serve, at addr.
+// flowRelay is the handler of the helper: it relays each flow to the process that called Serve, at addr, and passes a TCP flow over the channel of flows instead while the process holds it open, see passing.go.
 type flowRelay struct {
 	addr   string
+	flows  *flowChannel
 	secret []byte
 }
 
-func (r *flowRelay) ServeFlow(ctx context.Context, f netflow.Flow) {
+// dial connects to the process for a flow of network; release closes what the helper keeps of the connection until the process answers over it, see passing.go.
+func (r *flowRelay) dial(ctx context.Context, network string) (conn net.Conn, release func(), err error) {
+	if network == "tcp" {
+		if conn, far := r.flows.open(); conn != nil {
+			return conn, sync.OnceFunc(func() { far.Close() }), nil
+		}
+	}
 	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", r.addr)
+	conn, err = d.DialContext(ctx, "tcp", r.addr)
+	return conn, func() {}, err
+}
+
+func (r *flowRelay) ServeFlow(ctx context.Context, f netflow.Flow) {
+	conn, release, err := r.dial(ctx, f.Network())
 	if err != nil {
 		f.Reject()
 		return
 	}
+	defer release()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	var status [1]byte
@@ -657,6 +711,8 @@ func (r *flowRelay) ServeFlow(ctx context.Context, f netflow.Flow) {
 	if err == nil {
 		_, err = io.ReadFull(conn, status[:])
 	}
+	// The process holds its end of the pair once it answered.
+	release()
 	if err != nil || status[0] != statusOK {
 		refuse(conn, f, status[0], err)
 		conn.Close()
@@ -676,6 +732,10 @@ func (r *flowRelay) ServeFlow(ctx context.Context, f netflow.Flow) {
 		}
 		remote := newFrameConn(conn, nil, net.UDPAddrFromAddrPort(f.Target()))
 		pumpPackets(session, remote, sameAddr)
+		return
+	}
+	if uc, ok := conn.(*net.UnixConn); ok {
+		handOff(ctx, uc, local)
 		return
 	}
 	pipe(local, conn)
@@ -709,6 +769,8 @@ type socketService struct {
 	secret []byte
 	dialer netflow.Dialer
 	listen netflow.PacketListener
+	// flows is the channel of the TCP flows, which a Unix connection with opFlows opens.
+	flows *flowChannel
 
 	// mu serves one update at a time, with update, nil until the capture is open.
 	mu     sync.Mutex
@@ -767,6 +829,14 @@ func (s *socketService) serveConn(ctx context.Context, conn net.Conn) {
 		s.serveUpdate(ctx, conn)
 		return
 	}
+	if op == opFlows {
+		if uc, ok := conn.(*net.UnixConn); ok && s.flows != nil {
+			s.flows.serve(ctx, uc)
+			return
+		}
+		conn.Close()
+		return
+	}
 	fields, err := readFields(conn, 2)
 	if err != nil {
 		conn.Close()
@@ -796,6 +866,10 @@ func (s *socketService) serveConn(ctx context.Context, conn net.Conn) {
 			}
 			// A connected socket sends to its peer whatever the address.
 			pumpPackets(newFrameConn(conn, nil, nil), connectedPacketConn{connected, out}, sameAddr)
+			return
+		}
+		if uc, ok := conn.(*net.UnixConn); ok {
+			handOff(ctx, uc, out)
 			return
 		}
 		pipe(conn, out)
