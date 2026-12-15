@@ -2,6 +2,7 @@ package tproxy
 
 import (
 	"fmt"
+	"net/netip"
 	"strings"
 
 	"github.com/wzshiming/netflow/rule"
@@ -18,6 +19,8 @@ func AllBackends() []string {
 type Explanation struct {
 	// Backend is the redirect backend that installs System.
 	Backend string
+	// Rules are the rules the backend installs, those of every family together, in order: the first that matches the traffic of its network decides, the traffic none matches reaches its destination. They come before the System of the families, which installs them, and tell what it does in the terms of Config.Rules.
+	Rules []SystemRule
 	// Families are the address families whose traffic a rule captures or rejects, IPv4 first.
 	Families []FamilyExplanation
 }
@@ -32,6 +35,79 @@ type FamilyExplanation struct {
 	System []Part
 	// Process are the rules the capture still decides the flows by, in order: the rules of a protocol or of domains, the rules that name the flows they capture, and the rules they come before or after, but the rules that sniff nothing and let the traffic through or reject it before the first rule that sniffs, whose traffic the system decides alone. Nil when the system decides it all and every flow it captures is handed to the handler.
 	Process []rule.Rule
+}
+
+// SystemRule is a rule the backend installs for the traffic of one network: that of the rule Rule of Config.Rules, of the families Families, which it redirects to the socket of To, lets through, or refuses with Reject.
+// A rule of Config.Rules that sniffs, see rule.Rule.Sniffs, is installed by the addresses and the ports alone, without its domains, and the process decides its traffic in its turn, see FamilyExplanation.Process; one that sniffs and lets the traffic through is not installed. The backend also lets the traffic of the process itself through first, which no SystemRule tells.
+type SystemRule struct {
+	// Rule is the index in Config.Rules of the rule this one is installed for.
+	Rule int
+	// Families are the families the backend installs the rule for, "IPv4" or "IPv6", IPv4 first: a family whose addresses the rule has none of, or whose traffic an earlier rule decides all of, has none.
+	Families []string
+	// Network is "tcp" or "udp".
+	Network string
+	// Ports are the destination ports the rule matches; empty matches every port.
+	Ports []rule.PortRange
+	// Destinations are the destination networks the rule matches, those of every family of Families, with the addresses of the machine itself where Local is set; without either the rule matches every destination.
+	Destinations []netip.Prefix
+	// Local matches the addresses of the machine itself.
+	Local bool
+	// SourcePorts are the source ports the rule matches; empty matches every port.
+	SourcePorts []rule.PortRange
+	// Sources are the source networks the rule matches; empty matches every source.
+	Sources []netip.Prefix
+	// To is the port of the socket the rule redirects the traffic to, see Socket.Port; 0 lets it through, or refuses it with Reject.
+	To int
+	// Reject refuses the traffic.
+	Reject bool
+}
+
+func (r SystemRule) String() string {
+	var b strings.Builder
+	switch {
+	case r.Reject:
+		b.WriteString("reject ")
+	case r.To == 0:
+		b.WriteString("pass ")
+	default:
+		b.WriteString("redirect ")
+	}
+	b.WriteString(r.Network)
+	var dsts []string
+	for _, p := range r.Destinations {
+		dsts = append(dsts, p.String())
+	}
+	if r.Local {
+		dsts = append(dsts, "local")
+	}
+	if len(dsts) != 0 {
+		b.WriteString(" to " + strings.Join(dsts, ","))
+	}
+	if len(r.Ports) != 0 {
+		b.WriteString(" port " + portsString(r.Ports))
+	}
+	if len(r.Sources) != 0 {
+		srcs := make([]string, len(r.Sources))
+		for i, p := range r.Sources {
+			srcs[i] = p.String()
+		}
+		b.WriteString(" from " + strings.Join(srcs, ","))
+	}
+	if len(r.SourcePorts) != 0 {
+		b.WriteString(" sport " + portsString(r.SourcePorts))
+	}
+	if r.To != 0 {
+		fmt.Fprintf(&b, " -> %d", r.To)
+	}
+	return b.String()
+}
+
+func portsString(ranges []rule.PortRange) string {
+	ports := make([]string, len(ranges))
+	for i, p := range ranges {
+		ports[i] = p.String()
+	}
+	return strings.Join(ports, ",")
 }
 
 // Socket is the listener, or a socket of the UDP traffic, that Open opens.
@@ -60,6 +136,13 @@ func Explain(cfg Config) (Explanation, error) {
 		return Explanation{}, err
 	}
 	out := Explanation{Backend: e.Backend}
+	for _, r := range e.Rules {
+		sr := SystemRule{Rule: r.Origin, Network: r.Rule.Network, Ports: r.Rule.Ports, Destinations: r.Rule.Destinations, Local: r.Rule.Local, SourcePorts: r.Rule.SourcePorts, Sources: r.Rule.Sources, To: r.Rule.To, Reject: r.Rule.Reject}
+		for _, f := range r.Families {
+			sr.Families = append(sr.Families, f.String())
+		}
+		out.Rules = append(out.Rules, sr)
+	}
 	for _, f := range e.Families {
 		fe := FamilyExplanation{Family: f.Family.String(), Process: f.Process}
 		for _, s := range f.Sockets {
@@ -77,6 +160,14 @@ func Explain(cfg Config) (Explanation, error) {
 func (e Explanation) String() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "backend: %s\n", e.Backend)
+	b.WriteString("\nrules:\n")
+	for _, r := range e.Rules {
+		fmt.Fprintf(&b, "  %s", r)
+		if len(r.Families) == 1 {
+			fmt.Fprintf(&b, " (%s only)", r.Families[0])
+		}
+		fmt.Fprintf(&b, "  # rule %d\n", r.Rule+1)
+	}
 	for _, f := range e.Families {
 		fmt.Fprintf(&b, "\n== %s\n\nsockets:\n", f.Family)
 		for _, s := range f.Sockets {

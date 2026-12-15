@@ -16,12 +16,19 @@ func captures(rules []rule.Rule, network rule.Network) bool {
 // ofFamily returns the rules, which are resolved, see rule.Resolve, for the traffic of a family, IPv6 with ipv6 and IPv4 without: the destinations and the sources of each rule are those of the family, in the simplest form of a netset.Prefixes, the IPv4 ones mapped into IPv6 taken for IPv4;
 // a rule of destinations or of sources of the other family alone, which matches no traffic of family, is left out, and so are the rules after one that matches all of it, which none of its traffic reaches.
 func ofFamily(rules []rule.Rule, ipv6 bool) []rule.Rule {
+	kept, _ := ofFamilyOrigins(rules, ipv6)
+	return kept
+}
+
+// ofFamilyOrigins is ofFamily, with the index in rules of each rule it returns.
+func ofFamilyOrigins(rules []rule.Rule, ipv6 bool) ([]rule.Rule, []int) {
 	all := netset.PrefixesOf(netip.MustParsePrefix("::/0"))
 	if !ipv6 {
 		all = netset.PrefixesOf(netip.MustParsePrefix("0.0.0.0/0"))
 	}
 	kept := make([]rule.Rule, 0, len(rules))
-	for _, r := range rules {
+	var origins []int
+	for i, r := range rules {
 		dsts := prefixSet(r.Destinations).Intersection(all).Prefixes()
 		if len(r.Destinations) != 0 && len(dsts) == 0 && !r.Local && len(r.Domains) == 0 {
 			continue
@@ -32,11 +39,12 @@ func ofFamily(rules []rule.Rule, ipv6 bool) []rule.Rule {
 		}
 		r.Destinations, r.Sources = dsts, srcs
 		kept = append(kept, r)
+		origins = append(origins, i)
 		if r.Network == rule.AnyNetwork && r.Protocol == rule.AnyProtocol && len(r.Ports) == 0 && len(r.SourcePorts) == 0 && everyAddr(dsts) && (len(srcs) == 0 || everyAddr(srcs)) {
 			break
 		}
 	}
-	return kept
+	return kept, origins
 }
 
 // prefixSet returns the set of the addresses of networks, those of IPv4 mapped into IPv6 taken for IPv4: a prefix of mapped addresses shorter than /96, which is not all IPv4, and an invalid one are left out of it.

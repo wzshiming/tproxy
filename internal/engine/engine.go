@@ -228,9 +228,16 @@ func (s sockets) redirectRules(cfg Config, family redirect.Family) redirect.Rule
 
 // kernelRules returns the rules of the backends of cfg, see kernel, which redirect the TCP traffic to the port tcp and the UDP traffic to the port udp returns for the destination port of the socket of a rule, see Config.packetTargets.
 func kernelRules(cfg Config, tcp int, udp func(target uint16) int) redirect.Rules {
-	installed := kernel(cfg.Rules)
+	rules, _ := kernelRulesOrigins(cfg, tcp, udp)
+	return rules
+}
+
+// kernelRulesOrigins is kernelRules, with the index in cfg.Rules of the rule each rule it returns is installed for.
+func kernelRulesOrigins(cfg Config, tcp int, udp func(target uint16) int) (redirect.Rules, []int) {
+	installed, from := kernelOrigins(cfg.Rules)
 	rules := make(redirect.Rules, 0, len(installed))
-	for _, r := range installed {
+	var origins []int
+	for i, r := range installed {
 		for _, network := range r.Network.Networks() {
 			kr := redirect.Rule{Network: string(network), Ports: r.Ports, Destinations: r.Destinations, Local: r.Local, SourcePorts: r.SourcePorts, Sources: r.Sources, Reject: r.Action == rule.Reject}
 			switch {
@@ -241,9 +248,10 @@ func kernelRules(cfg Config, tcp int, udp func(target uint16) int) redirect.Rule
 				kr.To = udp(kr.Single())
 			}
 			rules = append(rules, kr)
+			origins = append(origins, from[i])
 		}
 	}
-	return rules
+	return rules, origins
 }
 
 // openSockets returns the listener and sockets of cfg, see Config.of, on the addresses of family: those of reuse that cfg needs, and new ones for the rest, which opened holds, the ones that are open when it fails as well.

@@ -6,8 +6,15 @@ import "github.com/wzshiming/netflow/rule"
 // A rule that sniffs nothing is installed as it is: the system rejects the traffic of a reject rule itself, which never reaches the capture. The capture takes all the traffic the rules capture, and that of the rules that sniff, some of which they let through or reject, which the capture lets through or rejects itself.
 // A rule that sniffs and captures or rejects is installed as a capture rule without its Protocol, and without its destinations when it has Domains, which may be at every address; one that sniffs and lets the traffic through is left out, the traffic it matches is captured by the rules after it, if they do, and let through by the capture.
 func kernel(rules []rule.Rule) []rule.Rule {
+	kept, _ := kernelOrigins(rules)
+	return kept
+}
+
+// kernelOrigins is kernel, with the index in rules of each rule it returns.
+func kernelOrigins(rules []rule.Rule) ([]rule.Rule, []int) {
 	kept := make([]rule.Rule, 0, len(rules))
-	for _, r := range rules {
+	var origins []int
+	for i, r := range rules {
 		if r.Sniffs() {
 			if r.Action == rule.Pass {
 				continue
@@ -18,6 +25,7 @@ func kernel(rules []rule.Rule) []rule.Rule {
 			}
 		}
 		kept = append(kept, r)
+		origins = append(origins, i)
 	}
-	return kept
+	return kept, origins
 }
