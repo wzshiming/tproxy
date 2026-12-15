@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/wzshiming/elevate"
+
+	"github.com/wzshiming/tproxy/internal/elevation"
 )
 
 // testProc is a launched child that exits with err once done closes.
@@ -40,10 +42,10 @@ type testLaunch struct {
 // and exits with what child returns; a child that fails to connect exits 2, as main does. It returns the launches.
 func testChild(t *testing.T, child func(ctx context.Context, parent net.Conn, flags []string) error) <-chan testLaunch {
 	t.Helper()
-	prevLaunch := Launch
-	t.Cleanup(func() { Launch = prevLaunch })
+	prevLaunch := elevation.Launch
+	t.Cleanup(func() { elevation.Launch = prevLaunch })
 	launches := make(chan testLaunch, 4)
-	Launch = func(ctx context.Context, exe string, args []string) (elevate.Proc, error) {
+	elevation.Launch = func(ctx context.Context, exe string, args []string) (elevate.Proc, error) {
 		launches <- testLaunch{ctx, exe, args}
 		proc := &testProc{done: make(chan struct{})}
 		go func() {
@@ -72,9 +74,9 @@ func testRunElevated(t *testing.T, args ...string) (cancel context.CancelFunc, o
 	t.Cleanup(cancel)
 	out = &syncBuffer{}
 	done := make(chan error, 1)
-	prev := IsElevated
-	t.Cleanup(func() { IsElevated = prev })
-	IsElevated = func() bool { return false }
+	prev := elevation.IsElevated
+	t.Cleanup(func() { elevation.IsElevated = prev })
+	elevation.IsElevated = func() bool { return false }
 	local := func(context.Context, []string, io.Writer) error {
 		t.Error("Run ran its function in a process without administrator privileges")
 		return nil
@@ -194,9 +196,9 @@ func TestRunElevatedExitsWithTheCodeOfAChildThatSaidWhyItFailed(t *testing.T) {
 }
 
 func TestRunElevatedSaysThePromptWasRefused(t *testing.T) {
-	prev := Launch
-	t.Cleanup(func() { Launch = prev })
-	Launch = func(context.Context, string, []string) (elevate.Proc, error) {
+	prev := elevation.Launch
+	t.Cleanup(func() { elevation.Launch = prev })
+	elevation.Launch = func(context.Context, string, []string) (elevate.Proc, error) {
 		proc := &testProc{done: make(chan struct{}), err: elevate.ErrDenied}
 		close(proc.done)
 		return proc, nil
@@ -208,8 +210,8 @@ func TestRunElevatedSaysThePromptWasRefused(t *testing.T) {
 }
 
 func TestRunElevatedReportsAChildThatExitsWithoutConnecting(t *testing.T) {
-	prev := Launch
-	t.Cleanup(func() { Launch = prev })
+	prev := elevation.Launch
+	t.Cleanup(func() { elevation.Launch = prev })
 	for _, tc := range []struct {
 		exit error
 		want string
@@ -217,7 +219,7 @@ func TestRunElevatedReportsAChildThatExitsWithoutConnecting(t *testing.T) {
 		{&elevate.ExitError{Code: 7, Stderr: "boom"}, "boom"},
 		{nil, "exited before connecting back"},
 	} {
-		Launch = func(context.Context, string, []string) (elevate.Proc, error) {
+		elevation.Launch = func(context.Context, string, []string) (elevate.Proc, error) {
 			proc := &testProc{done: make(chan struct{}), err: tc.exit}
 			close(proc.done)
 			return proc, nil
@@ -231,10 +233,10 @@ func TestRunElevatedReportsAChildThatExitsWithoutConnecting(t *testing.T) {
 }
 
 func TestRunElevatedReportsThatAskingForPrivilegesFailed(t *testing.T) {
-	prev := Launch
-	t.Cleanup(func() { Launch = prev })
+	prev := elevation.Launch
+	t.Cleanup(func() { elevation.Launch = prev })
 	noLauncher := errors.New("no launcher")
-	Launch = func(context.Context, string, []string) (elevate.Proc, error) { return nil, noLauncher }
+	elevation.Launch = func(context.Context, string, []string) (elevate.Proc, error) { return nil, noLauncher }
 	_, _, result := testRunElevated(t)
 	if err := testResult(t, result); !errors.Is(err, noLauncher) || !strings.Contains(err.Error(), "needs administrator privileges") {
 		t.Errorf("Run = %v, want the launch error and that the rules need administrator privileges", err)
@@ -242,10 +244,10 @@ func TestRunElevatedReportsThatAskingForPrivilegesFailed(t *testing.T) {
 }
 
 func TestRunElevatedEndsThePromptWhenCtxEndsBeforeTheChildConnects(t *testing.T) {
-	prev := Launch
-	t.Cleanup(func() { Launch = prev })
+	prev := elevation.Launch
+	t.Cleanup(func() { elevation.Launch = prev })
 	launched := make(chan context.Context, 1)
-	Launch = func(ctx context.Context, _ string, _ []string) (elevate.Proc, error) {
+	elevation.Launch = func(ctx context.Context, _ string, _ []string) (elevate.Proc, error) {
 		proc := &testProc{done: make(chan struct{})}
 		// The prompt stays up until its launch is cancelled.
 		go func() {
@@ -313,9 +315,9 @@ func TestDialParentRefusesArgumentsThatAreNotWhereAParentListens(t *testing.T) {
 }
 
 func TestRunElevatedWaitsForAChildThatOutlivesItsLauncherToStop(t *testing.T) {
-	prev := Launch
-	t.Cleanup(func() { Launch = prev })
-	Launch = func(_ context.Context, _ string, args []string) (elevate.Proc, error) {
+	prev := elevation.Launch
+	t.Cleanup(func() { elevation.Launch = prev })
+	elevation.Launch = func(_ context.Context, _ string, args []string) (elevate.Proc, error) {
 		proc := &testProc{done: make(chan struct{}), err: &elevate.ExitError{Code: 130}}
 		go func() {
 			parent, _, err := dialParent(args[1:])
@@ -365,9 +367,9 @@ func (b *syncBuffer) String() string {
 // testChildRun has Run launch, in place of a process behind a prompt, Child in this process with run, exiting with the code Child returns.
 func testChildRun(t *testing.T, run func(ctx context.Context, args []string, out io.Writer) error) {
 	t.Helper()
-	prev := Launch
-	t.Cleanup(func() { Launch = prev })
-	Launch = func(ctx context.Context, _ string, args []string) (elevate.Proc, error) {
+	prev := elevation.Launch
+	t.Cleanup(func() { elevation.Launch = prev })
+	elevation.Launch = func(ctx context.Context, _ string, args []string) (elevate.Proc, error) {
 		proc := &testProc{done: make(chan struct{})}
 		go func() {
 			defer close(proc.done)

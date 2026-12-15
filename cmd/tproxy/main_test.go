@@ -22,7 +22,7 @@ import (
 	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/elevated"
-	ielevated "github.com/wzshiming/tproxy/internal/elevated"
+	"github.com/wzshiming/tproxy/internal/elevation"
 )
 
 // testRunMainEnv set to 1 makes the test binary run main instead of the tests.
@@ -37,8 +37,8 @@ const (
 func TestMain(m *testing.M) {
 	if os.Getenv(testRunMainEnv) == "1" {
 		// A main that got past its flags must neither capture nor prompt for the privileges to.
-		ielevated.IsElevated = func() bool { return false }
-		ielevated.Launch = func(context.Context, string, []string) (elevate.Proc, error) {
+		elevation.IsElevated = func() bool { return false }
+		elevation.Launch = func(context.Context, string, []string) (elevate.Proc, error) {
 			return nil, errors.New("a test child does not ask for privileges")
 		}
 		flag.BoolFunc(testStopFlag[1:], "exits the test child before main gets past flag parsing", func(string) error {
@@ -315,10 +315,10 @@ func TestReadyAddrs(t *testing.T) {
 // TestMainAsTheChildReportsToItsParentAndExitsWithItsCode runs main for real as the child elevated.Run launches, in a process of the test binary:
 // what main refuses, here a flag, reaches the parent over the connection, and its exit code is elevated.Run's.
 func TestMainAsTheChildReportsToItsParentAndExitsWithItsCode(t *testing.T) {
-	prev, prevElevated := ielevated.Launch, ielevated.IsElevated
-	t.Cleanup(func() { ielevated.Launch, ielevated.IsElevated = prev, prevElevated })
-	ielevated.IsElevated = func() bool { return false }
-	ielevated.Launch = func(ctx context.Context, _ string, args []string) (elevate.Proc, error) {
+	prev, prevElevated := elevation.Launch, elevation.IsElevated
+	t.Cleanup(func() { elevation.Launch, elevation.IsElevated = prev, prevElevated })
+	elevation.IsElevated = func() bool { return false }
+	elevation.Launch = func(ctx context.Context, _ string, args []string) (elevate.Proc, error) {
 		cmd := exec.CommandContext(ctx, os.Args[0], args...)
 		cmd.Env = append(os.Environ(), testRunMainEnv+"=1")
 		if err := cmd.Start(); err != nil {

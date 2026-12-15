@@ -3,7 +3,8 @@
 // Package tproxy alone never prompts, and does not link in github.com/wzshiming/elevate, which this package launches the helper with.
 //
 // There are two ways to split the work. With Run the whole capture runs in the helper, its handler included: the sockets of package bypass need the privileges as well as tproxy.Open and tproxy.Clean, so there is nothing to hand back, as package tun/elevated does a TUN.
-// With Serve the helper hands each flow back to the process over loopback, so that a handler with the state of the process serves it, and opens the sockets of the process out of the capture for it, see Escape.
+// With Serve, or Start, the helper hands each flow back to the process over loopback, so that a handler with the state of the process serves it, and opens the sockets of the process out of the capture for it, see Escape;
+// the Capture of Start changes the rules of the capture in the helper with Update. Clean removes the rules a capture left behind, as tproxy.Clean does, with the privileges.
 //
 // A program that uses Run dispatches the helper first thing in main:
 //
@@ -19,45 +20,74 @@
 //	}
 //	escape := &elevated.Escape{}
 //	err := elevated.Serve(ctx, tproxy.DefaultConfig(), handlerThatDialsWith(escape), elevated.Options{Escape: escape})
+//
+// Either way Helper serves Clean as well.
 package elevated
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"strings"
+	"sync"
 
-	"github.com/wzshiming/elevate"
-
-	"github.com/wzshiming/tproxy/internal/elevated"
+	"github.com/wzshiming/tproxy"
+	"github.com/wzshiming/tproxy/internal/elevation"
 )
 
-// Command is the subcommand Run runs the helper as; the program must dispatch os.Args[1] == Command to Helper with os.Args[2:].
-const Command = elevated.Command
+// cleanCommand is the first argument of Run for the helper of Clean, which Helper serves itself; -backend= and the backend follow.
+const cleanCommand = "tproxy-clean"
 
-// ErrDenied reports that the user declined the administrator prompt; it is elevate.ErrDenied.
-var ErrDenied = elevate.ErrDenied
+// cleanBackend is tproxy.Clean, a test puts a fake in its place.
+var cleanBackend = tproxy.Clean
 
-// ExitError is the error of Run for a helper that exited with Code after it said why it failed: what it said was copied already, and the caller would exit with Code; it is elevate.ExitError.
-type ExitError = elevate.ExitError
-
-// RunFunc does what needs administrator privileges: it opens the capture with tproxy.Open, serves it until ctx ends and returns once its rules are removed,
-// writing what it logs and why it fails to out. args are those given to Run.
-type RunFunc = elevated.RunFunc
-
-// Run runs run with args and out in this process when it has administrator privileges, and otherwise in a helper, the program's own executable run as Command with args with them, which the user is prompted for.
-//
-// The helper connects back; what run writes to out there is copied to out here. Once ctx ends Run closes its side of the connection, which ends the ctx of run in the helper,
-// and waits for the helper to remove its rules and exit; a helper also stops when this process dies, as its side closes then too. Until the helper connects, ctx ending ends the prompt.
-//
-// It returns what run returns in this process, and from a helper nil once ctx ended or run returned nil, ErrDenied when the user declined the prompt,
-// an *ExitError when run failed and said why, and any other error with the reason. args may hold no control characters: the launchers of some systems hand them to a shell.
-func Run(ctx context.Context, args []string, out io.Writer, run RunFunc) error {
-	return elevated.Run(ctx, args, out, run)
+// Clean is tproxy.Clean from a process with or without administrator privileges: it removes the rules left over by a run of backend that did not shut down cleanly, empty being tproxy.DefaultBackend,
+// in this process when it has the privileges, and otherwise in the helper, the program's own executable run as Command with them, which the user is prompted for: the program has to dispatch Command to Helper, see the package documentation.
+// It returns ErrDenied when the user declines the prompt, ctx.Err() once ctx ends before the helper is done, and otherwise the error of tproxy.Clean.
+func Clean(ctx context.Context, backend string) error {
+	if elevation.IsElevated() {
+		return cleanBackend(backend)
+	}
+	out := &lineBuffer{}
+	err := Run(ctx, []string{cleanCommand, "-backend=" + backend}, out, clean)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if _, ok := errors.AsType[*ExitError](err); ok {
+		if said := out.String(); said != "" {
+			// The helper said why already.
+			return errors.New(said)
+		}
+	}
+	return err
 }
 
-// Helper runs the helper that Run launches as Command, with args, its arguments past Command, and returns its exit code.
-// It connects back and calls run with the args Run was given, out, a writer to the out of Run in place of the standard error,
-// and a ctx that ends with ctx or once the ctx of Run ended or its process died.
-// The code is 0 when run returns nil, the Code of an *ExitError it returns, 1 for any other error, which it writes to out first, and 2 when it cannot connect back.
-func Helper(ctx context.Context, args []string, run RunFunc) int {
-	return elevated.Helper(ctx, args, run)
+// clean is the RunFunc of the helper of Clean, which Helper runs in place of its own for the arguments of Clean.
+func clean(_ context.Context, args []string, _ io.Writer) error {
+	if len(args) == 2 && args[0] == cleanCommand {
+		if backend, ok := strings.CutPrefix(args[1], "-backend="); ok {
+			return cleanBackend(backend)
+		}
+	}
+	return fmt.Errorf("tproxy: the arguments of clean %q, want those of Clean", args)
+}
+
+// lineBuffer keeps what is written to it, safe to read while it is written.
+type lineBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *lineBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+// String returns what was written, less the spaces around it.
+func (b *lineBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(b.buf.String())
 }

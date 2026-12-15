@@ -1,4 +1,4 @@
-package elevated
+package flowrelay
 
 import (
 	"crypto/rand"
@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 // A connection starts with a header: the secret, an op, then strings of a byte of length each.
 //   - opFlow, from the helper to the process: a captured flow, with its network, target and client; the process answers it with a status byte, statusOK to accept, or how the flow is refused, see writeRefusal.
 //   - opDial and opListen, from the process to the helper: a socket out of the capture, with its network and address; the helper answers with a status byte, then the local and remote address of the socket, or the error.
+//   - opUpdate, from the process to the helper, with no fields: the Config of Capture.Update follows as the flags of configArgs, see writeUpdate; the helper answers with a status byte, and the error after statusFailed, see writeResult.
 //
 // After an accepted answer a TCP connection carries the bytes of the flow or socket, and a reset of either end resets the other; a UDP one carries frames: a uint16 length, then a string of the address and the datagram.
 
@@ -29,6 +31,7 @@ const (
 	opFlow   byte = 'f'
 	opDial   byte = 'd'
 	opListen byte = 'l'
+	opUpdate byte = 'u'
 
 	statusOK     byte = 0
 	statusFailed byte = 1
@@ -77,20 +80,117 @@ func writeHeader(w io.Writer, secret []byte, op byte, fields ...string) error {
 
 // readHeader reads a header of n fields from r, failing unless its secret is secret, which it compares in constant time.
 func readHeader(r io.Reader, secret []byte, n int) (op byte, fields []string, err error) {
-	got := make([]byte, secretLen+1)
-	if _, err := io.ReadFull(r, got); err != nil {
+	if op, err = readOp(r, secret); err != nil {
 		return 0, nil, err
 	}
-	if subtle.ConstantTimeCompare(got[:secretLen], secret) != 1 {
-		return 0, nil, errors.New("tproxy: relay connection without the secret")
+	if fields, err = readFields(r, n); err != nil {
+		return 0, nil, err
 	}
+	return op, fields, nil
+}
+
+// readOp reads the secret and the op of a header from r, failing unless its secret is secret, which it compares in constant time.
+func readOp(r io.Reader, secret []byte) (byte, error) {
+	got := make([]byte, secretLen+1)
+	if _, err := io.ReadFull(r, got); err != nil {
+		return 0, err
+	}
+	if subtle.ConstantTimeCompare(got[:secretLen], secret) != 1 {
+		return 0, errors.New("tproxy: relay connection without the secret")
+	}
+	return got[secretLen], nil
+}
+
+// readFields reads the n fields of a header from r.
+func readFields(r io.Reader, n int) (fields []string, err error) {
 	fields = make([]string, n)
 	for i := range fields {
 		if fields[i], err = readString(r); err != nil {
-			return 0, nil, err
+			return nil, err
 		}
 	}
-	return got[secretLen], fields, nil
+	return fields, nil
+}
+
+// maxUpdate is the most the flags of the Config of an update may take, separators included.
+const maxUpdate = 1 << 20
+
+// writeUpdate writes the header of opUpdate and args, the flags of a Config, to w in one write: their length in a uint32, then the flags separated by NULs, which no flag holds.
+func writeUpdate(w io.Writer, secret []byte, args []string) error {
+	for _, arg := range args {
+		if strings.IndexByte(arg, 0) >= 0 {
+			return fmt.Errorf("tproxy: %q holds a NUL and cannot be relayed", arg)
+		}
+	}
+	body := strings.Join(args, "\x00")
+	if len(body) > maxUpdate {
+		return fmt.Errorf("tproxy: a config of %d bytes is too long to relay", len(body))
+	}
+	buf := make([]byte, 0, secretLen+1+4+len(body))
+	buf = append(buf, secret...)
+	buf = append(buf, opUpdate)
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(body)))
+	buf = append(buf, body...)
+	_, err := w.Write(buf)
+	return err
+}
+
+// readUpdate reads the flags writeUpdate wrote after the header.
+func readUpdate(r io.Reader) ([]string, error) {
+	var size [4]byte
+	if _, err := io.ReadFull(r, size[:]); err != nil {
+		return nil, err
+	}
+	n := binary.BigEndian.Uint32(size[:])
+	if n > maxUpdate {
+		return nil, fmt.Errorf("tproxy: a config of %d bytes is too long to relay", n)
+	}
+	body := make([]byte, n)
+	if _, err := io.ReadFull(r, body); err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	return strings.Split(string(body), "\x00"), nil
+}
+
+// maxResult is the most of an error writeResult carries.
+const maxResult = 1<<16 - 1
+
+// writeResult writes the result of an update: statusOK, or statusFailed with the error, its length in a uint16.
+func writeResult(w io.Writer, err error) error {
+	if err == nil {
+		_, werr := w.Write([]byte{statusOK})
+		return werr
+	}
+	message := err.Error()
+	if len(message) > maxResult {
+		message = message[:maxResult]
+	}
+	buf := binary.BigEndian.AppendUint16([]byte{statusFailed}, uint16(len(message)))
+	_, werr := w.Write(append(buf, message...))
+	return werr
+}
+
+// readResult reads what writeResult wrote, and returns the error it carries.
+func readResult(r io.Reader) error {
+	var status [1]byte
+	if _, err := io.ReadFull(r, status[:]); err != nil {
+		return fmt.Errorf("tproxy: the helper with administrator privileges did not answer the update: %w", err)
+	}
+	if status[0] == statusOK {
+		return nil
+	}
+	var size [2]byte
+	if _, err := io.ReadFull(r, size[:]); err != nil {
+		return fmt.Errorf("tproxy: the helper with administrator privileges did not say why the update failed: %w", err)
+	}
+	message := make([]byte, binary.BigEndian.Uint16(size[:]))
+	if _, err := io.ReadFull(r, message); err != nil {
+		return fmt.Errorf("tproxy: the helper with administrator privileges did not say why the update failed: %w", err)
+	}
+	return errors.New(string(message))
 }
 
 // readString reads a string of a byte of length from r.

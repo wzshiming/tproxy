@@ -1,4 +1,4 @@
-package elevated
+package flowrelay
 
 import (
 	"context"
@@ -42,7 +42,7 @@ func (e *Escape) current() (string, []byte) {
 	return e.addr, e.secret
 }
 
-// Relayed reports whether the sockets go through a helper, as they do from the hello of the helper of a Serve until that Serve returns.
+// Relayed reports whether the sockets go through a helper, as they do from the hello of the helper of a Serve or Start until its capture stops.
 func (e *Escape) Relayed() bool {
 	addr, _ := e.current()
 	return addr != ""
