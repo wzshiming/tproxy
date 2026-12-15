@@ -280,3 +280,44 @@ func TestTheHelperPassesFlowsOnlyOverAChannelWithTheSecret(t *testing.T) {
 	go handler.ServeFlow(ctx, flowtest.NewFlow("tcp", netip.MustParseAddrPort("198.51.100.7:443"), netip.MustParseAddrPort("192.0.2.1:40000"), local))
 	testWithin(t, served, "the flow served by the handler")
 }
+
+func TestPassKeepsTheSocketUntilTheOtherEndHasIt(t *testing.T) {
+	if !canPassSockets {
+		t.Skip("sockets do not pass here")
+	}
+	near, farFile, err := socketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer near.Close()
+	farConn, err := net.FileConn(farFile)
+	farFile.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	far := farConn.(*net.UnixConn)
+	local, client := testTCPPair(t)
+	passed := make(chan error, 1)
+	go func() { passed <- pass(near, passedSocket, local) }()
+	select {
+	case err := <-passed:
+		t.Fatalf("pass returned %v before the other end had the socket", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	kind, tc, err := receiveTCP(far)
+	if err != nil || kind != passedSocket {
+		t.Fatalf("receiveTCP = %q, %v", kind, err)
+	}
+	defer tc.Close()
+	if err := testWithin(t, passed, "the return of pass"); err != nil {
+		t.Fatalf("pass = %v once the socket was received, want nil", err)
+	}
+	local.Close()
+	client.SetDeadline(time.Now().Add(testWait))
+	io.WriteString(client, "ping")
+	tc.SetDeadline(time.Now().Add(testWait))
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(tc, got); err != nil || string(got) != "ping" {
+		t.Fatalf("read %q, %v from the passed socket, want ping", got, err)
+	}
+}

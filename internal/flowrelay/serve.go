@@ -685,23 +685,25 @@ type flowRelay struct {
 	secret []byte
 }
 
-// dial connects to the process for a flow of network.
-func (r *flowRelay) dial(ctx context.Context, network string) (net.Conn, error) {
+// dial connects to the process for a flow of network; release closes what the helper keeps of the connection until the process answers over it, see passing.go.
+func (r *flowRelay) dial(ctx context.Context, network string) (conn net.Conn, release func(), err error) {
 	if network == "tcp" {
-		if conn := r.flows.open(); conn != nil {
-			return conn, nil
+		if conn, far := r.flows.open(); conn != nil {
+			return conn, sync.OnceFunc(func() { far.Close() }), nil
 		}
 	}
 	var d net.Dialer
-	return d.DialContext(ctx, "tcp", r.addr)
+	conn, err = d.DialContext(ctx, "tcp", r.addr)
+	return conn, func() {}, err
 }
 
 func (r *flowRelay) ServeFlow(ctx context.Context, f netflow.Flow) {
-	conn, err := r.dial(ctx, f.Network())
+	conn, release, err := r.dial(ctx, f.Network())
 	if err != nil {
 		f.Reject()
 		return
 	}
+	defer release()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	var status [1]byte
@@ -709,6 +711,8 @@ func (r *flowRelay) ServeFlow(ctx context.Context, f netflow.Flow) {
 	if err == nil {
 		_, err = io.ReadFull(conn, status[:])
 	}
+	// The process holds its end of the pair once it answered.
+	release()
 	if err != nil || status[0] != statusOK {
 		refuse(conn, f, status[0], err)
 		conn.Close()

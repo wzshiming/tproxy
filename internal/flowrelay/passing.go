@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -17,7 +18,10 @@ import (
 //   - for each TCP socket of Escape, with opDial as over loopback;
 //   - once, with opFlows and no fields, for the flows: over this channel the helper passes it one end of a fresh socket pair for each TCP flow, with passedFlow, which then starts as a connection of opFlow over loopback does.
 //
-// After an accepted answer of a TCP flow or of an opDial comes, in place of the bytes, a single byte with the socket, see handOff.
+// After an accepted answer of a TCP flow or of an opDial comes, in place of the bytes, a single byte with the socket, which the process acknowledges with passAck, see handOff.
+//
+// The end that passes a socket keeps it open until the other end has it, the process answering the flow over the socket pair or acknowledging the socket:
+// a socket that only a message in flight refers to may be taken for garbage by the BSD kernel of macOS, which collects the sockets in flight, and flushes what it received.
 // The helper makes no file but in its own directory, which only it may change: the process connects to it, never the other way round.
 const (
 	// opFlows opens the channel the helper passes the TCP flows over, from the process to the helper.
@@ -30,6 +34,8 @@ const (
 	// passedRelay comes with one end of a loopback TCP connection whose other end the helper relays the flow or the dial over, for a conn that is no TCP socket of its own: a flow whose first bytes the capture sniffed.
 	// A half-close and a reset pass on over it as they do over loopback.
 	passedRelay byte = 'r'
+	// passAck acknowledges a socket passed with passedSocket or passedRelay.
+	passAck byte = 'a'
 
 	// unixSockets is the name of the Unix socket of the helper in its directory.
 	unixSockets = "s"
@@ -111,25 +117,25 @@ func (c *flowChannel) serve(ctx context.Context, conn *net.UnixConn) {
 	conn.Close()
 }
 
-// open returns the end of the helper of a fresh socket pair whose other end it passed to the process over the channel, nil when there is no channel or the pass failed.
-func (c *flowChannel) open() *net.UnixConn {
+// open returns the end of the helper of a fresh socket pair whose other end it passed to the process over the channel, and that other end, which the helper closes once the process answered over the pair; nil when there is no channel or the pass failed.
+func (c *flowChannel) open() (*net.UnixConn, *os.File) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.conn == nil {
-		return nil
+		return nil, nil
 	}
 	near, far, err := socketPair()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	defer far.Close()
 	if err := sendSocket(c.conn, passedFlow, far); err != nil {
 		c.conn.Close()
 		c.conn = nil
 		near.Close()
-		return nil
+		far.Close()
+		return nil, nil
 	}
-	return near
+	return near, far
 }
 
 // receiveFlows opens the channel of opFlows to the helper at path, and serves each flow passed over it with serve, until the channel ends or ctx ends.
@@ -167,7 +173,7 @@ func receiveFlows(ctx context.Context, path string, secret []byte, serve func(*n
 // A conn it could not pass is reset.
 func handOff(ctx context.Context, uc *net.UnixConn, conn net.Conn) {
 	if tc, ok := conn.(*net.TCPConn); ok {
-		err := sendSocket(uc, passedSocket, tc)
+		err := pass(uc, passedSocket, tc)
 		uc.Close()
 		if err != nil {
 			reset(conn)
@@ -182,7 +188,7 @@ func handOff(ctx context.Context, uc *net.UnixConn, conn net.Conn) {
 		reset(conn)
 		return
 	}
-	err = sendSocket(uc, passedRelay, far)
+	err = pass(uc, passedRelay, far)
 	uc.Close()
 	far.Close()
 	if err != nil {
@@ -198,10 +204,26 @@ func handOff(ctx context.Context, uc *net.UnixConn, conn net.Conn) {
 	pipe(conn, near)
 }
 
-// receiveTCP receives the socket handOff passed over uc, which it closes: the byte it came with, and its TCP connection.
+// pass sends the socket of conn over uc with kind, and waits for the other end to acknowledge it, so that the socket is not only in flight once the caller closes it.
+func pass(uc *net.UnixConn, kind byte, conn syscall.Conn) error {
+	if err := sendSocket(uc, kind, conn); err != nil {
+		return err
+	}
+	uc.SetReadDeadline(time.Now().Add(headerTimeout))
+	var ack [1]byte
+	if _, err := io.ReadFull(uc, ack[:]); err != nil {
+		return err
+	}
+	if ack[0] != passAck {
+		return errMalformedPass
+	}
+	return nil
+}
+
+// receiveTCP receives the socket handOff passed over uc, acknowledges it, and closes uc: it returns the byte it came with, and its TCP connection.
 func receiveTCP(uc *net.UnixConn) (byte, *net.TCPConn, error) {
+	defer uc.Close()
 	kind, conn, err := receiveSocket(uc)
-	uc.Close()
 	if err != nil {
 		return 0, nil, err
 	}
@@ -209,6 +231,10 @@ func receiveTCP(uc *net.UnixConn) (byte, *net.TCPConn, error) {
 	if !ok || (kind != passedSocket && kind != passedRelay) {
 		conn.Close()
 		return 0, nil, errMalformedPass
+	}
+	if _, err := uc.Write([]byte{passAck}); err != nil {
+		tc.Close()
+		return 0, nil, err
 	}
 	return kind, tc, nil
 }
