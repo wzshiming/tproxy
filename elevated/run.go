@@ -45,11 +45,19 @@ type RunFunc func(ctx context.Context, args []string, out io.Writer) error
 // It returns what run returns in this process, and from a helper nil once ctx ended or run returned nil, ErrDenied when the user declined the prompt,
 // an *ExitError when run failed and said why, and any other error with the reason. args may hold no control characters: the launchers of some systems hand them to a shell.
 // The first of args may not be the word Clean launches the helper with.
-func Run(ctx context.Context, args []string, out io.Writer, run RunFunc) error {
+//
+// The helper is started by launcher, as the Launch of helper.Launcher of github.com/wzshiming/elevate/helper does: a nil
+// launcher is elevate.Launch, which prompts the user for administrator privileges, and
+// elevate.Fallback(broker.Client{Path: socket}.Launch, elevate.Prompt()) asks a service that has them first.
+func Run(ctx context.Context, launcher elevate.Launcher, args []string, out io.Writer, run RunFunc) error {
 	if elevation.IsElevated() {
 		return run(ctx, args, out)
 	}
-	l := helper.Launcher{Launch: elevation.Launch, ConnectTimeout: childConnectTimeout}
+	launch := launcher
+	if launch == nil {
+		launch = elevation.Launch
+	}
+	l := helper.Launcher{Launch: launch, ConnectTimeout: childConnectTimeout}
 	h, err := l.Start(ctx, Command, args)
 	if err != nil {
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {

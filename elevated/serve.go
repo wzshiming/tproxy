@@ -5,6 +5,8 @@ import (
 	"io"
 	"net"
 
+	"github.com/wzshiming/elevate"
+
 	"github.com/wzshiming/netflow"
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/internal/flowrelay"
@@ -23,15 +25,19 @@ type Options struct {
 	// DropUnsupportedUDP has a capture the backend cannot open because it cannot tell where a UDP datagram was sent, a Linux kernel without nf_conntrack_netlink, opened again without what needs that: a rule that captures the UDP of more than one port is left out, and keeps TCP when it captures both networks.
 	// The UDP of single ports, such as the udp->53 of the DNS queries, is still captured, see tproxy.Config.Rules. The helper logs that it did, and leaves the same out of the rules of Capture.Update. Without it Serve fails with the error of tproxy.Open, which wraps errors.ErrUnsupported.
 	DropUnsupportedUDP bool
-	// Run runs the helper with the arguments it is given, a RunFunc that is RunRelay, and the writer of what the helper logs; nil means Run, which runs it in this process when it has administrator privileges and in a child with them otherwise, prompting the user for them.
+	// Run runs the helper with the arguments it is given, a RunFunc that is RunRelay, and the writer of what the helper logs; nil means Run with Launcher, which runs it in this process when it has administrator privileges and in a child with them otherwise, which Launcher starts.
 	Run func(ctx context.Context, args []string, out io.Writer, run RunFunc) error
+	// Launcher starts the child of Run when Run is nil; nil is elevate.Launch, which prompts the user for administrator privileges.
+	Launcher elevate.Launcher
 }
 
 // relay returns opts as package flowrelay takes them.
 func (opts Options) relay() flowrelay.Options {
 	run := opts.Run
 	if run == nil {
-		run = Run
+		run = func(ctx context.Context, args []string, out io.Writer, run RunFunc) error {
+			return Run(ctx, opts.Launcher, args, out, run)
+		}
 	}
 	o := flowrelay.Options{
 		Serve:              opts.Serve,

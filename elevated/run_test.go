@@ -81,7 +81,7 @@ func testRunElevated(t *testing.T, args ...string) (cancel context.CancelFunc, o
 		t.Error("Run ran its function in a process without administrator privileges")
 		return nil
 	}
-	go func() { done <- Run(ctx, args, out, local) }()
+	go func() { done <- Run(ctx, nil, args, out, local) }()
 	return cancel, out, done
 }
 
