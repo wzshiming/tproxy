@@ -2,6 +2,7 @@ package engine
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -56,7 +57,8 @@ func TestExplain(t *testing.T) {
 		for _, r := range f.Process {
 			process = append(process, r.String())
 		}
-		if want := []string{"reject:quic", "dns=udp->53", "tcp"}; !slices.Equal(process, want) {
+		// @reserved has blocks too narrow for the backend, 192.0.2.0/24 for one, whose traffic the process lets through: it decides from that rule on.
+		if want := []string{"pass->@reserved", "reject:tcp->81", "reject:quic", "dns=udp->53", "tcp"}; !slices.Equal(process, want) {
 			t.Errorf("the process decides with %s by %q, want %q", backend, process, want)
 		}
 	}
@@ -113,5 +115,49 @@ func TestProcessRules(t *testing.T) {
 		if !slices.Equal(got, test.want) {
 			t.Errorf("%s: processRules(%q) = %q, want %q", test.name, test.rules, got, test.want)
 		}
+	}
+}
+
+// TestExplainRules checks the rules the backend installs, of both families together: a rule of both families is told once, with the destinations of both, one of a family alone names that family, the rules that let the traffic through after the last that redirects or rejects it are left out, as Render leaves them out, and each tells the index of the rule it is installed for.
+func TestExplainRules(t *testing.T) {
+	rules := parseTestRules(t, "udp->53", "pass->10.0.0.0/8,fc00::/7", "reject:tcp->81", "pass:tls", "tcp->1.1.1.1", "udp", "pass->@local")
+	e, err := Explain(Config{Backend: "nftables", Rules: rules})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type row struct {
+		origin   int
+		families string
+		rule     string
+	}
+	var got []row
+	for _, r := range e.Rules {
+		var families []string
+		for _, f := range r.Families {
+			families = append(families, f.String())
+		}
+		got = append(got, row{r.Origin, strings.Join(families, ","), r.Rule.Network + " to=" + strconv.Itoa(r.Rule.To) + " reject=" + strconv.FormatBool(r.Rule.Reject)})
+	}
+	want := []row{
+		{0, "IPv4,IPv6", "udp to=65003 reject=false"},
+		{1, "IPv4,IPv6", "tcp to=0 reject=false"},
+		{1, "IPv4,IPv6", "udp to=0 reject=false"},
+		{2, "IPv4,IPv6", "tcp to=0 reject=true"},
+		{4, "IPv4", "tcp to=65001 reject=false"},
+		{5, "IPv4,IPv6", "udp to=65002 reject=false"},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("the rules are\n%v\nwant\n%v", got, want)
+	}
+	var reserved int
+	for _, p := range e.Rules[1].Rule.Destinations {
+		if p.Addr().Is6() {
+			reserved |= 2
+		} else {
+			reserved |= 1
+		}
+	}
+	if reserved != 3 {
+		t.Errorf("the destinations of the pass rule are %v, want those of IPv4 and IPv6", e.Rules[1].Rule.Destinations)
 	}
 }

@@ -30,6 +30,9 @@ const (
 	UDP = spec.UDP
 )
 
+// Networks are the networks a Rule may match, in the order the backends handle them, see spec.Networks.
+var Networks = spec.Networks
+
 // Family is the address family a Redirector redirects.
 type Family = spec.Family
 

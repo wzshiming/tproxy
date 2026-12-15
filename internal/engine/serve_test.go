@@ -490,16 +490,16 @@ func TestOpenDestinations(t *testing.T) {
 	}
 	to := portOf(c.byFamily[redirect.IPv4].ln.Addr())
 	want := redirect.Rules{
-		{Network: redirect.TCP, Destinations: prefixes("10.0.0.0/8", "192.0.2.0/24"), Local: true},
-		{Network: redirect.UDP, Destinations: prefixes("10.0.0.0/8", "192.0.2.0/24"), Local: true},
+		{Network: redirect.TCP, Destinations: prefixes("10.0.0.0/8"), Local: true},
+		{Network: redirect.UDP, Destinations: prefixes("10.0.0.0/8"), Local: true},
 		{Network: redirect.TCP, To: to},
 	}
 	if got := c.byFamily[redirect.IPv4].installed; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("the IPv4 rules of the backend are\n%v\nwant\n%v", got, want)
 	}
 	want = redirect.Rules{
-		{Network: redirect.TCP, Destinations: prefixes("::/64", "fc00::/7"), Local: true},
-		{Network: redirect.UDP, Destinations: prefixes("::/64", "fc00::/7"), Local: true},
+		{Network: redirect.TCP, Destinations: prefixes("fc00::/7"), Local: true},
+		{Network: redirect.UDP, Destinations: prefixes("fc00::/7"), Local: true},
 		{Network: redirect.TCP, Destinations: prefixes("2001:db8::/32")},
 		{Network: redirect.TCP, To: to},
 	}
@@ -1183,5 +1183,23 @@ func TestOpenRejectOnly(t *testing.T) {
 	want := redirect.Rules{{Network: redirect.UDP, Ports: []redirect.PortRange{{First: 443, Last: 443}}, Reject: true}}
 	if got := f.installed; fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("the rules of the backend are %v, want %v", got, want)
+	}
+}
+
+// TestServeRulesNarrowPass checks that a flow the backend captured because its destination is too narrow for it, which a rule lets through, is relayed directly and never reaches the handler, while the other flows do, those to a wide destination the same rule lets through as well, which the backend would not have captured.
+func TestServeRulesNarrowPass(t *testing.T) {
+	f := &familyCapture{family: redirect.IPv4, rules: &fakeRules{}}
+	f.setMatcher(ofFamily(mustParse(t, "pass->10.0.0.0/8,192.0.2.7", "tcp"), false))
+	var direct, handled []string
+	f.direct = netflow.HandlerFunc(func(_ context.Context, flow netflow.Flow) { direct = append(direct, flow.Target().String()) })
+	h := f.serveRules(netflow.HandlerFunc(func(_ context.Context, flow netflow.Flow) { handled = append(handled, flow.Target().String()) }), 0)
+	for _, target := range []string{"192.0.2.7:443", "192.0.2.8:443", "[::ffff:192.0.2.7]:80"} {
+		h.ServeFlow(context.Background(), targetFlow{network: "tcp", target: netip.MustParseAddrPort(target), client: netip.MustParseAddrPort("192.168.1.5:40000")})
+	}
+	if want := []string{"192.0.2.7:443", "[::ffff:192.0.2.7]:80"}; !slices.Equal(direct, want) {
+		t.Errorf("relayed directly %q, want %q", direct, want)
+	}
+	if want := []string{"192.0.2.8:443"}; !slices.Equal(handled, want) {
+		t.Errorf("handled %q, want %q", handled, want)
 	}
 }

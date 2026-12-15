@@ -228,9 +228,16 @@ func (s sockets) redirectRules(cfg Config, family redirect.Family) redirect.Rule
 
 // kernelRules returns the rules of the backends of cfg, see kernel, which redirect the TCP traffic to the port tcp and the UDP traffic to the port udp returns for the destination port of the socket of a rule, see Config.packetTargets.
 func kernelRules(cfg Config, tcp int, udp func(target uint16) int) redirect.Rules {
-	installed := kernel(cfg.Rules)
+	rules, _ := kernelRulesOrigins(cfg, tcp, udp)
+	return rules
+}
+
+// kernelRulesOrigins is kernelRules, with the index in cfg.Rules of the rule each rule it returns is installed for.
+func kernelRulesOrigins(cfg Config, tcp int, udp func(target uint16) int) (redirect.Rules, []int) {
+	installed, from := kernelOrigins(cfg.Rules)
 	rules := make(redirect.Rules, 0, len(installed))
-	for _, r := range installed {
+	var origins []int
+	for i, r := range installed {
 		for _, network := range r.Network.Networks() {
 			kr := redirect.Rule{Network: string(network), Ports: r.Ports, Destinations: r.Destinations, Local: r.Local, SourcePorts: r.SourcePorts, Sources: r.Sources, Reject: r.Action == rule.Reject}
 			switch {
@@ -241,9 +248,10 @@ func kernelRules(cfg Config, tcp int, udp func(target uint16) int) redirect.Rule
 				kr.To = udp(kr.Single())
 			}
 			rules = append(rules, kr)
+			origins = append(origins, from[i])
 		}
 	}
-	return rules
+	return rules, origins
 }
 
 // openSockets returns the listener and sockets of cfg, see Config.of, on the addresses of family: those of reuse that cfg needs, and new ones for the rest, which opened holds, the ones that are open when it fails as well.
@@ -356,9 +364,9 @@ func (f *familyCapture) setMatcher(rules []rule.Rule) {
 	}
 }
 
-// matchesFlows reports whether the capture matches its flows by rules: one of them has a name the flows carry, or sniffs, which the backend cannot match. The backend decides the flows of the other rules alone.
+// matchesFlows reports whether the capture matches its flows by rules: one of them has a name the flows carry, or sniffs, or lets through the traffic to a narrow destination, which the backend does not match, see kernel. The backend decides the flows of the other rules alone.
 func matchesFlows(rules []rule.Rule) bool {
-	return slices.ContainsFunc(rules, func(r rule.Rule) bool { return r.Name != "" || r.Sniffs() })
+	return slices.ContainsFunc(rules, func(r rule.Rule) bool { return r.Name != "" || r.Sniffs() }) || narrowPasses(rules)
 }
 
 // directHandler returns the handler that relays a flow to its target with the marked sockets of m, those of package bypass, which the redirection leaves alone.
@@ -381,7 +389,18 @@ func directHandler(m mark.Mark) netflow.Handler {
 // A flow whose target the backend could not tell is matched by its port, its source and what sniffing found, see ofPort.
 // A flow that was captured just before an Update is served by the rules of the Update.
 func (f *familyCapture) serveRules(h netflow.Handler, timeout time.Duration) *rule.Handler {
-	return &rule.Handler{Matcher: f.matcher.Load, Capture: h, Pass: f.direct, Unmatched: h, OfPort: ofPort, SniffTimeout: timeout, Source: f.source, IsLocal: f.isLocal}
+	return &rule.Handler{Matcher: f.matcher.Load, Capture: h, Pass: f.direct, Unmatched: f.unmatched(h), OfPort: ofPort, SniffTimeout: timeout, Source: f.source, IsLocal: f.isLocal}
+}
+
+// unmatched returns the handler of the flows the rules of f let through, that were not sniffed: one whose first rule lets the traffic to a narrow destination of it through, which the backend does not match, see kernel, is relayed to its target by f.direct; the others go to h, which the backend took them for, as one whose source it does not know. The addresses of the machine are the backend's to let through, see kernel: a rule of Local is not matched here.
+func (f *familyCapture) unmatched(h netflow.Handler) netflow.Handler {
+	return netflow.HandlerFunc(func(ctx context.Context, flow netflow.Flow) {
+		if m := f.matcher.Load(); m != nil && passesNarrow(m.Rules(), rule.Traffic{Network: rule.Network(flow.Network()), Dst: flow.Target(), Src: f.source(flow)}) {
+			f.direct.ServeFlow(ctx, flow)
+			return
+		}
+		h.ServeFlow(ctx, flow)
+	})
 }
 
 // source returns the source of flow, the address and the port its client sends from, as the backend tells it, see redirect.Redirector.FlowSource: an invalid one when it does not know it.
