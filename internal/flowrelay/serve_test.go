@@ -474,6 +474,10 @@ func testTCPPair(t *testing.T) (a, b *net.TCPConn) {
 }
 
 func TestServePassesAResetOnBothWays(t *testing.T) {
+	testEachPassing(t, testServePassesAResetOnBothWays)
+}
+
+func testServePassesAResetOnBothWays(t *testing.T, flowConn func(*net.TCPConn) net.Conn) {
 	t.Run("from the handler to the client", func(t *testing.T) {
 		handler, _ := testServe(t, newTestCapture(), netflow.HandlerFunc(func(_ context.Context, f netflow.Flow) {
 			tf, _ := netflow.AsTCP(f)
@@ -483,7 +487,7 @@ func TestServePassesAResetOnBothWays(t *testing.T) {
 			}
 		}), nil, tproxy.DefaultConfig())
 		local, far := testTCPPair(t)
-		go handler.ServeFlow(context.Background(), flowtest.NewFlow("tcp", netip.MustParseAddrPort("198.51.100.7:443"), netip.MustParseAddrPort("192.0.2.1:40000"), local))
+		go handler.ServeFlow(context.Background(), flowtest.NewFlow("tcp", netip.MustParseAddrPort("198.51.100.7:443"), netip.MustParseAddrPort("192.0.2.1:40000"), flowConn(local)))
 		far.SetDeadline(time.Now().Add(testWait))
 		if _, err := far.Read(make([]byte, 1)); !netflow.IsReset(err) {
 			t.Fatalf("the client read %v after the handler reset the flow, want a reset", err)
@@ -502,7 +506,7 @@ func TestServePassesAResetOnBothWays(t *testing.T) {
 			read <- err
 		}), nil, tproxy.DefaultConfig())
 		local, far := testTCPPair(t)
-		flow := flowtest.NewFlow("tcp", netip.MustParseAddrPort("198.51.100.7:443"), netip.MustParseAddrPort("192.0.2.1:40000"), local)
+		flow := flowtest.NewFlow("tcp", netip.MustParseAddrPort("198.51.100.7:443"), netip.MustParseAddrPort("192.0.2.1:40000"), flowConn(local))
 		go handler.ServeFlow(context.Background(), flow)
 		for deadline := time.Now().Add(testWait); !flow.Accepted(); time.Sleep(5 * time.Millisecond) {
 			if time.Now().After(deadline) {
@@ -545,6 +549,14 @@ func TestServeRefusesAFlowWithoutTheSecret(t *testing.T) {
 }
 
 func TestEscapeOpensSocketsThroughTheHelperWhileItIsUp(t *testing.T) {
+	t.Run("passed", testEscapeOpensSocketsThroughTheHelperWhileItIsUp)
+	t.Run("over loopback", func(t *testing.T) {
+		testWithoutPassing(t)
+		testEscapeOpensSocketsThroughTheHelperWhileItIsUp(t)
+	})
+}
+
+func testEscapeOpensSocketsThroughTheHelperWhileItIsUp(t *testing.T) {
 	escape := &Escape{}
 	tcpEcho, udpEcho := testTCPEcho(t), testUDPEcho(t)
 	if escape.Relayed() {
@@ -643,9 +655,9 @@ func TestEscapeRefusesAWrongSecret(t *testing.T) {
 	escape := &Escape{}
 	capture := newTestCapture()
 	testServe(t, capture, nil, escape, tproxy.DefaultConfig())
-	addr, _ := escape.current()
+	h := escape.current()
 	forged := &Escape{}
-	forged.set(addr, newSecret())
+	forged.set(h.addr, h.unix, newSecret())
 	if conn, err := forged.DialContext(context.Background(), "tcp", testTCPEcho(t).String()); err == nil {
 		conn.Close()
 		t.Fatal("the helper opened a socket for a wrong secret")

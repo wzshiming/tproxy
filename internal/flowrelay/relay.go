@@ -26,6 +26,7 @@ import (
 //   - opUpdate, from the process to the helper, with no fields: the Config of Capture.Update follows as the flags of configArgs, see writeUpdate; the helper answers with a status byte, and the error after statusFailed, see writeResult.
 //
 // After an accepted answer a TCP connection carries the bytes of the flow or socket, and a reset of either end resets the other; a UDP one carries frames: a uint16 length, then a string of the address and the datagram.
+// Over the Unix sockets of passing.go, where sockets pass, a TCP flow and a TCP opDial carry the socket itself after an accepted answer in place of its bytes.
 
 const (
 	opFlow   byte = 'f'
@@ -402,6 +403,14 @@ func (c *streamConn) CloseWrite() error {
 
 // Reset closes the connection with a reset, the far end passes it on.
 func (c *streamConn) Reset() error { return reset(c.Conn) }
+
+// ReadFrom and WriteTo copy with those of the socket, if it has them: io.Copy between it and another socket then moves the bytes inside the kernel, with splice(2) on Linux.
+func (c *streamConn) ReadFrom(r io.Reader) (int64, error) { return io.Copy(c.Conn, r) }
+
+func (c *streamConn) WriteTo(w io.Writer) (int64, error) { return io.Copy(w, c.Conn) }
+
+// RelayConn is the socket the reads, deadlines and copies are passed on to: the TCP handler of package netflow/handler/tcp copies it the way it copies a socket, see there.
+func (c *streamConn) RelayConn() net.Conn { return c.Conn }
 
 // reset closes conn with a reset where it can: a conn with a Reset method, as a netflow.TCPConn, resets its client, and a TCP socket sends an RST in place of its FIN.
 func reset(conn net.Conn) error {

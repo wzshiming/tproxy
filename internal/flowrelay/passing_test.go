@@ -1,0 +1,282 @@
+package flowrelay
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/wzshiming/netflow"
+	"github.com/wzshiming/netflow/flowtest"
+	"github.com/wzshiming/tproxy"
+)
+
+// testWithoutPassing relays the TCP over loopback for the rest of the test, as where sockets cannot pass.
+func testWithoutPassing(t *testing.T) {
+	saved := passSockets
+	passSockets = false
+	t.Cleanup(func() { passSockets = saved })
+}
+
+// testWrappedTCP is a TCP connection that is no *net.TCPConn, as one whose first bytes the capture sniffed: the helper cannot pass its socket.
+type testWrappedTCP struct{ *net.TCPConn }
+
+func (c testWrappedTCP) Reset() error {
+	c.SetLinger(0)
+	return c.Close()
+}
+
+// testEachPassing runs test with a TCP flow whose socket the helper passes where sockets pass, with one it relays over a loopback connection it passes, and over loopback alone.
+func testEachPassing(t *testing.T, test func(t *testing.T, flowConn func(*net.TCPConn) net.Conn)) {
+	t.Run("socket", func(t *testing.T) {
+		test(t, func(c *net.TCPConn) net.Conn { return c })
+	})
+	t.Run("wrapped", func(t *testing.T) {
+		test(t, func(c *net.TCPConn) net.Conn { return testWrappedTCP{c} })
+	})
+	t.Run("over loopback", func(t *testing.T) {
+		testWithoutPassing(t)
+		test(t, func(c *net.TCPConn) net.Conn { return c })
+	})
+}
+
+// testServeFlowConn serves a TCP flow of conn with a handler that hands over what it accepted, and returns that.
+func testServeFlowConn(t *testing.T, conn net.Conn) net.Conn {
+	t.Helper()
+	accepted := make(chan net.Conn, 1)
+	handler, _ := testServe(t, newTestCapture(), netflow.HandlerFunc(func(ctx context.Context, f netflow.Flow) {
+		conn, err := netflow.Accept(f)
+		if err != nil {
+			accepted <- nil
+			return
+		}
+		accepted <- conn
+		<-ctx.Done()
+	}), nil, tproxy.DefaultConfig())
+	target, client := netip.MustParseAddrPort("198.51.100.7:443"), netip.MustParseAddrPort("192.0.2.1:40000")
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		handler.ServeFlow(ctx, flowtest.NewFlow("tcp", target, client, conn))
+	}()
+	t.Cleanup(func() {
+		cancel()
+		conn.Close()
+		<-served
+	})
+	got := testWithin(t, accepted, "the accepted flow")
+	if got == nil {
+		t.Fatal("the flow was not accepted")
+	}
+	t.Cleanup(func() { got.Close() })
+	if got.LocalAddr().String() != target.String() || got.RemoteAddr().String() != client.String() {
+		t.Fatalf("the flow conn is from %s to %s, want from %s to %s", got.RemoteAddr(), got.LocalAddr(), client, target)
+	}
+	return got
+}
+
+func TestServePassesTheSocketOfATCPFlow(t *testing.T) {
+	if !canPassSockets {
+		t.Skip("sockets do not pass here")
+	}
+	local, far := testTCPPair(t)
+	conn := testServeFlowConn(t, local)
+	stream, ok := conn.(*streamConn)
+	if !ok {
+		t.Fatalf("the flow conn is a %T, want a *streamConn", conn)
+	}
+	tc, ok := stream.Conn.(*net.TCPConn)
+	if !ok || tc.LocalAddr().String() != local.LocalAddr().String() || tc.RemoteAddr().String() != far.LocalAddr().String() {
+		t.Fatalf("the flow conn holds %T from %v to %v, want the socket of the flow from %s to %s", stream.Conn, stream.Conn.LocalAddr(), stream.Conn.RemoteAddr(), local.LocalAddr(), far.LocalAddr())
+	}
+	// The helper holds the socket no more: what the client sends comes here alone.
+	far.SetDeadline(time.Now().Add(testWait))
+	conn.SetDeadline(time.Now().Add(testWait))
+	io.WriteString(far, "ping")
+	got := make([]byte, 4)
+	if _, err := io.ReadFull(conn, got); err != nil || string(got) != "ping" {
+		t.Fatalf("read %q, %v from the passed socket, want ping", got, err)
+	}
+	io.WriteString(conn, "pong")
+	if _, err := io.ReadFull(far, got); err != nil || string(got) != "pong" {
+		t.Fatalf("the client read %q, %v, want pong", got, err)
+	}
+	conn.(interface{ CloseWrite() error }).CloseWrite()
+	if n, err := far.Read(got); err != io.EOF {
+		t.Fatalf("the client read %d bytes, %v after the half-close of the handler, want io.EOF", n, err)
+	}
+}
+
+func TestServeRelaysATCPFlowOfNoSocketOfItsOwnOverLoopback(t *testing.T) {
+	testEachPassing(t, func(t *testing.T, flowConn func(*net.TCPConn) net.Conn) {
+		local, far := testTCPPair(t)
+		conn := testServeFlowConn(t, flowConn(local))
+		far.SetDeadline(time.Now().Add(testWait))
+		conn.SetDeadline(time.Now().Add(testWait))
+		io.WriteString(far, "ping")
+		got := make([]byte, 4)
+		if _, err := io.ReadFull(conn, got); err != nil || string(got) != "ping" {
+			t.Fatalf("read %q, %v from the flow, want ping", got, err)
+		}
+		io.WriteString(conn, "pong")
+		if _, err := io.ReadFull(far, got); err != nil || string(got) != "pong" {
+			t.Fatalf("the client read %q, %v, want pong", got, err)
+		}
+		far.CloseWrite()
+		if n, err := conn.Read(got); err != io.EOF {
+			t.Fatalf("read %d bytes, %v after the half-close of the client, want io.EOF", n, err)
+		}
+		io.WriteString(conn, "late")
+		if _, err := io.ReadFull(far, got); err != nil || string(got) != "late" {
+			t.Fatalf("the client read %q, %v after its half-close, want late", got, err)
+		}
+	})
+}
+
+func TestEscapeHandsOverTheSocketTheHelperDialed(t *testing.T) {
+	if !canPassSockets {
+		t.Skip("sockets do not pass here")
+	}
+	echo := testTCPEcho(t)
+	escape := &Escape{}
+	capture := newTestCapture()
+	ctx, cancel := context.WithCancel(context.Background())
+	up := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, tproxy.DefaultConfig(), nil, Options{Run: capture.run, Escape: escape, Up: func(string) { close(up) }})
+	}()
+	testWithin(t, up, "the capture up")
+	conn, err := escape.DialContext(context.Background(), "tcp", echo.String())
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, ok := conn.(*net.TCPConn); !ok || conn.RemoteAddr().String() != echo.String() {
+		cancel()
+		t.Fatalf("the escaped TCP is a %T to %v, want the *net.TCPConn the helper dialed to %s", conn, conn.RemoteAddr(), echo)
+	}
+	// The socket is this process's: it outlives the helper.
+	cancel()
+	testWithin(t, done, "the return of Serve")
+	conn.SetDeadline(time.Now().Add(testWait))
+	io.WriteString(conn, "tcp")
+	got := make([]byte, 3)
+	if _, err := io.ReadFull(conn, got); err != nil || string(got) != "tcp" {
+		t.Fatalf("echo over the passed socket after the helper stopped = %q, %v", got, err)
+	}
+}
+
+func TestEscapeRelaysADialOfNoSocketOfItsOwnOverLoopback(t *testing.T) {
+	for _, passing := range []bool{true, false} {
+		t.Run(map[bool]string{true: "passed", false: "over loopback"}[passing], func(t *testing.T) {
+			if !passing {
+				testWithoutPassing(t)
+			}
+			echo := testTCPEcho(t)
+			escape := &Escape{}
+			capture := newTestCapture()
+			relayer := capture.relayer()
+			relayer.Dialer = netflow.DialFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
+				var d net.Dialer
+				conn, err := d.DialContext(ctx, network, address)
+				if err != nil {
+					return nil, err
+				}
+				return testWrappedTCP{conn.(*net.TCPConn)}, nil
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			up := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				done <- Serve(ctx, tproxy.DefaultConfig(), nil, Options{Run: relayer.Run, Escape: escape, Up: func(string) { close(up) }})
+			}()
+			defer func() {
+				cancel()
+				testWithin(t, done, "the return of Serve")
+			}()
+			testWithin(t, up, "the capture up")
+			conn, err := escape.DialContext(context.Background(), "tcp", echo.String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, ok := conn.(*streamConn); !ok || conn.RemoteAddr().String() != echo.String() {
+				t.Fatalf("the escaped TCP is a %T to %v, want a *streamConn to %s", conn, conn.RemoteAddr(), echo)
+			}
+			conn.SetDeadline(time.Now().Add(testWait))
+			io.WriteString(conn, "tcp")
+			got := make([]byte, 3)
+			if _, err := io.ReadFull(conn, got); err != nil || string(got) != "tcp" {
+				t.Fatalf("echo over the escaped TCP = %q, %v", got, err)
+			}
+			conn.(interface{ CloseWrite() error }).CloseWrite()
+			if n, err := conn.Read(got); err != io.EOF {
+				t.Fatalf("read %d bytes, %v after a half-close the echo passes on, want io.EOF", n, err)
+			}
+		})
+	}
+}
+
+func TestTheHelperRemovesTheDirectoryOfItsUnixSocket(t *testing.T) {
+	if !canPassSockets {
+		t.Skip("sockets do not pass here")
+	}
+	escape := &Escape{}
+	ctx, cancel := context.WithCancel(context.Background())
+	up := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, tproxy.DefaultConfig(), nil, Options{Run: newTestCapture().run, Escape: escape, Up: func(string) { close(up) }})
+	}()
+	testWithin(t, up, "the capture up")
+	path := escape.current().unix
+	dir := filepath.Dir(path)
+	if path == "" || filepath.Dir(dir) != "/tmp" {
+		cancel()
+		t.Fatalf("the Unix socket of the helper is %q, want one in a directory of /tmp", path)
+	}
+	dirInfo, err1 := os.Stat(dir)
+	info, err2 := os.Stat(path)
+	if err1 != nil || err2 != nil || dirInfo.Mode().Perm() != 0o711 || info.Mode().Perm() != 0o666 || info.Mode().Type() != os.ModeSocket {
+		cancel()
+		t.Fatalf("the directory of the helper is %v, %v and its socket %v, %v; want 0711 and a socket of 0666", dirInfo, err1, info, err2)
+	}
+	cancel()
+	testWithin(t, done, "the return of Serve")
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("the directory of the Unix socket is left after the helper stopped: %v", err)
+	}
+}
+
+func TestTheHelperPassesFlowsOnlyOverAChannelWithTheSecret(t *testing.T) {
+	if !canPassSockets {
+		t.Skip("sockets do not pass here")
+	}
+	escape := &Escape{}
+	served := make(chan struct{}, 1)
+	handler, _ := testServe(t, newTestCapture(), netflow.HandlerFunc(func(context.Context, netflow.Flow) { served <- struct{}{} }), escape, tproxy.DefaultConfig())
+	conn, err := net.Dial("unix", escape.current().unix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	writeHeader(conn, newSecret(), opFlows)
+	conn.SetDeadline(time.Now().Add(testWait))
+	if n, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Fatalf("a channel with a wrong secret was answered with %d bytes", n)
+	}
+	// The channel of the process is still the one the flows go over.
+	local, _ := testTCPPair(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go handler.ServeFlow(ctx, flowtest.NewFlow("tcp", netip.MustParseAddrPort("198.51.100.7:443"), netip.MustParseAddrPort("192.0.2.1:40000"), local))
+	testWithin(t, served, "the flow served by the handler")
+}

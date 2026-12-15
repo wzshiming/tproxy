@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -12,7 +13,7 @@ import (
 	"github.com/wzshiming/tproxy/elevated"
 )
 
-// serveElevated runs the options with elevated.Serve, its helper in this process, which has the privileges, as Run would run it: every flow is relayed from the helper to the handler over loopback.
+// serveElevated runs the options with elevated.Serve, its helper in this process, which has the privileges, as Run would run it: every flow is relayed from the helper to the handler over loopback, or passed as its socket where sockets pass.
 // The sockets of escape, unless nil, go out of the capture through the helper. It returns nil once ctx ends, as runOptions does.
 func serveElevated(escape *elevated.Escape) func(ctx context.Context, o testOptions) error {
 	return func(ctx context.Context, o testOptions) error {
@@ -47,10 +48,17 @@ func TestE2EElevatedServe(t *testing.T) {
 	halfCloseRoundTrip(t)
 	expectDestination(t, fwd.destinations, testDestinationHalfClose)
 
-	refused := dialDestination(t, testDestinationRefused)
-	refused.SetDeadline(time.Now().Add(10 * time.Second))
-	if n, err := refused.Read(make([]byte, 1)); err == nil {
-		t.Fatalf("read %d bytes of a flow the dialer refused, want it closed", n)
+	// The helper resets the client once the handler refused the flow, which may reach the client before its own connect returns.
+	refused, err := net.DialTimeout("tcp", testDestinationRefused, 10*time.Second)
+	switch {
+	case err == nil:
+		defer refused.Close()
+		refused.SetDeadline(time.Now().Add(10 * time.Second))
+		if n, err := refused.Read(make([]byte, 1)); err == nil {
+			t.Fatalf("read %d bytes of a flow the dialer refused, want it closed", n)
+		}
+	case !isReset(err):
+		t.Fatalf("failed to dial the redirected %s: %v, want it reset", testDestinationRefused, err)
 	}
 	expectDestination(t, fwd.destinations, testDestinationRefused)
 
