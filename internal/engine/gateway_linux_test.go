@@ -58,7 +58,10 @@ func TestOpenGatewayRefused(t *testing.T) {
 	newRules := fake.newRedirector
 	installed := 0
 	fake.newRedirector = func(backend string, family redirect.Family, m mark.Mark, gateway bool) (redirect.Redirector, error) {
-		installed++
+		// The IPv6 rules are installed as well where the machine has IPv6.
+		if family == redirect.IPv4 {
+			installed++
+		}
 		return newRules(backend, family, m, gateway)
 	}
 	for _, cfg := range []Config{
@@ -87,6 +90,6 @@ func TestOpenGatewayRefused(t *testing.T) {
 		c.Close()
 	}
 	if installed != 3 {
-		t.Errorf("%d rules were installed, want those of the 3 gateways that listen on every address", installed)
+		t.Errorf("the IPv4 rules were installed %d times, want for the 3 gateways that listen on every address alone", installed)
 	}
 }
