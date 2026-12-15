@@ -32,24 +32,24 @@ func testLauncher(t *testing.T) (elevate.Launcher, *[][]string) {
 	}, &calls
 }
 
-func TestRunWithLaunchesWithTheLauncher(t *testing.T) {
+func TestRunLaunchesWithTheLauncher(t *testing.T) {
 	launcher, calls := testLauncher(t)
 	run := func(context.Context, []string, io.Writer) error {
 		t.Error("run ran in this process, which is not privileged")
 		return nil
 	}
-	if err := RunWith(t.Context(), launcher, []string{"-x"}, io.Discard, run); !errors.Is(err, ErrDenied) {
-		t.Errorf("RunWith = %v, want ErrDenied from the launcher", err)
+	if err := Run(t.Context(), launcher, []string{"-x"}, io.Discard, run); !errors.Is(err, ErrDenied) {
+		t.Errorf("Run = %v, want ErrDenied from the launcher", err)
 	}
 	if len(*calls) != 1 || len((*calls)[0]) == 0 || (*calls)[0][0] != Command || (*calls)[0][len((*calls)[0])-1] != "-x" {
 		t.Errorf("the launcher got %q, want %s, where to connect, then -x", *calls, Command)
 	}
 }
 
-func TestCleanWithLaunchesWithTheLauncher(t *testing.T) {
+func TestCleanLaunchesWithTheLauncher(t *testing.T) {
 	launcher, calls := testLauncher(t)
-	if err := CleanWith(t.Context(), launcher, "pf"); !errors.Is(err, ErrDenied) {
-		t.Errorf("CleanWith = %v, want ErrDenied from the launcher", err)
+	if err := Clean(t.Context(), launcher, "pf"); !errors.Is(err, ErrDenied) {
+		t.Errorf("Clean = %v, want ErrDenied from the launcher", err)
 	}
 	if len(*calls) != 1 || (*calls)[0][0] != Command || (*calls)[0][len((*calls)[0])-1] != "-backend=pf" {
 		t.Errorf("the launcher got %q, want %s, where to connect, %s, then -backend=pf", *calls, Command, cleanCommand)

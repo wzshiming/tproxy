@@ -44,7 +44,7 @@ func TestCleanCleansInTheHelperWithoutPrivileges(t *testing.T) {
 		return nil
 	})
 	for _, backend := range []string{"nftables", ""} {
-		if err := Clean(t.Context(), backend); err != nil {
+		if err := Clean(t.Context(), nil, backend); err != nil {
 			t.Fatalf("Clean(%q) = %v", backend, err)
 		}
 	}
@@ -57,7 +57,7 @@ func TestCleanSaysWhyTheHelperFailed(t *testing.T) {
 	testNotElevated(t)
 	testChildRun(t, notRun(t))
 	testCleanBackend(t, func(string) error { return errors.New(`tproxy: unknown redirect backend "nope"`) })
-	if err := Clean(t.Context(), "nope"); err == nil || err.Error() != `tproxy: unknown redirect backend "nope"` {
+	if err := Clean(t.Context(), nil, "nope"); err == nil || err.Error() != `tproxy: unknown redirect backend "nope"` {
 		t.Fatalf("Clean = %v, want what the helper said", err)
 	}
 }
@@ -76,7 +76,7 @@ func TestCleanCleansInThisProcessWithPrivileges(t *testing.T) {
 		cleaned = append(cleaned, backend)
 		return failure
 	})
-	if err := Clean(t.Context(), "iptables"); err != failure || len(cleaned) != 1 || cleaned[0] != "iptables" {
+	if err := Clean(t.Context(), nil, "iptables"); err != failure || len(cleaned) != 1 || cleaned[0] != "iptables" {
 		t.Fatalf("Clean = %v after cleaning %q, want the error of tproxy.Clean of iptables", err, cleaned)
 	}
 }
@@ -90,7 +90,7 @@ func TestCleanSaysThePromptWasDeclined(t *testing.T) {
 		t.Error("cleaned without the privileges")
 		return nil
 	})
-	if err := Clean(t.Context(), ""); !errors.Is(err, ErrDenied) {
+	if err := Clean(t.Context(), nil, ""); !errors.Is(err, ErrDenied) {
 		t.Fatalf("Clean = %v, want ErrDenied", err)
 	}
 }

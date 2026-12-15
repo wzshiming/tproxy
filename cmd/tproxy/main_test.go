@@ -338,7 +338,7 @@ func TestMainAsTheChildReportsToItsParentAndExitsWithItsCode(t *testing.T) {
 		t.Error("Run ran its function in a process without administrator privileges")
 		return nil
 	}
-	err := elevated.Run(t.Context(), []string{"-ready-port=70000"}, out, local)
+	err := elevated.Run(t.Context(), nil, []string{"-ready-port=70000"}, out, local)
 	if exit, ok := errors.AsType[*elevated.ExitError](err); !ok || exit.Code != 2 {
 		t.Errorf("elevated.Run = %v for a child main refusing -ready-port=70000, want *elevated.ExitError (2)", err)
 	}
@@ -348,7 +348,7 @@ func TestMainAsTheChildReportsToItsParentAndExitsWithItsCode(t *testing.T) {
 
 	// Past its flags, here at the flag that stops a test child, main as the child says to its parent what it would say on its standard error.
 	out = &syncBuffer{}
-	err = elevated.Run(t.Context(), []string{"-rule=", testStopFlag}, out, local)
+	err = elevated.Run(t.Context(), nil, []string{"-rule=", testStopFlag}, out, local)
 	if exit, ok := errors.AsType[*elevated.ExitError](err); !ok || exit.Code != testStopExitCode {
 		t.Errorf("elevated.Run = %v for a child main stopped after its flags, want *elevated.ExitError (%d)", err, testStopExitCode)
 	}

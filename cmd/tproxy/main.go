@@ -76,7 +76,7 @@ func main() {
 		}
 		return
 	}
-	err := elevated.Run(ctx, args, os.Stderr, func(ctx context.Context, _ []string, _ io.Writer) error {
+	err := elevated.Run(ctx, nil, args, os.Stderr, func(ctx context.Context, _ []string, _ io.Writer) error {
 		return run(ctx, s)
 	})
 	if err != nil {
