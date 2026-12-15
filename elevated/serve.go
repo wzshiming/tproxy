@@ -23,7 +23,7 @@ type Options struct {
 	// DropUnsupportedUDP has a capture the backend cannot open because it cannot tell where a UDP datagram was sent, a Linux kernel without nf_conntrack_netlink, opened again without what needs that: a rule that captures the UDP of more than one port is left out, and keeps TCP when it captures both networks.
 	// The UDP of single ports, such as the udp->53 of the DNS queries, is still captured, see tproxy.Config.Rules. The helper logs that it did, and leaves the same out of the rules of Capture.Update. Without it Serve fails with the error of tproxy.Open, which wraps errors.ErrUnsupported.
 	DropUnsupportedUDP bool
-	// Run runs the helper with the arguments it is given, a RunFunc that is RunRelay, and the writer of what the helper logs; nil means Run, which runs it in this process when it has administrator privileges and in a child with them otherwise, prompting the user for them.
+	// Run runs the helper with the arguments it is given, a RunFunc that is RunRelay, and the writer of what the helper logs; nil means Run, which runs it in this process when it has administrator privileges and in a child with them otherwise, prompting the user for them; one that calls RunWith launches that child with a launcher of its choice.
 	Run func(ctx context.Context, args []string, out io.Writer, run RunFunc) error
 }
 

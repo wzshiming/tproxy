@@ -32,6 +32,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/wzshiming/elevate"
+
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/internal/elevation"
 )
@@ -45,12 +47,18 @@ var cleanBackend = tproxy.Clean
 // Clean is tproxy.Clean from a process with or without administrator privileges: it removes the rules left over by a run of backend that did not shut down cleanly, empty being tproxy.DefaultBackend,
 // in this process when it has the privileges, and otherwise in the helper, the program's own executable run as Command with them, which the user is prompted for: the program has to dispatch Command to Helper, see the package documentation.
 // It returns ErrDenied when the user declines the prompt, ctx.Err() once ctx ends before the helper is done, and otherwise the error of tproxy.Clean.
+// It is CleanWith with the prompt.
 func Clean(ctx context.Context, backend string) error {
+	return CleanWith(ctx, nil, backend)
+}
+
+// CleanWith is Clean with the helper started by launcher, as for RunWith.
+func CleanWith(ctx context.Context, launcher elevate.Launcher, backend string) error {
 	if elevation.IsElevated() {
 		return cleanBackend(backend)
 	}
 	out := &lineBuffer{}
-	err := Run(ctx, []string{cleanCommand, "-backend=" + backend}, out, clean)
+	err := RunWith(ctx, launcher, []string{cleanCommand, "-backend=" + backend}, out, clean)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
