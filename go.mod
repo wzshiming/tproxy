@@ -4,8 +4,8 @@ go 1.27.3
 
 require (
 	github.com/wzshiming/elevate v0.0.0-20261215104939-4b2580eafc34
-	github.com/wzshiming/netflow v0.0.0-20261215062854-f098552edbd7
-	github.com/wzshiming/netflow/netset v0.0.0-20261214073550-19e61a677941
+	github.com/wzshiming/netflow v0.0.0-20261215140056-bbbfe9f1d8b6
+	github.com/wzshiming/netflow/netset v0.0.0-20261215140056-bbbfe9f1d8b6
 	github.com/wzshiming/windivert v0.0.0-20261209073724-555dcabf92a6
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
@@ -13,7 +13,7 @@ require (
 
 require (
 	github.com/wzshiming/cmux v0.6.0 // indirect
-	github.com/wzshiming/netflow/defaultroute v0.0.0-20261214083439-13d5704fccdb // indirect
+	github.com/wzshiming/netflow/defaultroute v0.0.0-20261215140056-bbbfe9f1d8b6 // indirect
 	github.com/wzshiming/sni v0.0.10 // indirect
 	github.com/wzshiming/trie v0.4.0 // indirect
 )
