@@ -37,6 +37,8 @@ type testOptions struct {
 	Sets   rule.Sets
 	UDP    bool
 	Logger *log.Logger
+	// Gateway captures the traffic the machine routes for other machines as well, see tproxy.Config.Gateway.
+	Gateway bool
 
 	// Dialer dials every flow, nil dials directly through package bypass.
 	Dialer netflow.Dialer
@@ -83,6 +85,7 @@ func (o testOptions) assemble() (h netflow.Handler, cfg tproxy.Config, opts tpro
 		Listen:  o.Listen,
 		Rules:   rules,
 		Sets:    o.Sets,
+		Gateway: o.Gateway,
 	}
 	if o.DNS != "" {
 		mirror := &dns.Handler{DialContext: dialOf(dialer), Upstreams: []string{o.DNS}, Middleware: []dns.Middleware{refusePassedQueries(rules[1:])}}

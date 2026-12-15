@@ -62,6 +62,23 @@ func jumpsTo(chain string) (tcp, udp, dns []string) {
 	return []string{"-p", "tcp", "-j", chain}, []string{"-p", "udp", "-j", chain}, []string{"-p", "udp", "--dport", "53", "-j", chain}
 }
 
+// gatewayMatch matches what the machine routes for other machines, see Redirector: what arrives on an interface other than the loopback one, lo, where what the machine sends to itself arrives, to a unicast address that is none of the machine's. What other machines send to the machine itself, a broadcast or a multicast is left alone. It needs the addrtype match, as localMatch does. The IPv6 addresses of the machine are unicast addresses as well, hence the second match.
+var gatewayMatch = []string{"!", "-i", "lo", "-m", "addrtype", "--dst-type", "UNICAST", "-m", "addrtype", "!", "--dst-type", "LOCAL"}
+
+// gatewayJump returns the jump of the nat PREROUTING chain of jump, a rule of jumpRules: what the machine routes for other machines alone enters the chain of this package, see gatewayMatch.
+func gatewayJump(jump []string) []string {
+	return slices.Concat(jump[:2], gatewayMatch, jump[2:])
+}
+
+// gatewayJumps are the rules gatewayJump returns for jumps.
+func gatewayJumps(jumps [][]string) [][]string {
+	gateway := make([][]string, len(jumps))
+	for i, jump := range jumps {
+		gateway[i] = gatewayJump(jump)
+	}
+	return gateway
+}
+
 // jumpRules are the rules that send the traffic of the networks the rules redirect or reject into the chain of this package, the traffic of the other networks never enters it.
 func jumpRules(rules spec.Rules) [][]string {
 	var jumps [][]string
@@ -77,7 +94,7 @@ func jumpRules(rules spec.Rules) [][]string {
 // rejectMark is the bit of the mark of the connection tracking that the chain of this package sets on a flow the rules reject, for rejectRules to refuse it: the nat table cannot reject a packet, the filter table, which sees it after, can. The other bits of the mark are left alone.
 const rejectMark = "0x20000000/0x20000000"
 
-// rejectRules refuse in the filter OUTPUT chain what the chain of this package marked with rejectMark, the packet that opens a flow. A TCP connection is rejected as a port no socket listens on, with an ICMP port unreachable message: the client is refused at once, a reset is lost on the loopback interface. A datagram is dropped: an unconnected socket, which most of them are, ignores the message anyway. The packet is dropped before its flow is tracked, so the next packet of the flow goes through the nat table again. The messages of ICMP the rejection sends belong to the flow, they are not new.
+// rejectRules refuse in the filter OUTPUT chain, and in the FORWARD chain of a gateway, what the chain of this package marked with rejectMark, the packet that opens a flow. A TCP connection is rejected as a port no socket listens on, with an ICMP port unreachable message: the client is refused at once, a reset is lost on the loopback interface. A datagram is dropped: an unconnected socket, which most of them are, ignores the message anyway. The packet is dropped before its flow is tracked, so the next packet of the flow goes through the nat table again. The messages of ICMP the rejection sends belong to the flow, they are not new.
 var rejectRules = [][]string{
 	{"-p", "tcp", "-m", "conntrack", "--ctstate", "NEW", "-m", "connmark", "--mark", rejectMark, "-j", "REJECT"},
 	{"-p", "udp", "-m", "conntrack", "--ctstate", "NEW", "-m", "connmark", "--mark", rejectMark, "-j", "DROP"},
@@ -194,13 +211,15 @@ func rule(prefix []string, spec []string) []string {
 	return append(args, "-m", "comment", "--comment", ruleComment)
 }
 
-// batch is the input of iptables-restore that creates the chain of this package with rules in it, and hooks it into the nat OUTPUT chain with jumps; with reject, it adds rejectRules to the filter OUTPUT chain first, so that it is there before a flow is marked. Every rule carries the comment of this package, see rule.
-func batch(rules, jumps [][]string, reject bool) string {
+// batch is the input of iptables-restore that creates the chain of this package with rules in it, and hooks it into the nat OUTPUT chain with jumps, and into the nat PREROUTING chain as well with gateway, see gatewayJump; with reject, it adds rejectRules to the filter OUTPUT chain first, and to the FORWARD chain with gateway, so that they are there before a flow is marked. Every rule carries the comment of this package, see rule.
+func batch(rules, jumps [][]string, reject, gateway bool) string {
 	var b strings.Builder
 	if reject {
 		b.WriteString("*filter\n")
-		for _, args := range rejectRules {
-			b.WriteString(strings.Join(rule([]string{"-A", "OUTPUT"}, args), " ") + "\n")
+		for _, chain := range filterChains(gateway) {
+			for _, args := range rejectRules {
+				b.WriteString(strings.Join(rule([]string{"-A", chain}, args), " ") + "\n")
+			}
 		}
 		b.WriteString("COMMIT\n")
 	}
@@ -211,19 +230,32 @@ func batch(rules, jumps [][]string, reject bool) string {
 	for _, args := range jumps {
 		b.WriteString(strings.Join(rule([]string{"-A", "OUTPUT"}, args), " ") + "\n")
 	}
+	if gateway {
+		for _, args := range gatewayJumps(jumps) {
+			b.WriteString(strings.Join(rule([]string{"-A", "PREROUTING"}, args), " ") + "\n")
+		}
+	}
 	b.WriteString("COMMIT\n")
 	return b.String()
 }
 
-// Render returns what Redirect installs for the rules of family, the traffic of the proxy told apart by m: the input of iptables-restore, or of ip6tables-restore, as it installs it on a kernel that has every match the rules need and without ipset, which keeps the destinations and the sources of a rule in a set of its own where it is installed. Redirect removes the rules of an earlier run first.
-func Render(family spec.Family, m mark.Mark, rules spec.Rules) []spec.Part {
+// filterChains are the chains of the filter table rejectRules go in: OUTPUT, where the packets the machine sends pass, and FORWARD with gateway, where the packets it routes for other machines pass.
+func filterChains(gateway bool) []string {
+	if gateway {
+		return []string{"OUTPUT", "FORWARD"}
+	}
+	return []string{"OUTPUT"}
+}
+
+// Render returns what Redirect installs for the rules of family, the traffic of the proxy told apart by m, of a gateway with gateway: the input of iptables-restore, or of ip6tables-restore, as it installs it on a kernel that has every match the rules need and without ipset, which keeps the destinations and the sources of a rule in a set of its own where it is installed. Redirect removes the rules of an earlier run first.
+func Render(family spec.Family, m mark.Mark, gateway bool, rules spec.Rules) []spec.Part {
 	f := ipv4
 	if family == spec.IPv6 {
 		f = ipv6Family
 	}
 	return []spec.Part{{
 		Command: f.restoreCommand + " -w --noflush",
-		Text:    batch(chainRules(m, rules, ruleSets{}, true), jumpRules(rules), rejects(rules)),
+		Text:    batch(chainRules(m, rules, ruleSets{}, true), jumpRules(rules), rejects(rules), gateway),
 	}}
 }
 

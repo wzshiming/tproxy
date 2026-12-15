@@ -58,6 +58,12 @@ type Config struct {
 	// The sockets of the handler that reach the destinations have to be those of a bypass.Dialer and a bypass.ListenConfig of the same Mark, see package bypass. Another program that marks its traffic the same way, or binds its sockets to the same ports on macOS and Windows, is let out as well.
 	// Open refuses a Mark the platform cannot use, a value above 255 on macOS, or reserved ports that are no range of ports.
 	Mark bypass.Mark
+	// Gateway captures the traffic the machine routes for other machines as well as its own: that of the machines that use it as their gateway, or of the containers and virtual machines it hosts. The Rules decide it the same way, a rule of Sources matches the machines it comes from.
+	// What the other machines send to an address of the machine itself, a broadcast and a multicast are left alone: a rule of @local, or of the address of the machine, never matches their traffic.
+	// The machine has to route the traffic already, the system is left the way it is: forwarding has to be turned on, net.ipv4.ip_forward and net.ipv6.conf.all.forwarding on Linux, and the traffic the rules let through goes on its way as it would without them.
+	// The backend redirects that traffic to an address of the interface it arrives on: Listen has to be on every address, and is 0.0.0.0 with a port the system picks when it is empty, as are the UDP sockets of single ports. Each UDP socket answers from the address the datagrams of a flow were received at. A client of the network that sends to a listener or a socket of the Capture itself is refused.
+	// Only the backends of Linux, "iptables" and "nftables", can be a gateway: Open fails with an error that wraps errors.ErrUnsupported with another one.
+	Gateway bool
 }
 
 // DefaultConfig returns the Config of the default capture: the rules of DefaultRules, through DefaultBackend.
@@ -88,10 +94,10 @@ func Open(ctx context.Context, cfg Config) (*Capture, error) {
 
 // engine returns the Config of the engine that cfg is.
 func (cfg Config) engine() engine.Config {
-	return engine.Config{Backend: cfg.Backend, Listen: cfg.Listen, Rules: cfg.Rules, Sets: cfg.Sets, Mark: cfg.Mark}
+	return engine.Config{Backend: cfg.Backend, Listen: cfg.Listen, Rules: cfg.Rules, Sets: cfg.Sets, Mark: cfg.Mark, Gateway: cfg.Gateway}
 }
 
-// Update replaces the Rules and the Sets of the Config of c with those of cfg, while c is served or before. The Backend, the Listen and the Mark of cfg are those c was opened with: they cannot change, and the zero values are the defaults, as for Open.
+// Update replaces the Rules and the Sets of the Config of c with those of cfg, while c is served or before. The Backend, the Listen, the Mark and the Gateway of cfg are those c was opened with: they cannot change, and the zero values are the defaults, as for Open.
 //
 // The listener and the sockets the rules still need stay, and so do the flows they serve. Those the rules need and c has not are opened, and served at once when c is. The rules of the system are replaced in place, the traffic of the machine never goes without them. Then the listener and the sockets no rule needs any more are closed: the TCP connections the listener accepted go on, the UDP sessions of a socket end with it.
 // The traffic of an address family no rule captured before is captured from then on, and the traffic of a family no rule captures any more is let alone.

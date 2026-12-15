@@ -21,6 +21,9 @@ const (
 	natPriority = -100
 	// rejectChainName is the chain of the table that refuses what the rules reject, hooked into the filter output hook: a chain of the nat type cannot reject.
 	rejectChainName = "rejects"
+	// gatewayChainName is the chain of the table that is hooked into the nat prerouting hook of a gateway, at natPriority as well, and gatewayRejectChainName the one that refuses what the rules reject of its traffic, hooked into the filter forward hook.
+	gatewayChainName       = "prerouting"
+	gatewayRejectChainName = "forward_rejects"
 	// filterPriority is the priority of the reject chain, the one the filter OUTPUT chain of iptables has.
 	filterPriority = 0
 	// rejectMark is the bit of the mark of a connection the chain of the rules sets on the flows they reject, the one the iptables backend sets.
@@ -54,6 +57,12 @@ var (
 // localMatch matches what the machine sends to an address of its own. It is not built into every kernel.
 const localMatch = "fib daddr type local"
 
+// gatewayRules come first in the chain of a gateway: they let out what does not reach it as traffic the machine routes for other machines, the rules of the chain see that traffic alone. What arrives on the loopback interface, lo, is what the machine sends to itself, and what is not to a unicast address is to an address of the machine, a broadcast or a multicast. They need the fib expression, as localMatch does.
+var gatewayRules = []string{
+	`iifname "lo" return`,
+	"fib daddr type != unicast return",
+}
+
 // synMatch matches the packet that opens a TCP connection, the --syn of iptables.
 const synMatch = "tcp flags & (fin | syn | rst | ack) == syn"
 
@@ -62,21 +71,28 @@ func deleteTable(f *family) string {
 	return "table " + f.name + " " + tableName + "\ndelete table " + f.name + " " + tableName + "\n"
 }
 
-// replaceTable is the script of nft that replaces the table of the family with one of the rules, see chainRules.
-func replaceTable(f *family, m mark.Mark, rules spec.Rules, local bool) string {
+// replaceTable is the script of nft that replaces the table of the family with one of the rules, see chainRules, and with the chains of a gateway as well with gateway, see gatewayRules.
+func replaceTable(f *family, m mark.Mark, rules spec.Rules, local, gateway bool) string {
 	var b strings.Builder
 	b.WriteString(deleteTable(f))
-	fmt.Fprintf(&b, "table %s %s {\n\tchain %s {\n\t\ttype nat hook output priority %d; policy accept;\n", f.name, tableName, chainName, natPriority)
-	for _, rule := range chainRules(f, m, rules, local) {
-		b.WriteString("\t\t" + rule + "\n")
-	}
-	b.WriteString("\t}\n")
-	if rules.Rejects(spec.TCP) || rules.Rejects(spec.UDP) {
-		fmt.Fprintf(&b, "\tchain %s {\n\t\ttype filter hook output priority %d; policy accept;\n", rejectChainName, filterPriority)
-		for _, rule := range rejectRules {
+	fmt.Fprintf(&b, "table %s %s {\n", f.name, tableName)
+	chain := func(name, kind, hook string, priority int, rules []string) {
+		fmt.Fprintf(&b, "\tchain %s {\n\t\ttype %s hook %s priority %d; policy accept;\n", name, kind, hook, priority)
+		for _, rule := range rules {
 			b.WriteString("\t\t" + rule + "\n")
 		}
 		b.WriteString("\t}\n")
+	}
+	chain(chainName, "nat", "output", natPriority, chainRules(f, m, rules, local))
+	rejects := rules.Rejects(spec.TCP) || rules.Rejects(spec.UDP)
+	if rejects {
+		chain(rejectChainName, "filter", "output", filterPriority, rejectRules)
+	}
+	if gateway {
+		chain(gatewayChainName, "nat", "prerouting", natPriority, append(slices.Clone(gatewayRules), chainRules(f, m, rules, local)[1:]...))
+		if rejects {
+			chain(gatewayRejectChainName, "filter", "forward", filterPriority, rejectRules)
+		}
 	}
 	b.WriteString("}\n")
 	return b.String()
@@ -188,13 +204,13 @@ func prefixes(networks []netip.Prefix) []string {
 	return elements
 }
 
-// Render returns what Redirect installs for the rules of family, the traffic of the proxy told apart by m: the script of nft that replaces the table of the family, as it installs it on a kernel that has the fib expression.
-func Render(family spec.Family, m mark.Mark, rules spec.Rules) []spec.Part {
+// Render returns what Redirect installs for the rules of family, the traffic of the proxy told apart by m, of a gateway with gateway: the script of nft that replaces the table of the family, as it installs it on a kernel that has the fib expression.
+func Render(family spec.Family, m mark.Mark, gateway bool, rules spec.Rules) []spec.Part {
 	f := ipv4
 	if family == spec.IPv6 {
 		f = ipv6
 	}
-	return []spec.Part{{Command: command + " -f -", Text: replaceTable(f, m, rules, true)}}
+	return []spec.Part{{Command: command + " -f -", Text: replaceTable(f, m, rules, true, gateway)}}
 }
 
 // command is the command that installs the rules.

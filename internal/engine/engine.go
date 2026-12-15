@@ -33,6 +33,7 @@ type Config struct {
 	Rules   []rule.Rule
 	Sets    rule.Sets
 	Mark    mark.Mark
+	Gateway bool
 }
 
 // resolved returns cfg with the sets its rules name resolved, see rule.Resolve, and no Sets; it reports why cfg cannot be opened.
@@ -42,6 +43,14 @@ func (cfg Config) resolved() (Config, error) {
 	}
 	if err := cfg.Mark.Check(); err != nil {
 		return Config{}, fmt.Errorf("tproxy: %w", err)
+	}
+	if cfg.Gateway {
+		if err := redirect.CheckGateway(cfg.Backend); err != nil {
+			return Config{}, fmt.Errorf("tproxy: %w", err)
+		}
+		if host, _, err := net.SplitHostPort(cfg.listenAddr()); err == nil && !unspecified(host) {
+			return Config{}, fmt.Errorf("tproxy: a gateway listens on every address, the traffic it routes is redirected to an address of the interface it arrives on and would not reach %s", cfg.Listen)
+		}
 	}
 	rules, err := rule.Resolve(cfg.Rules, cfg.Sets)
 	if err != nil {
@@ -87,11 +96,32 @@ func (cfg Config) of(family redirect.Family) Config {
 	return cfg
 }
 
+// listenAddr is the address the listener and the socket of the UDP traffic to any port are opened on: Listen, ListenAddr when it is empty, and gatewayListenAddr for a gateway.
 func (cfg Config) listenAddr() string {
-	if cfg.Listen == "" {
-		return redirect.ListenAddr
+	switch {
+	case cfg.Listen != "":
+		return cfg.Listen
+	case cfg.Gateway:
+		return gatewayListenAddr
 	}
-	return cfg.Listen
+	return redirect.ListenAddr
+}
+
+// gatewayListenAddr is where the listener and the sockets of a gateway are opened, every address with a port the system picks: the backend redirects the traffic the machine routes for other machines to an address of the interface it arrives on, and its own traffic to the loopback address.
+const gatewayListenAddr = "0.0.0.0:0"
+
+// packetAddr returns the address the socket of the UDP traffic to a single port is opened on, with a port the system picks: that of ListenAddr, or every address for a gateway, see gatewayListenAddr.
+func (cfg Config) packetAddr() string {
+	if cfg.Gateway {
+		return gatewayListenAddr
+	}
+	return redirect.ListenAddr
+}
+
+// unspecified reports whether host, of an address to listen on, is every address.
+func unspecified(host string) bool {
+	ip := net.ParseIP(host)
+	return host == "" || ip != nil && ip.IsUnspecified()
 }
 
 // Capture is an open capture: until it is closed, the rules of the machine redirect its traffic to the listener and sockets of the Capture, those of the family of the traffic.
@@ -172,7 +202,7 @@ func Open(ctx context.Context, cfg Config) (*Capture, error) {
 
 // open is Open without the check of the privileges, which tests of fake rules do not need. It is the Update of a Capture that captures nothing yet: what it opens and installs is undone when it fails.
 func open(ctx context.Context, cfg Config) (*Capture, error) {
-	c := &Capture{Backend: redirect.Name(cfg.Backend), cfg: Config{Backend: cfg.Backend, Listen: cfg.Listen, Mark: cfg.Mark}}
+	c := &Capture{Backend: redirect.Name(cfg.Backend), cfg: Config{Backend: cfg.Backend, Listen: cfg.Listen, Mark: cfg.Mark, Gateway: cfg.Gateway}}
 	if err := c.Update(ctx, cfg); err != nil {
 		return nil, err
 	}
@@ -282,12 +312,15 @@ func openSockets(ctx context.Context, cfg Config, family redirect.Family, reuse 
 		}
 		if target != 0 {
 			// The datagrams to a single port get a socket of their own even with the rest of the UDP traffic, on a port the system picks: the destination of what it receives is known by that port where the backend cannot tell it. A rule of the DNS queries usually comes before the rules that let the local networks through, where the server of the machine, of the local network or of a VPN such as the 100.100.100.100 of Tailscale usually is.
-			addr := familyAddr(family, redirect.ListenAddr)
+			addr := familyAddr(family, cfg.packetAddr())
 			pc, err := lc.ListenPacket(ctx, "udp"+suffix, addr)
 			if err != nil {
 				return s, opened, fmt.Errorf("tproxy: listen for UDP to port %d on %s: %w", target, addr, err)
 			}
 			opened = append(opened, pc)
+			if pc, err = gatewayPacketConn(cfg, pc); err != nil {
+				return s, opened, err
+			}
 			s.packets = append(s.packets, packetSocket{pc: pc, target: target})
 			continue
 		}
@@ -296,12 +329,32 @@ func openSockets(ctx context.Context, cfg Config, family redirect.Family, reuse 
 			return s, opened, fmt.Errorf("tproxy: listen for UDP on %s: %w", listen, err)
 		}
 		opened = append(opened, pc)
-		s.packets = append(s.packets, packetSocket{pc: pc})
-		if err := redirect.CheckPacketAddr(family, pc.LocalAddr()); err != nil {
+		if cfg.Gateway {
+			if pc, err = gatewayPacketConn(cfg, pc); err != nil {
+				return s, opened, err
+			}
+		} else if err := redirect.CheckPacketAddr(family, pc.LocalAddr()); err != nil {
 			return s, opened, fmt.Errorf("tproxy: %w", err)
 		}
+		s.packets = append(s.packets, packetSocket{pc: pc})
 	}
 	return s, opened, nil
+}
+
+// gatewayPacketConn returns pc, a UDP socket of cfg, as a capture.LocalPacketConn for a gateway, and pc itself otherwise: the socket of a gateway is bound to every address, see gatewayListenAddr, and answers from the address the datagrams of a flow were received at, the loopback address for those of the machine and an address of an interface for those it routes.
+func gatewayPacketConn(cfg Config, pc net.PacketConn) (net.PacketConn, error) {
+	if !cfg.Gateway {
+		return pc, nil
+	}
+	udp, ok := pc.(*net.UDPConn)
+	if !ok {
+		return nil, fmt.Errorf("tproxy: the UDP socket on %s is a %T", pc.LocalAddr(), pc)
+	}
+	lpc, err := capture.NewLocalPacketConn(udp)
+	if err != nil {
+		return nil, fmt.Errorf("tproxy: %w", err)
+	}
+	return lpc, nil
 }
 
 // closeAll closes every socket of sockets.
@@ -321,7 +374,7 @@ func familyAddr(family redirect.Family, addr string) string {
 		// The IPv4 socket fails on it as well.
 		return addr
 	}
-	if ip := net.ParseIP(host); host == "" || ip != nil && ip.IsUnspecified() {
+	if unspecified(host) {
 		return net.JoinHostPort("::", port)
 	}
 	return net.JoinHostPort("::1", port)

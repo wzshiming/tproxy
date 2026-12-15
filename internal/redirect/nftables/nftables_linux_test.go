@@ -154,7 +154,7 @@ func TestNFTablesLifecycle(t *testing.T) {
 		t.Fatalf("Redirect: %v", err)
 	}
 	got := readTestLog(t, log)
-	want := "-f -\n" + replaceTable(ipv4, mark.Mark{}, testRules(1080, 1081, 1053), true)
+	want := "-f -\n" + replaceTable(ipv4, mark.Mark{}, testRules(1080, 1081, 1053), true, false)
 	if !strings.Contains(got, want) {
 		t.Fatalf("nft was not run with the table of the rules:\n%s\nwant\n%s", got, want)
 	}
@@ -213,7 +213,7 @@ func TestNFTablesWithoutFib(t *testing.T) {
 		t.Fatalf("Redirect: %v", err)
 	}
 	got := readTestLog(t, log)
-	if !strings.Contains(got, "applied\n") || !strings.Contains(got, replaceTable(ipv4, mark.Mark{}, testRules(1080, 0, 0), false)) {
+	if !strings.Contains(got, "applied\n") || !strings.Contains(got, replaceTable(ipv4, mark.Mark{}, testRules(1080, 0, 0), false, false)) {
 		t.Fatalf("the rules without the match of the machine were not installed:\n%s", got)
 	}
 }
@@ -359,8 +359,8 @@ func TestNFTablesScripts(t *testing.T) {
 		{ipv6, ipv6Rules},
 	} {
 		for _, script := range []string{
-			replaceTable(test.f, mark.Mark{}, test.rules, true),
-			replaceTable(test.f, mark.Mark{Value: 0xff00}, test.rules, false),
+			replaceTable(test.f, mark.Mark{}, test.rules, true, false),
+			replaceTable(test.f, mark.Mark{Value: 0xff00}, test.rules, false, false),
 			deleteTable(test.f),
 		} {
 			cmd := exec.Command(command, "-c", "-f", "-")
@@ -445,11 +445,41 @@ func TestReject(t *testing.T) {
 			t.Errorf("matchRules of %s = %q, want %q", rules[i], got, w)
 		}
 	}
-	table := replaceTable(ipv4, mark.Mark{}, rules, true)
+	table := replaceTable(ipv4, mark.Mark{}, rules, true, false)
 	if !strings.Contains(table, "chain rejects {\n\t\ttype filter hook output priority 0; policy accept;\n\t\tmeta l4proto tcp ct state new ct mark & 0x20000000 == 0x20000000 reject\n\t\tmeta l4proto udp ct state new ct mark & 0x20000000 == 0x20000000 drop\n\t}\n") {
 		t.Errorf("the table of rules that reject has no reject chain:\n%s", table)
 	}
-	if table := replaceTable(ipv4, mark.Mark{}, rules[2:], true); strings.Contains(table, "chain rejects") {
+	if table := replaceTable(ipv4, mark.Mark{}, rules[2:], true, false); strings.Contains(table, "chain rejects") {
 		t.Errorf("the table of rules that reject nothing has a reject chain:\n%s", table)
+	}
+}
+
+// TestGatewayTable checks the table of a gateway: a chain of the prerouting hook with the rules of the output hook, but the one that lets the traffic of the proxy out, after the rules that let out what is not routed for other machines, and a chain of the forward hook that rejects.
+func TestGatewayTable(t *testing.T) {
+	rules := spec.Rules{
+		{Network: spec.TCP, Ports: []spec.PortRange{{First: 25, Last: 25}}, Reject: true},
+		{Network: spec.TCP, To: 1080},
+	}
+	table := replaceTable(ipv4, mark.Mark{}, rules, true, true)
+	for _, want := range []string{
+		"\tchain prerouting {\n\t\ttype nat hook prerouting priority -100; policy accept;\n" +
+			"\t\tiifname \"lo\" return\n" +
+			"\t\tfib daddr type != unicast return\n" +
+			"\t\ttcp dport 25 " + synMatch + " " + markReject + "\n" +
+			"\t\tmeta l4proto tcp " + synMatch + " redirect to :1080\n" +
+			"\t}\n",
+		"\tchain forward_rejects {\n\t\ttype filter hook forward priority 0; policy accept;\n",
+		"\tchain rejects {\n",
+		"\tchain output {\n",
+	} {
+		if !strings.Contains(table, want) {
+			t.Errorf("the table of a gateway is missing\n%s\nin\n%s", want, table)
+		}
+	}
+	if table := replaceTable(ipv4, mark.Mark{}, rules[1:], true, true); strings.Contains(table, "forward_rejects") || !strings.Contains(table, "chain prerouting") {
+		t.Errorf("the table of a gateway whose rules reject nothing is\n%s", table)
+	}
+	if table := replaceTable(ipv4, mark.Mark{}, rules, true, false); strings.Contains(table, "prerouting") || strings.Contains(table, "forward") {
+		t.Errorf("the table of a machine that is no gateway hooks the traffic it routes:\n%s", table)
 	}
 }

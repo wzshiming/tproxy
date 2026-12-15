@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -91,6 +92,24 @@ func TestExplainRefuses(t *testing.T) {
 	} {
 		if e, err := Explain(cfg); err == nil {
 			t.Errorf("Explain(%+v) = %+v, want an error", cfg, e)
+		}
+	}
+}
+
+// TestExplainGateway checks that Explain shows what a gateway installs, the rules hooked where the traffic the machine routes passes as well, and refuses a gateway of a backend that cannot be one.
+func TestExplainGateway(t *testing.T) {
+	for backend, hook := range map[string]string{"iptables": "-A PREROUTING", "nftables": "hook prerouting"} {
+		e, err := Explain(Config{Backend: backend, Rules: parseTestRules(t, "tcp"), Gateway: true})
+		if err != nil {
+			t.Fatalf("Explain of a gateway of %s: %v", backend, err)
+		}
+		if len(e.Families) == 0 || len(e.Families[0].System) == 0 || !strings.Contains(e.Families[0].System[0].Text, hook) {
+			t.Errorf("Explain of a gateway of %s = %+v, want the rules hooked with %q", backend, e, hook)
+		}
+	}
+	for _, backend := range []string{"pf", "windivert"} {
+		if _, err := Explain(Config{Backend: backend, Rules: parseTestRules(t, "tcp"), Gateway: true}); !errors.Is(err, errors.ErrUnsupported) {
+			t.Errorf("Explain of a gateway of %s: %v, want an error that wraps errors.ErrUnsupported", backend, err)
 		}
 	}
 }

@@ -47,6 +47,7 @@ func TestConfigArgsSayTheConfigOfAnUpdate(t *testing.T) {
 		Rules:   testRules(t, "dns=udp->53", "tcp->@office", "pass->@empty"),
 		Sets:    rule.Sets{"office": {netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("fd00::/8")}, "empty": nil},
 		Mark:    bypass.Mark{Value: 0x99, Ports: netset.PortRange{First: 30000, Last: 30999}},
+		Gateway: true,
 	}
 	var buf bytes.Buffer
 	secret := newSecret()

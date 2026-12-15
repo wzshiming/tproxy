@@ -18,6 +18,8 @@ import (
 //
 // All the work happens in a table of its own, tproxy_nat of the family, with a chain hooked into the nat output hook, and one hooked into the filter output hook that rejects what the rules reject when they reject anything. The table is replaced as a whole in one transaction of nft, the traffic of the machine never meets half of the rules or none, and is deleted as a whole: no rule of the system is ever touched.
 //
+// A gateway has a chain hooked into the nat prerouting hook as well, for the traffic the machine routes for other machines, see gatewayRules: the redirect statement sends it to an address of the interface it arrives on, which the listener and the sockets of the proxy have to be bound to every address to see. What the rules reject of it is refused by a chain hooked into the filter forward hook.
+//
 // The nat hook only sees the packet that opens a flow, the rest of the flow follows what the connection tracking of the kernel remembers of it, as with the iptables backend: what the machine answers to a flow another machine opened never reaches the rules, and neither does a connection that is older than them.
 type Redirector struct {
 	*netfilter.Backend
@@ -25,13 +27,15 @@ type Redirector struct {
 	f *family
 	// mark is the mark of the traffic of the proxy, which the rules let out.
 	mark mark.Mark
+	// gateway redirects the traffic the machine routes for other machines as well.
+	gateway bool
 }
 
 // openKernel opens the connection tracking of the kernel, a test puts a kernel of its own behind it.
 var openKernel = netfilter.OpenKernel
 
-// New returns the redirector of the traffic of a family, it needs nft.
-func New(family spec.Family, m mark.Mark) (*Redirector, error) {
+// New returns the redirector of the traffic of a family, of a gateway with gateway, it needs nft.
+func New(family spec.Family, m mark.Mark, gateway bool) (*Redirector, error) {
 	f := ipv4
 	if family == spec.IPv6 {
 		f = ipv6
@@ -39,7 +43,9 @@ func New(family spec.Family, m mark.Mark) (*Redirector, error) {
 	if _, err := exec.LookPath(command); err != nil {
 		return nil, fmt.Errorf("%s is required to redirect the %s traffic: %w", command, family, err)
 	}
-	return newRedirector(f, m), nil
+	r := newRedirector(f, m)
+	r.gateway, r.Flows.Gateway = gateway, gateway
+	return r, nil
 }
 
 // newRedirector returns the redirector of the traffic of the family f.
@@ -57,11 +63,11 @@ func (r *Redirector) Redirect(rules spec.Rules) error {
 	})
 }
 
-// install replaces the table of the family with one of the rules, in a single transaction. The match of the addresses of the machine needs the fib expression, which is not built into every kernel: the table goes in again without it when it is refused.
+// install replaces the table of the family with one of the rules, in a single transaction. The match of the addresses of the machine needs the fib expression, which is not built into every kernel: the table goes in again without it when it is refused, but for the chain of a gateway, which cannot do without it.
 func (r *Redirector) install(rules spec.Rules) error {
 	var err error
 	for _, local := range []bool{true, false} {
-		if err = r.f.apply(replaceTable(r.f, r.mark, rules, local)); err == nil {
+		if err = r.f.apply(replaceTable(r.f, r.mark, rules, local, r.gateway)); err == nil {
 			return nil
 		}
 	}

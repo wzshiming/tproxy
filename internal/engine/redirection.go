@@ -15,7 +15,7 @@ var machine = &redirection{newRedirector: redirect.New}
 // redirection holds the rules that redirect the traffic of the machine: a machine has one set for each address family, so one Capture at a time holds them.
 type redirection struct {
 	// newRedirector is redirect.New, a test puts a fake in its place.
-	newRedirector func(backend string, family redirect.Family, m mark.Mark) (redirect.Redirector, error)
+	newRedirector func(backend string, family redirect.Family, m mark.Mark, gateway bool) (redirect.Redirector, error)
 
 	mut sync.Mutex
 	// rules are the rules installed for each family, nil while nothing of the family is redirected.
@@ -29,7 +29,7 @@ func (m *redirection) install(cfg Config, family redirect.Family, redirects redi
 	if m.rules[family] != nil {
 		return nil, errors.New("tproxy: the traffic of the machine is already redirected by another Capture")
 	}
-	rules, err := m.newRedirector(cfg.Backend, family, cfg.Mark)
+	rules, err := m.newRedirector(cfg.Backend, family, cfg.Mark, cfg.Gateway)
 	if err != nil {
 		return nil, fmt.Errorf("tproxy: %w", err)
 	}

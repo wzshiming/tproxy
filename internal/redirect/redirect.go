@@ -72,8 +72,8 @@ type flowSourcer interface {
 	FlowSource(network string, client, target netip.AddrPort) (netip.AddrPort, bool)
 }
 
-// Backend opens the Mechanism of one backend for the traffic of family, the traffic of the proxy is told apart by m. A backend that cannot redirect the family fails with an error that wraps errors.ErrUnsupported.
-type Backend func(family Family, m mark.Mark) (Mechanism, error)
+// Backend opens the Mechanism of one backend for the traffic of family, the traffic of the proxy is told apart by m; with gateway it redirects the traffic the machine routes for other machines as well, see CheckGateway. A backend that cannot redirect the family, or that cannot be a gateway, fails with an error that wraps errors.ErrUnsupported.
+type Backend func(family Family, m mark.Mark, gateway bool) (Mechanism, error)
 
 var (
 	backendsMut sync.RWMutex
@@ -115,13 +115,13 @@ func lookup(name string) (Backend, error) {
 	return backend, nil
 }
 
-// New returns the Redirector of the traffic of family of the backend registered under name, which lets the traffic marked with m out, the one of the platform when name is empty. It fails with an error that wraps errors.ErrUnsupported when the backend cannot redirect the family.
-func New(name string, family Family, m mark.Mark) (Redirector, error) {
+// New returns the Redirector of the traffic of family of the backend registered under name, which lets the traffic marked with m out, the one of the platform when name is empty; with gateway it redirects the traffic the machine routes for other machines as well. It fails with an error that wraps errors.ErrUnsupported when the backend cannot redirect the family.
+func New(name string, family Family, m mark.Mark, gateway bool) (Redirector, error) {
 	backend, err := lookup(name)
 	if err != nil {
 		return nil, err
 	}
-	r, err := backend(family, m)
+	r, err := backend(family, m, gateway)
 	if err != nil {
 		return nil, err
 	}
@@ -136,11 +136,11 @@ func Name(name string) string {
 	return name
 }
 
-// Clean removes the rules left over by an earlier run of the backend that did not shut down cleanly, those of both families, a family the backend cannot redirect has none. It is idempotent.
+// Clean removes the rules left over by an earlier run of the backend that did not shut down cleanly, those of both families, a family the backend cannot redirect has none, and those of a gateway as well. It is idempotent.
 func Clean(name string) error {
 	var errs []error
 	for _, family := range []Family{IPv4, IPv6} {
-		r, err := New(name, family, mark.Mark{})
+		r, err := New(name, family, mark.Mark{}, false)
 		if family == IPv6 && errors.Is(err, errors.ErrUnsupported) {
 			continue
 		}
@@ -150,6 +150,22 @@ func Clean(name string) error {
 		errs = append(errs, r.Close())
 	}
 	return errors.Join(errs...)
+}
+
+// gatewayBackends are the backends that can be a gateway, see CheckGateway.
+var gatewayBackends = []string{"iptables", "nftables"}
+
+// CheckGateway reports whether the backend name, of any platform, DefaultBackend when it is empty, can be a gateway: redirect the traffic the machine routes for other machines as well as its own. The error wraps errors.ErrUnsupported when it cannot.
+func CheckGateway(name string) error {
+	if name = Name(name); !slices.Contains(gatewayBackends, name) {
+		return errNoGateway(name)
+	}
+	return nil
+}
+
+// errNoGateway is why the backend name cannot be a gateway.
+func errNoGateway(name string) error {
+	return fmt.Errorf("the %s redirect backend cannot capture the traffic of a gateway, only %q can: %w", name, gatewayBackends, errors.ErrUnsupported)
 }
 
 // checked validates the arguments before they reach the platform, they end up in firewall rules so they are never taken on trust.

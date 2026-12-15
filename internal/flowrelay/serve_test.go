@@ -263,9 +263,10 @@ func TestRelayArgsSayTheConfigAndTheOptionsOfServe(t *testing.T) {
 			flows: "127.0.0.1:9",
 			cfg: tproxy.Config{
 				Backend: "nftables", Listen: "127.0.0.1:7000",
-				Rules: testRules(t, "udp->53", "pass->@reserved,@local,@no_proxy", "pass:udp->67..68,137..138,1900,5353", "web=tcp->192.0.2.0/24:443,192.0.2.0/24:8000..8999,[2001:db8::1]:443,[2001:db8::1]:8000..8999", "reject:quic", "pass:tls->example.com,*.example.com<-@lan", "tcp", "udp"),
-				Sets:  rule.Sets{"no_proxy": {netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("2001:db8::/32")}, "lan": {netip.MustParsePrefix("192.168.0.0/16")}, "empty": nil},
-				Mark:  bypass.Mark{Value: 0x99, Ports: netset.PortRange{First: 30000, Last: 30999}},
+				Rules:   testRules(t, "udp->53", "pass->@reserved,@local,@no_proxy", "pass:udp->67..68,137..138,1900,5353", "web=tcp->192.0.2.0/24:443,192.0.2.0/24:8000..8999,[2001:db8::1]:443,[2001:db8::1]:8000..8999", "reject:quic", "pass:tls->example.com,*.example.com<-@lan", "tcp", "udp"),
+				Sets:    rule.Sets{"no_proxy": {netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("2001:db8::/32")}, "lan": {netip.MustParsePrefix("192.168.0.0/16")}, "empty": nil},
+				Mark:    bypass.Mark{Value: 0x99, Ports: netset.PortRange{First: 30000, Last: 30999}},
+				Gateway: true,
 			},
 			serve:              tproxy.Options{AnswerTimeout: 40 * time.Second, MaxUDPSessions: -1, SessionQueueLen: 7, SniffTimeout: 250 * time.Millisecond},
 			dropUnsupportedUDP: true,

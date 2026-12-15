@@ -100,7 +100,8 @@ func parseFlags(args []string) settings {
 	cfg := &s.tproxy
 	rules := newRuleList(cfg.Rules)
 	flag.StringVar(&cfg.Backend, "backend", "", fmt.Sprintf("redirect backend that captures the traffic, one of %s (default %q)", strings.Join(tproxy.Backends(), ", "), tproxy.DefaultBackend))
-	flag.StringVar(&cfg.Listen, "listen", "", fmt.Sprintf("address the captured traffic is redirected to (default %s)", tproxy.ListenAddr))
+	flag.StringVar(&cfg.Listen, "listen", "", fmt.Sprintf("address the captured traffic is redirected to (default %s, every address with -gateway)", tproxy.ListenAddr))
+	flag.BoolVar(&cfg.Gateway, "gateway", false, "capture the traffic the machine routes for other machines as well, those that use it as their gateway and its containers, by the same rules; it has to forward their traffic already, and needs the iptables or the nftables backend of Linux")
 	flag.Var(rules, "rule", "a rule of what is captured, repeatable: [NAME=][capture:|pass:|reject:][tcp|udp|PROTOCOL|tcp:unknown|udp:unknown][->DESTINATIONS][<-SOURCES], NAME of a capture rule made of lower-case letters, digits, - and _ starting with a letter, none of the words of the rules, which tells a handler of the library the rule that captured a flow, both networks without one, "+
 		"PROTOCOL one of tls, http, http2, ssh, socks4 and socks5 over TCP, or quic over UDP, told by what the client sends first, or unknown for none of them, of both networks or of one, "+
 		"DESTINATIONS a comma-separated list of networks, domains, ports, or networks and domains with their port, the traffic to one of the networks or the domains and to one of the ports, every destination and every port without them: "+

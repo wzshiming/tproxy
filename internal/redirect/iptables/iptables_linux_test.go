@@ -186,10 +186,12 @@ func TestIPTablesLifecycleWithIPSet(t *testing.T) {
 		t.Errorf("the chain has %d exceptions, want 3:\n%s", got, iptables)
 	}
 	// The rules are evaluated in order: the traffic of the proxy is let through first, then the DNS queries are captured, whatever server they are sent to, and the exceptions of the addresses come before the rest.
+	// The removal of the jumps of a gateway, which comes first, matches the addresses of the machine as well.
+	const local = "-p tcp -m addrtype --dst-type LOCAL"
 	if !(strings.Index(iptables, "--mark 0x2e") < strings.Index(iptables, "--dport 53 -j REDIRECT") &&
 		strings.Index(iptables, "--dport 53 -j REDIRECT") < strings.Index(iptables, "--match-set") &&
-		strings.Index(iptables, "--match-set") < strings.Index(iptables, "--dst-type LOCAL") &&
-		strings.Index(iptables, "--dst-type LOCAL") < strings.Index(iptables, "--syn -j REDIRECT")) {
+		strings.Index(iptables, "--match-set") < strings.Index(iptables, local) &&
+		strings.Index(iptables, local) < strings.Index(iptables, "--syn -j REDIRECT")) {
 		t.Errorf("the rules are out of order:\n%s", iptables)
 	}
 
@@ -465,7 +467,7 @@ func TestIPTablesSources(t *testing.T) {
 
 // TestBatch checks the input of iptables-restore.
 func TestBatch(t *testing.T) {
-	got := batch([][]string{{"-d", "10.0.0.0/8", "-j", "RETURN"}}, [][]string{jumpTCP}, false)
+	got := batch([][]string{{"-d", "10.0.0.0/8", "-j", "RETURN"}}, [][]string{jumpTCP}, false, false)
 	want := "*nat\n" +
 		":TPROXY_OUTPUT - [0:0]\n" +
 		"-A TPROXY_OUTPUT -d 10.0.0.0/8 -j RETURN -m comment --comment tproxy\n" +
@@ -473,6 +475,56 @@ func TestBatch(t *testing.T) {
 		"COMMIT\n"
 	if got != want {
 		t.Fatalf("batch =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestBatchGateway checks the input of iptables-restore of a gateway: the chain is hooked into the nat PREROUTING chain as well, for the traffic the machine routes alone, and what the rules reject of it is refused in the filter FORWARD chain.
+func TestBatchGateway(t *testing.T) {
+	got := batch([][]string{{"-p", "tcp", "--syn", "-j", "REDIRECT", "--to-ports", "1080"}}, [][]string{jumpTCP, jumpUDP}, true, true)
+	want := "*filter\n" +
+		"-A OUTPUT -p tcp -m conntrack --ctstate NEW -m connmark --mark 0x20000000/0x20000000 -j REJECT -m comment --comment tproxy\n" +
+		"-A OUTPUT -p udp -m conntrack --ctstate NEW -m connmark --mark 0x20000000/0x20000000 -j DROP -m comment --comment tproxy\n" +
+		"-A FORWARD -p tcp -m conntrack --ctstate NEW -m connmark --mark 0x20000000/0x20000000 -j REJECT -m comment --comment tproxy\n" +
+		"-A FORWARD -p udp -m conntrack --ctstate NEW -m connmark --mark 0x20000000/0x20000000 -j DROP -m comment --comment tproxy\n" +
+		"COMMIT\n" +
+		"*nat\n" +
+		":TPROXY_OUTPUT - [0:0]\n" +
+		"-A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy\n" +
+		"-A OUTPUT -p tcp -j TPROXY_OUTPUT -m comment --comment tproxy\n" +
+		"-A OUTPUT -p udp -j TPROXY_OUTPUT -m comment --comment tproxy\n" +
+		"-A PREROUTING -p tcp ! -i lo -m addrtype --dst-type UNICAST -m addrtype ! --dst-type LOCAL -j TPROXY_OUTPUT -m comment --comment tproxy\n" +
+		"-A PREROUTING -p udp ! -i lo -m addrtype --dst-type UNICAST -m addrtype ! --dst-type LOCAL -j TPROXY_OUTPUT -m comment --comment tproxy\n" +
+		"COMMIT\n"
+	if got != want {
+		t.Fatalf("batch =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestIPTablesGatewayEach checks the rules of a gateway installed one after the other, where iptables-restore fails, and that every Close removes them, those of a gateway or not: the run that left them over may have been one.
+func TestIPTablesGatewayEach(t *testing.T) {
+	iptablesLog, _, _ := installFakeNetfilter(t)
+	t.Setenv("TPROXY_IPTABLES_RESTORE_BROKEN", "1")
+	rules := newRedirector(ipv4, false, mark.Mark{})
+	rules.gateway = true
+	if err := rules.Redirect(spec.Rules{{Network: spec.TCP, Reject: true, Ports: []spec.PortRange{{First: 25, Last: 25}}}, {Network: spec.TCP, To: 1080}}); err != nil {
+		t.Fatalf("Redirect: %v", err)
+	}
+	if err := newRedirector(ipv4, false, mark.Mark{}).Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	iptables := readTestLog(t, iptablesLog)
+	for _, want := range []string{
+		"-t filter -A FORWARD -p tcp -m conntrack --ctstate NEW -m connmark --mark 0x20000000/0x20000000 -j REJECT -m comment --comment tproxy",
+		"-t nat -A PREROUTING -p tcp ! -i lo -m addrtype --dst-type UNICAST -m addrtype ! --dst-type LOCAL -j TPROXY_OUTPUT -m comment --comment tproxy",
+		"-t nat -D PREROUTING -p tcp ! -i lo -m addrtype --dst-type UNICAST -m addrtype ! --dst-type LOCAL -j TPROXY_OUTPUT -m comment --comment tproxy",
+		"-t filter -D FORWARD -p tcp -m conntrack --ctstate NEW -m connmark --mark 0x20000000/0x20000000 -j REJECT -m comment --comment tproxy",
+	} {
+		if !strings.Contains(iptables, want) {
+			t.Errorf("iptables log is missing %q:\n%s", want, iptables)
+		}
+	}
+	if strings.Contains(iptables, "-A PREROUTING -p udp") {
+		t.Errorf("the UDP traffic the rules leave alone is hooked into the PREROUTING chain:\n%s", iptables)
 	}
 }
 
@@ -972,10 +1024,10 @@ func TestNewIPv6WithoutIP6Tables(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", dir)
-	if _, err := New(spec.IPv4, mark.Mark{}); err != nil {
+	if _, err := New(spec.IPv4, mark.Mark{}, false); err != nil {
 		t.Fatalf("New(IPv4) = %v", err)
 	}
-	if _, err := New(spec.IPv6, mark.Mark{}); !errors.Is(err, errors.ErrUnsupported) {
+	if _, err := New(spec.IPv6, mark.Mark{}, false); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("New(IPv6) = %v, want an error that wraps errors.ErrUnsupported", err)
 	}
 }

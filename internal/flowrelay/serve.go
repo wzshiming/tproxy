@@ -217,7 +217,7 @@ func (c *Capture) Close() error {
 }
 
 // Update replaces the rules and the sets of the capture with those of cfg, by tproxy.Capture.Update in the helper: the flows the rules still capture go on, and nothing changes when it fails, see there.
-// The Backend, the Listen and the Mark of cfg are those of Start, they cannot change. Under Options.DropUnsupportedUDP the rules leave out what the capture cannot open, as Start did.
+// The Backend, the Listen, the Mark and the Gateway of cfg are those of Start, they cannot change. Under Options.DropUnsupportedUDP the rules leave out what the capture cannot open, as Start did.
 // It fails once the capture stopped.
 func (c *Capture) Update(ctx context.Context, cfg tproxy.Config) error {
 	select {
@@ -416,6 +416,9 @@ func configArgs(cfg tproxy.Config) []string {
 	if cfg.Mark.Value != 0 {
 		args = append(args, "-mark="+strconv.FormatUint(uint64(cfg.Mark.Value), 10))
 	}
+	if cfg.Gateway {
+		args = append(args, "-gateway")
+	}
 	if ports := cfg.Mark.Ports; ports.First != 0 || ports.Last != 0 {
 		args = append(args, fmt.Sprintf("-reserved-ports=%d..%d", ports.First, ports.Last))
 	}
@@ -468,6 +471,7 @@ func parseConfigArgs(args []string) (cfg tproxy.Config, err error) {
 func configFlags(fs *flag.FlagSet, cfg *tproxy.Config) {
 	fs.StringVar(&cfg.Backend, "backend", "", "")
 	fs.StringVar(&cfg.Listen, "listen", "", "")
+	fs.BoolVar(&cfg.Gateway, "gateway", false, "")
 	fs.Func("rule", "", func(text string) error {
 		r, err := rule.Parse(text)
 		if err != nil {

@@ -109,7 +109,7 @@ type fakeMachine struct {
 func newFakeMachine() *fakeMachine {
 	f := &fakeMachine{}
 	f.redirection = &redirection{
-		newRedirector: func(backend string, family redirect.Family, m mark.Mark) (redirect.Redirector, error) {
+		newRedirector: func(backend string, family redirect.Family, m mark.Mark, gateway bool) (redirect.Redirector, error) {
 			f.createdMut.Lock()
 			defer f.createdMut.Unlock()
 			if family == redirect.IPv6 {

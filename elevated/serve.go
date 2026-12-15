@@ -78,7 +78,7 @@ type Capture struct {
 }
 
 // Update replaces the Rules and the Sets of the capture with those of cfg, by tproxy.Capture.Update in the helper, over the connection the sockets of Escape take:
-// the flows the rules still capture go on, and nothing changes when it fails, see there. The Backend, the Listen and the Mark of cfg are those Start was given, they cannot change.
+// the flows the rules still capture go on, and nothing changes when it fails, see there. The Backend, the Listen, the Mark and the Gateway of cfg are those Start was given, they cannot change.
 // Under Options.DropUnsupportedUDP the rules leave out the UDP the capture cannot open, as Start does. It fails once the capture stopped.
 func (c *Capture) Update(ctx context.Context, cfg tproxy.Config) error {
 	return c.c.Update(ctx, cfg)

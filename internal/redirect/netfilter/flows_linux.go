@@ -19,6 +19,10 @@ type Flows struct {
 	relayHost netip.Addr
 	// open opens the connection tracking of the kernel.
 	open func() (Kernel, error)
+	// Gateway is set when the rules redirect the traffic the machine routes for other machines as well, to an address of the interface it arrives on: the flows of every address of the machine are those of the relays then, see Forget. It is set before the first rules are installed.
+	Gateway bool
+	// localAddrs returns the addresses of the machine, see Gateway, a test puts a fake in its place.
+	localAddrs func() []netip.Addr
 
 	mut sync.Mutex
 	// kernel answers PacketFlow, it is opened with the first rules that redirect datagrams.
@@ -143,9 +147,13 @@ func (f *Flows) Forget(keep ...int) {
 	if f.relayHost.Is4() {
 		af = syscall.AF_INET
 	}
+	relayHosts := []netip.Addr{f.relayHost}
+	if f.Gateway {
+		relayHosts = append(relayHosts, f.local()...)
+	}
 	var redirected []Tuple
 	_ = kernel.Flows(af, func(orig, reply Tuple) {
-		if reply.Proto != syscall.IPPROTO_UDP || reply.Src.Addr() != f.relayHost || !slices.Contains(gone, reply.Src.Port()) {
+		if reply.Proto != syscall.IPPROTO_UDP || !slices.Contains(relayHosts, reply.Src.Addr()) || !slices.Contains(gone, reply.Src.Port()) {
 			return
 		}
 		// What was sent to the port itself was not redirected there.
@@ -157,6 +165,26 @@ func (f *Flows) Forget(keep ...int) {
 	for _, reply := range redirected {
 		_ = kernel.Forget(reply)
 	}
+}
+
+// local returns the addresses of the machine, see localAddrs.
+func (f *Flows) local() []netip.Addr {
+	if f.localAddrs != nil {
+		return f.localAddrs()
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	var local []netip.Addr
+	for _, addr := range addrs {
+		if p, ok := addr.(*net.IPNet); ok {
+			if a, ok := netip.AddrFromSlice(p.IP); ok {
+				local = append(local, a.Unmap())
+			}
+		}
+	}
+	return local
 }
 
 // Close stops answering PacketFlow.

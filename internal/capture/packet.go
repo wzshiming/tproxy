@@ -74,10 +74,12 @@ func (p *Packet) Serve(ctx context.Context, pc net.PacketConn) error {
 	defer g.Wait()
 	defer p.sessions.Stop()
 
-	local, ok := pc.LocalAddr().(*net.UDPAddr)
+	bound, ok := pc.LocalAddr().(*net.UDPAddr)
 	if !ok {
 		return fmt.Errorf("the socket of the relay is bound to the %T %s, want a UDP address", pc.LocalAddr(), pc.LocalAddr())
 	}
+	// A socket bound to every address tells the address each datagram was received at, see LocalPacketConn.
+	lpc, perDatagram := pc.(LocalPacketConn)
 	p.sessions.Max = p.MaxSessions
 	if p.sessions.Max == 0 {
 		p.sessions.Max = defaultMaxSessions
@@ -89,7 +91,21 @@ func (p *Packet) Serve(ctx context.Context, pc net.PacketConn) error {
 	buf := make([]byte, maxPacketSize)
 	var delay time.Duration
 	for {
-		n, from, err := pc.ReadFrom(buf)
+		var (
+			n     int
+			from  net.Addr
+			local = bound
+			err   error
+		)
+		if perDatagram {
+			var remote *net.UDPAddr
+			n, remote, local, err = lpc.ReadFromLocal(buf)
+			if remote != nil {
+				from = remote
+			}
+		} else {
+			n, from, err = pc.ReadFrom(buf)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -114,6 +130,15 @@ func (p *Packet) Serve(ctx context.Context, pc net.PacketConn) error {
 	}
 }
 
+// LocalPacketConn is a socket of the relay that is bound to every address of its family, and tells the address of the machine each datagram was received at: the packet filter of a gateway redirects the datagrams the machine routes to an address of the interface they arrive on, not to the loopback address. What the relay answers has to leave from the address the datagrams of its flow were received at, the packet filter takes nothing else for an answer.
+type LocalPacketConn interface {
+	net.PacketConn
+	// ReadFromLocal reads a datagram as ReadFrom does, and returns the address it was received from and the address of the machine it was received at, with the port of the socket.
+	ReadFromLocal(b []byte) (n int, remote, local *net.UDPAddr, err error)
+	// WriteFromLocal sends b to remote from local, an address ReadFromLocal returned.
+	WriteFromLocal(b []byte, local, remote *net.UDPAddr) (int, error)
+}
+
 // receive queues a datagram on the session of its client, first starting the session and its flow if none is live.
 func (p *Packet) receive(ctx context.Context, g *sync.WaitGroup, pc net.PacketConn, local, remote *net.UDPAddr, payload []byte) {
 	client, dst, known, err := p.flow(local, remote)
@@ -124,7 +149,7 @@ func (p *Packet) receive(ctx context.Context, g *sync.WaitGroup, pc net.PacketCo
 
 	s, ts, _, ok := p.sessions.Session(client, func(s *capture.Session) *targets {
 		ts := &targets{client: client, known: map[netip.AddrPort]*target{}}
-		reply := udpReply{session: s, targets: ts, p: p, pc: pc, local: local}
+		reply := udpReply{session: s, targets: ts, p: p, pc: pc}
 		conn := &capture.PacketConn{Session: s, Client: client, Target: dst, WriteFrom: reply.writeFrom}
 		f := capture.NewFlow("udp", dst, client, func() (net.Conn, error) { return conn, nil }, capture.Refuse{Reject: func() { s.Close() }})
 		g.Go(func() { capture.Serve(ctx, p.Handler, f, 0, flowlog.OrDefault(p.Logger)) })
@@ -133,7 +158,7 @@ func (p *Packet) receive(ctx context.Context, g *sync.WaitGroup, pc net.PacketCo
 	if !ok {
 		return
 	}
-	ts.record(dst, remote, known)
+	ts.record(dst, local, remote, known)
 	// The handler of an evicted session finds its conn closed and returns, which ends the flow.
 	s.Deliver(capture.Datagram{Payload: append([]byte(nil), payload...), Target: dst})
 }
@@ -214,7 +239,9 @@ func (p *Packet) answerable(local *net.UDPAddr, ts *targets, dst netip.AddrPort,
 type target struct {
 	// remote is the address the relay receives the datagrams of the flow from, what is sent there reaches the client as an answer of the destination. It is not the same for every destination of a client.
 	remote *net.UDPAddr
-	seen   time.Time
+	// local is the address of the socket of the relay the datagrams of the flow were received at, what is sent to remote leaves from there.
+	local *net.UDPAddr
+	seen  time.Time
 	// known is false for a destination of FallbackPort, which the packet filter cannot be asked about.
 	known bool
 }
@@ -227,8 +254,8 @@ type targets struct {
 	known map[netip.AddrPort]*target
 }
 
-// record notes that the client sent to dst a datagram the relay received from remote: the answers of dst go there.
-func (s *targets) record(dst netip.AddrPort, remote *net.UDPAddr, known bool) {
+// record notes that the client sent to dst a datagram the relay received from remote at local: the answers of dst go there, from local.
+func (s *targets) record(dst netip.AddrPort, local, remote *net.UDPAddr, known bool) {
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -240,9 +267,22 @@ func (s *targets) record(dst netip.AddrPort, remote *net.UDPAddr, known bool) {
 	}
 	t.seen, t.known = now, known
 	// The packet filter may know the flow by another address than before, when it forgot the flow in between.
-	if t.remote == nil || t.remote.Port != remote.Port || !t.remote.IP.Equal(remote.IP) {
-		t.remote = &net.UDPAddr{IP: append(net.IP(nil), remote.IP...), Port: remote.Port, Zone: remote.Zone}
+	if !sameUDPAddr(t.remote, remote) {
+		t.remote = copyUDPAddr(remote)
 	}
+	if !sameUDPAddr(t.local, local) {
+		t.local = copyUDPAddr(local)
+	}
+}
+
+// sameUDPAddr reports whether a, which may be nil, is the address b.
+func sameUDPAddr(a, b *net.UDPAddr) bool {
+	return a != nil && a.Port == b.Port && a.IP.Equal(b.IP) && a.Zone == b.Zone
+}
+
+// copyUDPAddr returns a copy of addr, which the buffers of the caller do not share.
+func copyUDPAddr(addr *net.UDPAddr) *net.UDPAddr {
+	return &net.UDPAddr{IP: append(net.IP(nil), addr.IP...), Port: addr.Port, Zone: addr.Zone}
 }
 
 // makeRoom drops the destination that was quiet for the longest time when the session cannot remember another one. The caller holds mu.
@@ -291,9 +331,8 @@ func (s *targets) forget(dst netip.AddrPort) {
 type udpReply struct {
 	session *capture.Session
 	*targets
-	p     *Packet
-	pc    net.PacketConn
-	local *net.UDPAddr
+	p  *Packet
+	pc net.PacketConn
 }
 
 // writeFrom sends b to the client as a datagram from src, a destination the client sent to.
@@ -303,11 +342,17 @@ func (c udpReply) writeFrom(b []byte, src netip.AddrPort) (int, error) {
 		// The client never sent there, it is not waiting for anything from this address and nothing could carry it back.
 		return 0, fmt.Errorf("capture: write udp from %v: the client %v never sent there", src, c.client)
 	}
-	if t.known && !c.p.answerable(c.local, c.targets, src, t.remote, quiet) {
+	if t.known && !c.p.answerable(t.local, c.targets, src, t.remote, quiet) {
 		c.forget(src)
 		return 0, fmt.Errorf("capture: write udp from %v: the packet filter forgot the flow of %v", src, c.client)
 	}
-	n, err := c.pc.WriteTo(b, t.remote)
+	var n int
+	var err error
+	if lpc, ok := c.pc.(LocalPacketConn); ok {
+		n, err = lpc.WriteFromLocal(b, t.local, t.remote)
+	} else {
+		n, err = c.pc.WriteTo(b, t.remote)
+	}
 	if err != nil {
 		return n, err
 	}

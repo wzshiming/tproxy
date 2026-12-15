@@ -17,6 +17,8 @@ import (
 //
 // All the work happens in a chain of its own that is hooked into the nat OUTPUT chain, and every rule carries a comment so the rules of this package can be told apart from the rules of the system.
 //
+// A gateway hooks the chain into the nat PREROUTING chain as well, for the traffic the machine routes for other machines, see gatewayMatch: the REDIRECT target sends it to an address of the interface it arrives on, which the listener and the sockets of the proxy have to be bound to every address to see. What the rules reject of it is refused in the filter FORWARD chain.
+//
 // The nat table only sees the packet that opens a flow, the rest of the flow follows what the connection tracking of the kernel remembers of it. What the machine answers to a flow another machine opened never reaches the rules and stays the way it is, and so does a connection that is older than the rules. A UDP flow that is older is left alone when the kernel was tracking it by then, which a machine with a firewall does, and is redirected from its next datagram on otherwise: nothing tells the first datagram of a flow from the others.
 type Redirector struct {
 	*netfilter.Backend
@@ -26,6 +28,8 @@ type Redirector struct {
 	f *family
 	// mark is the mark of the traffic of the proxy, which the rules let out.
 	mark mark.Mark
+	// gateway redirects the traffic the machine routes for other machines as well.
+	gateway bool
 }
 
 // legacyChainName is the chain of the versions before chainName, see Redirector.cleanup.
@@ -41,8 +45,8 @@ func newRedirector(f *family, ipset bool, m mark.Mark) *Redirector {
 	})}
 }
 
-// New returns the redirector of the traffic of a family, it needs iptables for the IPv4 traffic and ip6tables for the IPv6 traffic, and uses ipset when installed. Without ip6tables the error wraps errors.ErrUnsupported.
-func New(family spec.Family, m mark.Mark) (*Redirector, error) {
+// New returns the redirector of the traffic of a family, of a gateway with gateway, it needs iptables for the IPv4 traffic and ip6tables for the IPv6 traffic, and uses ipset when installed. Without ip6tables the error wraps errors.ErrUnsupported.
+func New(family spec.Family, m mark.Mark, gateway bool) (*Redirector, error) {
 	f := ipv4
 	if family == spec.IPv6 {
 		f = ipv6Family
@@ -54,7 +58,9 @@ func New(family spec.Family, m mark.Mark) (*Redirector, error) {
 		return nil, fmt.Errorf("%s is required to redirect the %s traffic: %w", f.command, family, err)
 	}
 	_, err := exec.LookPath("ipset")
-	return newRedirector(f, err == nil, m), nil
+	r := newRedirector(f, err == nil, m)
+	r.gateway, r.Flows.Gateway = gateway, gateway
+	return r, nil
 }
 
 // Redirect installs the rules that send the traffic of the machine to the proxy, in place of those that are there.
@@ -90,7 +96,7 @@ func (r *Redirector) installAtOnce(rules spec.Rules) bool {
 	}
 	for _, local := range []bool{true, false} {
 		for _, sets := range attempts {
-			if f.restore(batch(chainRules(r.mark, rules, sets, local), jumpRules(rules), rejects(rules))) == nil {
+			if f.restore(batch(chainRules(r.mark, rules, sets, local), jumpRules(rules), rejects(rules), r.gateway)) == nil {
 				if r.ipset && sets.dst == nil {
 					destroyIPSets(f)
 				}
@@ -108,9 +114,11 @@ func (r *Redirector) installAtOnce(rules spec.Rules) bool {
 func (r *Redirector) installEach(rules spec.Rules) error {
 	f := r.f
 	if rejects(rules) {
-		for _, args := range rejectRules {
-			if err := f.run(rule([]string{"-t", "filter", "-A", "OUTPUT"}, args)...); err != nil {
-				return err
+		for _, chain := range filterChains(r.gateway) {
+			for _, args := range rejectRules {
+				if err := f.run(rule([]string{"-t", "filter", "-A", chain}, args)...); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -139,6 +147,13 @@ func (r *Redirector) installEach(rules spec.Rules) error {
 	for _, args := range jumpRules(rules) {
 		if err := f.run(rule([]string{"-t", "nat", "-A", "OUTPUT"}, args)...); err != nil {
 			return err
+		}
+	}
+	if r.gateway {
+		for _, args := range gatewayJumps(jumpRules(rules)) {
+			if err := f.run(rule([]string{"-t", "nat", "-A", "PREROUTING"}, args)...); err != nil {
+				return fmt.Errorf("a gateway needs the addrtype match of the kernel: %w", err)
+			}
 		}
 	}
 	return nil
@@ -197,10 +212,10 @@ func (r *Redirector) cleanup() error {
 		r.Flows.Stale(packetPorts(listed)...)
 	}
 
-	// A jump carries the comment of this package, one to the chain of a version before is removed whoever owns the chain.
-	jumps := allJumps(chainName, legacyChainName)
+	// A jump carries the comment of this package, one to the chain of a version before is removed whoever owns the chain. Those of a gateway are removed whether this one is a gateway or not: the run that left them over may have been one.
+	jumps := installedJumps()
 	for _, jump := range jumps {
-		args := rule([]string{"-t", "nat", "-D", "OUTPUT"}, jump)
+		args := rule([]string{"-t", "nat", "-D", jump.chain}, jump.args)
 		// The same rule may have been installed more than once by an earlier run that did not shut down cleanly.
 		for range 16 {
 			if err := f.run(args...); err != nil {
@@ -212,10 +227,12 @@ func (r *Redirector) cleanup() error {
 		_ = f.run("-t", "nat", "-F", chain)
 		_ = f.run("-t", "nat", "-X", chain)
 	}
-	for _, args := range rejectRules {
-		for range 16 {
-			if err := f.run(rule([]string{"-t", "filter", "-D", "OUTPUT"}, args)...); err != nil {
-				break
+	for _, chain := range filterChains(true) {
+		for _, args := range rejectRules {
+			for range 16 {
+				if err := f.run(rule([]string{"-t", "filter", "-D", chain}, args)...); err != nil {
+					break
+				}
 			}
 		}
 	}
@@ -225,13 +242,15 @@ func (r *Redirector) cleanup() error {
 
 	// A rule that could not be removed keeps sending the traffic of the machine to a proxy that is gone, the caller has to know.
 	for _, jump := range jumps {
-		if f.run(rule([]string{"-t", "nat", "-C", "OUTPUT"}, jump)...) == nil {
-			return fmt.Errorf("failed to remove the jump to the %s chain from the nat OUTPUT chain of %s", jump[len(jump)-1], f.command)
+		if f.run(rule([]string{"-t", "nat", "-C", jump.chain}, jump.args)...) == nil {
+			return fmt.Errorf("failed to remove the jump to the %s chain from the nat %s chain of %s", jump.args[len(jump.args)-1], jump.chain, f.command)
 		}
 	}
-	for _, args := range rejectRules {
-		if f.run(rule([]string{"-t", "filter", "-C", "OUTPUT"}, args)...) == nil {
-			return fmt.Errorf("failed to remove a rule that refuses the flows the rules reject from the filter OUTPUT chain of %s", f.command)
+	for _, chain := range filterChains(true) {
+		for _, args := range rejectRules {
+			if f.run(rule([]string{"-t", "filter", "-C", chain}, args)...) == nil {
+				return fmt.Errorf("failed to remove a rule that refuses the flows the rules reject from the filter %s chain of %s", chain, f.command)
+			}
 		}
 	}
 	for _, chain := range chains {
@@ -240,6 +259,24 @@ func (r *Redirector) cleanup() error {
 		}
 	}
 	return nil
+}
+
+// jump is a rule of a chain of the nat table that jumps to the chain of this package, or to that of a version before.
+type jump struct {
+	chain string
+	args  []string
+}
+
+// installedJumps returns every jump that a run of this package or of a version before may have installed: those of the nat OUTPUT chain, see allJumps, and those of the nat PREROUTING chain of a gateway, see gatewayJump.
+func installedJumps() []jump {
+	var jumps []jump
+	for _, args := range allJumps(chainName, legacyChainName) {
+		jumps = append(jumps, jump{chain: "OUTPUT", args: args})
+	}
+	for _, args := range gatewayJumps([][]string{jumpTCP, jumpUDP}) {
+		jumps = append(jumps, jump{chain: "PREROUTING", args: args})
+	}
+	return jumps
 }
 
 // allJumps returns every rule that jumps to one of chains, see jumpsTo.

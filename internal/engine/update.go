@@ -12,7 +12,7 @@ import (
 	"github.com/wzshiming/tproxy/internal/redirect"
 )
 
-// Update replaces the rules of c with the Rules of cfg and the Sets they name, while c is served or before. The Backend, the Listen and the Mark of cfg are those c was opened with, they cannot change.
+// Update replaces the rules of c with the Rules of cfg and the Sets they name, while c is served or before. The Backend, the Listen, the Mark and the Gateway of cfg are those c was opened with, they cannot change.
 //
 // The listener and the sockets the rules still need stay, and so do the flows they serve; those the rules need and c has not are opened, and served at once when c is. The rules of the backend are replaced in place, the traffic of the machine never goes without them, see redirect.Redirector. Then the listener and the sockets no rule needs any more are closed: the TCP connections the listener accepted go on, the UDP sessions of a socket end with it.
 // The traffic of a family that no rule captured before is redirected from then on, and the traffic of a family no rule captures any more is let alone.
@@ -29,8 +29,8 @@ func (c *Capture) Update(ctx context.Context, cfg Config) error {
 	if c.closed {
 		return fmt.Errorf("tproxy: the Capture is closed: %w", net.ErrClosed)
 	}
-	if redirect.Name(cfg.Backend) != redirect.Name(c.cfg.Backend) || cfg.Listen != c.cfg.Listen || cfg.Mark.OrDefault() != c.cfg.Mark.OrDefault() {
-		return errors.New("tproxy: Update cannot change the Backend, the Listen or the Mark of a Capture")
+	if redirect.Name(cfg.Backend) != redirect.Name(c.cfg.Backend) || cfg.Listen != c.cfg.Listen || cfg.Mark.OrDefault() != c.cfg.Mark.OrDefault() || cfg.Gateway != c.cfg.Gateway {
+		return errors.New("tproxy: Update cannot change the Backend, the Listen, the Mark or the Gateway of a Capture")
 	}
 
 	var changes []*familyChange

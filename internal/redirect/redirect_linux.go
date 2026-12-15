@@ -10,11 +10,11 @@ import (
 const DefaultBackend = "iptables"
 
 func init() {
-	Register(DefaultBackend, func(family Family, m mark.Mark) (Mechanism, error) {
-		return iptables.New(family, m)
+	Register(DefaultBackend, func(family Family, m mark.Mark, gateway bool) (Mechanism, error) {
+		return iptables.New(family, m, gateway)
 	})
 	// The rules are managed with nft(8), in a table of their own.
-	Register("nftables", func(family Family, m mark.Mark) (Mechanism, error) {
-		return nftables.New(family, m)
+	Register("nftables", func(family Family, m mark.Mark, gateway bool) (Mechanism, error) {
+		return nftables.New(family, m, gateway)
 	})
 }

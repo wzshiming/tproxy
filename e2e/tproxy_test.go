@@ -1170,7 +1170,7 @@ func TestE2EClean(t *testing.T) {
 
 	// The rules of both families are left behind, those of the IPv6 traffic where the backend can install them.
 	for _, family := range []redirect.Family{redirect.IPv4, redirect.IPv6} {
-		r, err := redirect.New(testBackend, family, mark.Mark{})
+		r, err := redirect.New(testBackend, family, mark.Mark{}, false)
 		if family == redirect.IPv6 && errors.Is(err, errors.ErrUnsupported) {
 			continue
 		}

@@ -282,6 +282,18 @@ func twoMachines(t *testing.T) (side func(ns, role string) *exec.Cmd) {
 // runSides starts the side that serves, runs the other one once the first says it is ready, and lets the first one finish after that. Both have to pass.
 func runSides(t *testing.T, serving, driving *exec.Cmd) {
 	t.Helper()
+	finish := startSide(t, serving)
+	out, err := driving.CombinedOutput()
+	t.Logf("the other side:\n%s", out)
+	if err != nil {
+		t.Errorf("the other side failed: %v", err)
+	}
+	finish()
+}
+
+// startSide starts a side that serves and returns once it says it is ready, with what lets it finish, which fails the test when the side fails.
+func startSide(t *testing.T, serving *exec.Cmd) (finish func()) {
+	t.Helper()
 
 	// The side that serves runs until its input is closed.
 	stdin, err := serving.StdinPipe()
@@ -316,7 +328,7 @@ func runSides(t *testing.T, serving, driving *exec.Cmd) {
 			}
 		}
 	}()
-	finish := func() {
+	finish = func() {
 		stdin.Close()
 		select {
 		case <-exited:
@@ -340,13 +352,7 @@ func runSides(t *testing.T, serving, driving *exec.Cmd) {
 		finish()
 		t.Fatal("the side that serves was not ready in time")
 	}
-
-	out, err := driving.CombinedOutput()
-	t.Logf("the other side:\n%s", out)
-	if err != nil {
-		t.Errorf("the other side failed: %v", err)
-	}
-	finish()
+	return finish
 }
 
 // serveUntilDone tells the test that the other side can start, and returns when the other side is done.

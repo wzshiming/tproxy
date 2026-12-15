@@ -99,7 +99,7 @@ func Explain(cfg Config) (Explanation, error) {
 			fe.Sockets = append(fe.Sockets, Socket{Network: string(rule.UDP), Target: target, Port: udp[target]})
 		}
 		installed, from := kernelRulesOrigins(fc, tcp, func(target uint16) int { return udp[target] })
-		fe.System, err = redirect.Render(cfg.Backend, family, cfg.Mark, installed)
+		fe.System, err = redirect.Render(cfg.Backend, family, cfg.Mark, cfg.Gateway, installed)
 		if err != nil {
 			return Explanation{}, fmt.Errorf("tproxy: %w", err)
 		}

@@ -738,12 +738,12 @@ func TestOpenIPv6Unsupported(t *testing.T) {
 	fake := useFakeMachine(t)
 	newRules := fake.newRedirector
 	var asked []redirect.Family
-	fake.newRedirector = func(backend string, family redirect.Family, m mark.Mark) (redirect.Redirector, error) {
+	fake.newRedirector = func(backend string, family redirect.Family, m mark.Mark, gateway bool) (redirect.Redirector, error) {
 		asked = append(asked, family)
 		if family == redirect.IPv6 {
 			return nil, fmt.Errorf("no IPv6 here: %w", errors.ErrUnsupported)
 		}
-		return newRules(backend, family, m)
+		return newRules(backend, family, m, gateway)
 	}
 	logged := &syncBuffer{}
 	call := startServe(t, nil, Config{Rules: testRules(true, false)}, Options{Logger: log.New(logged, "", 0)})
@@ -768,11 +768,11 @@ func TestOpenIPv6Fails(t *testing.T) {
 	}
 	fake := useFakeMachine(t)
 	newRules := fake.newRedirector
-	fake.newRedirector = func(backend string, family redirect.Family, m mark.Mark) (redirect.Redirector, error) {
+	fake.newRedirector = func(backend string, family redirect.Family, m mark.Mark, gateway bool) (redirect.Redirector, error) {
 		if family == redirect.IPv6 {
 			return nil, errors.New("broken")
 		}
-		return newRules(backend, family, m)
+		return newRules(backend, family, m, gateway)
 	}
 	if c, err := open(context.Background(), Config{Rules: testRules(false, false)}); err == nil {
 		c.Close()
@@ -1127,9 +1127,9 @@ func TestOpenMark(t *testing.T) {
 	fake := useFakeMachine(t)
 	newRules := fake.newRedirector
 	var got []mark.Mark
-	fake.newRedirector = func(backend string, family redirect.Family, m mark.Mark) (redirect.Redirector, error) {
+	fake.newRedirector = func(backend string, family redirect.Family, m mark.Mark, gateway bool) (redirect.Redirector, error) {
 		got = append(got, m)
-		return newRules(backend, family, m)
+		return newRules(backend, family, m, gateway)
 	}
 	want := mark.Mark{Value: 0x10, Ports: netset.PortRange{First: 30000, Last: 30999}}
 	c, err := open(context.Background(), Config{Rules: testRules(false, false), Mark: want})

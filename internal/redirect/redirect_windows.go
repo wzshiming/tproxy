@@ -9,7 +9,10 @@ import (
 const DefaultBackend = "windivert"
 
 func init() {
-	Register(DefaultBackend, func(family Family, m mark.Mark) (Mechanism, error) {
+	Register(DefaultBackend, func(family Family, m mark.Mark, gateway bool) (Mechanism, error) {
+		if gateway {
+			return nil, errNoGateway(DefaultBackend)
+		}
 		return divert.New(family, m)
 	})
 }
