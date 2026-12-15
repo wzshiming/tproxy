@@ -60,6 +60,8 @@ type SystemRule struct {
 	To int
 	// Reject refuses the traffic.
 	Reject bool
+	// Narrow are the destinations of a rule that lets the traffic through too narrow for the backend, those of every family of Families: IPv4 prefixes longer than 16 bits and IPv6 ones longer than 48, a single address of no_proxy for one. The backend matches its wide Destinations alone, and the capture lets the traffic to these through itself, see FamilyExplanation.Process; a rule of narrow destinations alone is not installed.
+	Narrow []netip.Prefix
 }
 
 func (r SystemRule) String() string {
@@ -99,6 +101,9 @@ func (r SystemRule) String() string {
 	if r.To != 0 {
 		fmt.Fprintf(&b, " -> %d", r.To)
 	}
+	if len(r.Narrow) != 0 {
+		fmt.Fprintf(&b, " (and %d narrower networks in the process)", len(r.Narrow))
+	}
 	return b.String()
 }
 
@@ -137,7 +142,7 @@ func Explain(cfg Config) (Explanation, error) {
 	}
 	out := Explanation{Backend: e.Backend}
 	for _, r := range e.Rules {
-		sr := SystemRule{Rule: r.Origin, Network: r.Rule.Network, Ports: r.Rule.Ports, Destinations: r.Rule.Destinations, Local: r.Rule.Local, SourcePorts: r.Rule.SourcePorts, Sources: r.Rule.Sources, To: r.Rule.To, Reject: r.Rule.Reject}
+		sr := SystemRule{Rule: r.Origin, Network: r.Rule.Network, Ports: r.Rule.Ports, Destinations: r.Rule.Destinations, Local: r.Rule.Local, SourcePorts: r.Rule.SourcePorts, Sources: r.Rule.Sources, To: r.Rule.To, Reject: r.Rule.Reject, Narrow: r.Narrow}
 		for _, f := range r.Families {
 			sr.Families = append(sr.Families, f.String())
 		}

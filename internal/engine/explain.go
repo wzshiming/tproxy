@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 
@@ -22,6 +23,7 @@ type SystemRule struct {
 	Origin   int
 	Families []redirect.Family
 	Rule     redirect.Rule
+	Narrow   []netip.Prefix
 }
 
 // FamilyExplanation is tproxy.FamilyExplanation, see there.
@@ -44,6 +46,7 @@ const placeholderPort = 65001
 
 // Explain returns what Open installs for cfg with its backend, which need not be one of this platform, and what Serve decides in the process, without opening or installing anything. See tproxy.Explain.
 func Explain(cfg Config) (Explanation, error) {
+	written := cfg.Rules
 	cfg, err := cfg.resolved()
 	if err != nil {
 		return Explanation{}, err
@@ -81,7 +84,11 @@ func Explain(cfg Config) (Explanation, error) {
 		if !fc.captures(rule.TCP) && !fc.captures(rule.UDP) {
 			continue
 		}
-		fe := FamilyExplanation{Family: family, Process: processRules(fc.Rules)}
+		// The rules of the process are told as they are written, the sets they name by name.
+		fe := FamilyExplanation{Family: family}
+		for _, i := range processIndexes(fc.Rules) {
+			fe.Process = append(fe.Process, written[origins[i]])
+		}
 		tcp := tcp
 		if fc.redirects(rule.TCP) {
 			fe.Sockets = append(fe.Sockets, Socket{Network: string(rule.TCP), Port: tcp})
@@ -98,7 +105,11 @@ func Explain(cfg Config) (Explanation, error) {
 		}
 		for i, r := range installed {
 			if !trimmed(installed, i) {
-				e.Rules = mergeRule(e.Rules, SystemRule{Origin: origins[from[i]], Families: []redirect.Family{family}, Rule: r})
+				sr := SystemRule{Origin: origins[from[i]], Families: []redirect.Family{family}, Rule: r}
+				if src := fc.Rules[from[i]]; src.Action == rule.Pass && !src.Sniffs() {
+					_, sr.Narrow = splitWide(src.Destinations)
+				}
+				e.Rules = mergeRule(e.Rules, sr)
 			}
 		}
 		e.Families = append(e.Families, fe)
@@ -130,6 +141,7 @@ func mergeRule(rules []SystemRule, r SystemRule) []SystemRule {
 			s.Rule.Destinations = append(slices.Clone(s.Rule.Destinations), r.Rule.Destinations...)
 			s.Rule.Sources = append(slices.Clone(s.Rule.Sources), r.Rule.Sources...)
 			s.Rule.Local = s.Rule.Local || r.Rule.Local
+			s.Narrow = append(slices.Clone(s.Narrow), r.Narrow...)
 			rules[i] = s
 			return rules
 		}
@@ -138,21 +150,30 @@ func mergeRule(rules []SystemRule, r SystemRule) []SystemRule {
 	return slices.Insert(rules, at, r)
 }
 
-// processRules returns the rules the capture still decides the flows the backend captured by, in their order, once the backend took what it decides alone, see kernel: it lets through and rejects the traffic of the rules that sniff nothing itself, and captures the rest.
+// processRules returns the rules the capture still decides the flows the backend captured by, in their order, once the backend took what it decides alone, see kernel: it lets through and rejects the traffic of the rules that sniff nothing itself, but that of the narrow destinations of a rule that lets the traffic through, and captures the rest.
 // The capture has rules to match only when a rule sniffs, or names the flows it captures, see matchesFlows; it hands every flow to the handler otherwise, and processRules returns nil.
 // The rules that sniff nothing and let the traffic through or reject it before the first rule that sniffs are left out, their traffic never reaches the capture; those after it are not, the traffic of a rule that sniffs, which the backend captures, may be theirs.
 func processRules(rules []rule.Rule) []rule.Rule {
+	var kept []rule.Rule
+	for _, i := range processIndexes(rules) {
+		kept = append(kept, rules[i])
+	}
+	return kept
+}
+
+// processIndexes is processRules, the indexes in rules of the rules it returns.
+func processIndexes(rules []rule.Rule) []int {
 	if !matchesFlows(rules) {
 		return nil
 	}
-	var kept []rule.Rule
+	var kept []int
 	sniffing := false
-	for _, r := range rules {
-		sniffing = sniffing || r.Sniffs()
+	for i, r := range rules {
+		sniffing = sniffing || r.Sniffs() || narrowPasses([]rule.Rule{r})
 		if !sniffing && r.Action != rule.Capture {
 			continue
 		}
-		kept = append(kept, r)
+		kept = append(kept, i)
 	}
 	return kept
 }

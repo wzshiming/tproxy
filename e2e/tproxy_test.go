@@ -809,7 +809,7 @@ func TestE2EBypass(t *testing.T) {
 	expectDestination(t, fwd.destinations, testDestinationAddr)
 }
 
-// TestE2EManyBypassNetworks runs with a list of bypassed networks that cannot be merged into a few, hundreds of single addresses with a gap between each of them. A backend that keeps the networks in a structure of a limited size has to cope with it, the filter of WinDivert for one.
+// TestE2EManyBypassNetworks runs with a list of bypassed networks that cannot be merged into a few, hundreds of single addresses with a gap between each of them. The backend matches none of them, they are too narrow, see kernel of the engine: the capture lets their traffic through itself, and the backend stays small.
 func TestE2EManyBypassNetworks(t *testing.T) {
 	requirePrivileges(t)
 
@@ -827,9 +827,14 @@ func TestE2EManyBypassNetworks(t *testing.T) {
 	expectDestination(t, fwd.destinations, testDestinationAddr)
 
 	// The neighbor of the test destination is one of the bypassed addresses, nothing listens there and the proxy must not answer in its place.
+	// A single address is too narrow for the backend, which leaves it to the capture: the capture accepts the connection and relays it to its target directly, which refuses it, so it ends without an answer.
 	if bypassed, err := net.DialTimeout("tcp", "1.2.3.5:8080", 2*time.Second); err == nil {
+		bypassed.SetDeadline(time.Now().Add(5 * time.Second))
+		bypassed.Write([]byte("hello"))
+		if n, err := bypassed.Read(make([]byte, 1)); n != 0 || isTimeout(err) {
+			t.Errorf("the connection to a bypassed address was answered: %d bytes, %v", n, err)
+		}
 		bypassed.Close()
-		t.Error("the connection to a bypassed address was answered")
 	}
 	expectNoDestination(t, fwd.destinations, 0)
 }

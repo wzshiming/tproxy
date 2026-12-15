@@ -27,9 +27,9 @@ func TestExplainString(t *testing.T) {
 		"backend: nftables\n",
 		"\nrules:\n",
 		"  pass tcp to 0.0.0.0/8,",
-		"224.0.0.0/3 (IPv4 only)  # rule 1\n",
+		"224.0.0.0/3 (and 4 narrower networks in the process) (IPv4 only)  # rule 1\n",
 		"  pass udp to 0.0.0.0/8,",
-		"ff00::/8  # rule 1\n",
+		"ff00::/8 (and 6 narrower networks in the process)  # rule 1\n",
 		"  redirect udp -> 65002  # rule 2\n",
 		"  redirect tcp to 0.0.0.0/0 -> 65001 (IPv4 only)  # rule 3\n",
 		"\n== IPv4\n",
@@ -37,10 +37,10 @@ func TestExplainString(t *testing.T) {
 		"  udp socket on port 65002\n",
 		"  # nft -f -\n",
 		"  table ip tproxy_nat {\n",
-		"\nprocess:\n  reject:quic\n  tcp->0.0.0.0/0\n",
+		"\nprocess:\n  pass->@reserved\n  reject:quic\n  tcp->0.0.0.0/0\n",
 		"\n== IPv6\n",
 		"  # nft -f -\n",
-		"\nprocess:\n  reject:quic\n",
+		"\nprocess:\n  pass->@reserved\n  reject:quic\n",
 	} {
 		i := strings.Index(text[at:], want)
 		if i < 0 {

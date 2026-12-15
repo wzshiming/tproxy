@@ -364,9 +364,9 @@ func (f *familyCapture) setMatcher(rules []rule.Rule) {
 	}
 }
 
-// matchesFlows reports whether the capture matches its flows by rules: one of them has a name the flows carry, or sniffs, which the backend cannot match. The backend decides the flows of the other rules alone.
+// matchesFlows reports whether the capture matches its flows by rules: one of them has a name the flows carry, or sniffs, or lets through the traffic to a narrow destination, which the backend does not match, see kernel. The backend decides the flows of the other rules alone.
 func matchesFlows(rules []rule.Rule) bool {
-	return slices.ContainsFunc(rules, func(r rule.Rule) bool { return r.Name != "" || r.Sniffs() })
+	return slices.ContainsFunc(rules, func(r rule.Rule) bool { return r.Name != "" || r.Sniffs() }) || narrowPasses(rules)
 }
 
 // directHandler returns the handler that relays a flow to its target with the marked sockets of m, those of package bypass, which the redirection leaves alone.
@@ -389,7 +389,18 @@ func directHandler(m mark.Mark) netflow.Handler {
 // A flow whose target the backend could not tell is matched by its port, its source and what sniffing found, see ofPort.
 // A flow that was captured just before an Update is served by the rules of the Update.
 func (f *familyCapture) serveRules(h netflow.Handler, timeout time.Duration) *rule.Handler {
-	return &rule.Handler{Matcher: f.matcher.Load, Capture: h, Pass: f.direct, Unmatched: h, OfPort: ofPort, SniffTimeout: timeout, Source: f.source, IsLocal: f.isLocal}
+	return &rule.Handler{Matcher: f.matcher.Load, Capture: h, Pass: f.direct, Unmatched: f.unmatched(h), OfPort: ofPort, SniffTimeout: timeout, Source: f.source, IsLocal: f.isLocal}
+}
+
+// unmatched returns the handler of the flows the rules of f let through, that were not sniffed: one whose first rule lets the traffic to a narrow destination of it through, which the backend does not match, see kernel, is relayed to its target by f.direct; the others go to h, which the backend took them for, as one whose source it does not know. The addresses of the machine are the backend's to let through, see kernel: a rule of Local is not matched here.
+func (f *familyCapture) unmatched(h netflow.Handler) netflow.Handler {
+	return netflow.HandlerFunc(func(ctx context.Context, flow netflow.Flow) {
+		if m := f.matcher.Load(); m != nil && passesNarrow(m.Rules(), rule.Traffic{Network: rule.Network(flow.Network()), Dst: flow.Target(), Src: f.source(flow)}) {
+			f.direct.ServeFlow(ctx, flow)
+			return
+		}
+		h.ServeFlow(ctx, flow)
+	})
 }
 
 // source returns the source of flow, the address and the port its client sends from, as the backend tells it, see redirect.Redirector.FlowSource: an invalid one when it does not know it.
