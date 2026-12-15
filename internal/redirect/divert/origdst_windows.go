@@ -51,7 +51,7 @@ func originalDestination(conn *net.TCPConn) (net.Addr, error) {
 	return net.TCPAddrFromAddrPort(netip.AddrPortFrom(addr, port)), nil
 }
 
-// FlowSource implements the FlowSourcer of the redirect package. The reflection keeps the address of the destination as the address a flow comes from, the table knows the source of the client: that of the connection by the port the relay sees it come from, and that of a UDP flow by the port of its client and its destination.
+// FlowSource tells the source of a flow, as the Redirector of the redirect package does. The reflection keeps the address of the destination as the address a flow comes from, the table knows the source of the client: that of the connection by the port the relay sees it come from, and that of a UDP flow by the port of its client and its destination.
 func (w *Redirector) FlowSource(network string, client, target netip.AddrPort) (netip.AddrPort, bool) {
 	switch network {
 	case spec.TCP:

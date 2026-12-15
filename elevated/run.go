@@ -1,5 +1,3 @@
-// Package elevated runs a program that captures with package tproxy in a child of its own with administrator privileges, which the user is prompted for,
-// and connects the child back to it: the child says there what it logs and why it fails, and stops once the program closes its side.
 package elevated
 
 import (
@@ -14,23 +12,8 @@ import (
 	"github.com/wzshiming/elevate"
 	"github.com/wzshiming/elevate/connect"
 	"github.com/wzshiming/elevate/helper"
-)
 
-// Command is the first argument of the child Run launches; the Args of the connect.Listener it is to connect to follow it, and then the arguments of Run.
-const Command = "tproxy-elevated"
-
-// RunFunc runs what needs the privileges: it opens the capture, serves it until ctx ends and returns once the rules are removed, writing what it logs and why it fails to out.
-type RunFunc func(ctx context.Context, args []string, out io.Writer) error
-
-// ExitError is the error of Run for a child that exited with Code after it connected back, and so said why over the connection; it is elevate.ExitError.
-type ExitError = elevate.ExitError
-
-// The process-level seams that tests replace.
-var (
-	// IsElevated reports whether the process already has administrator privileges.
-	IsElevated = elevate.IsElevated
-	// Launch starts a child behind the system's administrator prompt; nil is elevate.Launch.
-	Launch func(ctx context.Context, exe string, args []string) (elevate.Proc, error)
+	"github.com/wzshiming/tproxy/internal/elevation"
 )
 
 var (
@@ -40,15 +23,33 @@ var (
 	childExitTimeout = 30 * time.Second
 )
 
-// Run runs run with args and out in this process when it has administrator privileges, and otherwise in a child, this executable run as Command with args with the privileges, which the user is prompted for:
-// changing the rules of the system needs them, and so do the sockets that stay out of the redirection, so the whole capture runs there rather than a helper of it.
-// The child connects back and writes there what run writes to out, which is copied to out. It stops once ctx ends, which it learns by this side of the connection closing, as it also does when this process dies.
-// It returns nil once ctx ended or the child finished, elevate.ErrDenied when the user refused the prompt, an *ExitError when the child failed and said why, and any other error with the reason.
+// Command is the subcommand Run runs the helper as; the program must dispatch os.Args[1] == Command to Helper with os.Args[2:].
+// The Args of the connect.Listener the helper is to connect to follow it, and then the arguments of Run.
+const Command = "tproxy-elevated"
+
+// ErrDenied reports that the user declined the administrator prompt; it is elevate.ErrDenied.
+var ErrDenied = elevate.ErrDenied
+
+// ExitError is the error of Run for a helper that exited with Code after it said why it failed: what it said was copied already, and the caller would exit with Code; it is elevate.ExitError.
+type ExitError = elevate.ExitError
+
+// RunFunc does what needs administrator privileges: it opens the capture with tproxy.Open, serves it until ctx ends and returns once its rules are removed,
+// writing what it logs and why it fails to out. args are those given to Run.
+type RunFunc func(ctx context.Context, args []string, out io.Writer) error
+
+// Run runs run with args and out in this process when it has administrator privileges, and otherwise in a helper, the program's own executable run as Command with args with them, which the user is prompted for.
+//
+// The helper connects back; what run writes to out there is copied to out here. Once ctx ends Run closes its side of the connection, which ends the ctx of run in the helper,
+// and waits for the helper to remove its rules and exit; a helper also stops when this process dies, as its side closes then too. Until the helper connects, ctx ending ends the prompt.
+//
+// It returns what run returns in this process, and from a helper nil once ctx ended or run returned nil, ErrDenied when the user declined the prompt,
+// an *ExitError when run failed and said why, and any other error with the reason. args may hold no control characters: the launchers of some systems hand them to a shell.
+// The first of args may not be the word Clean launches the helper with.
 func Run(ctx context.Context, args []string, out io.Writer, run RunFunc) error {
-	if IsElevated() {
+	if elevation.IsElevated() {
 		return run(ctx, args, out)
 	}
-	l := helper.Launcher{Launch: Launch, ConnectTimeout: childConnectTimeout}
+	l := helper.Launcher{Launch: elevation.Launch, ConnectTimeout: childConnectTimeout}
 	h, err := l.Start(ctx, Command, args)
 	if err != nil {
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
@@ -110,14 +111,18 @@ func startFailure(err error) error {
 	return fmt.Errorf("tproxy: changing the network rules needs administrator privileges, and asking for them failed: %w", err)
 }
 
-// Helper runs the side of the child that Run launches: args are its arguments past Command. It connects back to the process that launched it,
-// runs run with what Run was given, a writer to that process in place of the standard error, and a ctx that also ends once that process closes its side or dies,
-// and returns the exit code: 0 when run returns nil, the Code of an *ExitError it returns, 1 for any other error, which it says to that process first, and 2 when it cannot connect back.
+// Helper runs the helper that Run and Clean launch as Command, with args, its arguments past Command, and returns its exit code.
+// It connects back and calls run with the args Run was given, out, a writer to the out of Run in place of the standard error,
+// and a ctx that ends with ctx or once the ctx of Run ended or its process died; for Clean it removes the rules of tproxy.Clean in place of calling run.
+// The code is 0 when run returns nil, the Code of an *ExitError it returns, 1 for any other error, which it writes to out first, and 2 when it cannot connect back.
 func Helper(ctx context.Context, args []string, run RunFunc) int {
 	parent, rest, err := dialParent(args)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "tproxy:", err)
 		return 2
+	}
+	if len(rest) > 0 && rest[0] == cleanCommand {
+		run = clean
 	}
 	defer parent.Close()
 	ctx, cancel := context.WithCancel(ctx)

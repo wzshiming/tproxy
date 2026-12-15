@@ -43,7 +43,17 @@ const (
 )
 
 // Redirector manages the platform specific rules that redirect the traffic of one address family of the machine to a local transparent proxy, the traffic of the other family is left alone by it.
+// New returns one: the Mechanism of a backend, checked, which tells the source of every flow.
 type Redirector interface {
+	Mechanism
+
+	// FlowSource tells the source of a redirected flow, the address and the port its client sends from, by the client and the target of the flow as the capture hands them out: the address a connection is accepted from and the original destination, or the client and the destination PacketFlow returns. It reports false when the source is not known.
+	// The client of a flow is its source where the backend keeps the source of what it redirects; the reflection of the windivert backend keeps neither the address of the client nor, always, its port, and tells the source itself, see flowSourcer.
+	FlowSource(network string, client, target netip.AddrPort) (netip.AddrPort, bool)
+}
+
+// Mechanism is what a Backend opens: the rules of one address family of the machine, without the checks New adds to make it a Redirector.
+type Mechanism interface {
 	// Redirect starts redirecting the outgoing traffic of the family the rules redirect to the local ports they name, see Rules for the order they are evaluated in. Redirect may be called again, previously installed rules are replaced, and the flows that were redirected to a port that stays keep going.
 	Redirect(rules Rules) error
 
@@ -57,14 +67,13 @@ type Redirector interface {
 	Close() error
 }
 
-// FlowSourcer tells the source of a redirected flow, the address and the port its client sends from, by the client and the target of the flow as the capture hands them out: the address a connection is accepted from and the original destination, or the client and the destination PacketFlow returns. It reports false when the source is not known.
-// Every Redirector New returns implements it. The client of a flow is its source where the backend keeps the source of what it redirects; the reflection of the windivert backend keeps neither the address of the client nor, always, its port.
-type FlowSourcer interface {
+// flowSourcer is the Mechanism of a backend whose flows do not come from their source, see Redirector.FlowSource: that of windivert.
+type flowSourcer interface {
 	FlowSource(network string, client, target netip.AddrPort) (netip.AddrPort, bool)
 }
 
-// Backend opens the Redirector of one mechanism for the traffic of family, the traffic of the proxy is told apart by m. A backend that cannot redirect the family fails with an error that wraps errors.ErrUnsupported.
-type Backend func(family Family, m mark.Mark) (Redirector, error)
+// Backend opens the Mechanism of one backend for the traffic of family, the traffic of the proxy is told apart by m. A backend that cannot redirect the family fails with an error that wraps errors.ErrUnsupported.
+type Backend func(family Family, m mark.Mark) (Mechanism, error)
 
 var (
 	backendsMut sync.RWMutex
@@ -145,13 +154,13 @@ func Clean(name string) error {
 
 // checked validates the arguments before they reach the platform, they end up in firewall rules so they are never taken on trust.
 type checked struct {
-	Redirector
+	Mechanism
 	family Family
 }
 
-// FlowSource implements FlowSourcer: the backend tells the source, if it can, and the client is the source otherwise.
+// FlowSource tells the source of a flow, see Redirector: the backend tells it, if it can, and the client is the source otherwise.
 func (c checked) FlowSource(network string, client, target netip.AddrPort) (netip.AddrPort, bool) {
-	if s, ok := c.Redirector.(FlowSourcer); ok {
+	if s, ok := c.Mechanism.(flowSourcer); ok {
 		return s.FlowSource(network, client, target)
 	}
 	return client, true
@@ -162,5 +171,5 @@ func (c checked) Redirect(rules Rules) error {
 	if err := checkRedirect(c.family, rules); err != nil {
 		return err
 	}
-	return c.Redirector.Redirect(rules.Trim())
+	return c.Mechanism.Redirect(rules.Trim())
 }
