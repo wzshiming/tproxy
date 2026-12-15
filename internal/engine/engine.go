@@ -20,10 +20,10 @@ import (
 	"github.com/wzshiming/netflow/handler/tcp"
 	"github.com/wzshiming/netflow/handler/udp"
 	"github.com/wzshiming/netflow/rule"
-	"github.com/wzshiming/tproxy/bypass"
 	"github.com/wzshiming/tproxy/internal/capture"
 	"github.com/wzshiming/tproxy/internal/mark"
 	"github.com/wzshiming/tproxy/internal/redirect"
+	marked "github.com/wzshiming/tproxy/internal/sockets"
 )
 
 // Config is tproxy.Config, see there.
@@ -133,7 +133,7 @@ type familyCapture struct {
 	matcher atomic.Pointer[rule.Matcher]
 	// isLocal reports whether an address is one of the machine, for the rules of @local; nil takes those of its interfaces, see rule.Handler.IsLocal. A test puts a fake in its place.
 	isLocal func(netip.Addr) bool
-	// direct serves the flows the rules let through that the backends captured all the same, for the rules that sniff, see kernel: it relays them to their target with the sockets of package bypass.
+	// direct serves the flows the rules let through that the backends captured all the same, for the rules that sniff, see kernel: it relays them to their target with the marked sockets of package sockets, those of package bypass.
 	direct netflow.Handler
 	// handler serves the flows of every socket of the family once it is served, see handlerOf.
 	handler netflow.Handler
@@ -361,13 +361,17 @@ func matchesFlows(rules []rule.Rule) bool {
 	return slices.ContainsFunc(rules, func(r rule.Rule) bool { return r.Name != "" || r.Sniffs() })
 }
 
-// directHandler returns the handler that relays a flow to its target with the sockets of package bypass of m, which the redirection leaves alone.
+// directHandler returns the handler that relays a flow to its target with the marked sockets of m, those of package bypass, which the redirection leaves alone.
 func directHandler(m mark.Mark) netflow.Handler {
-	d := &bypass.Dialer{Mark: m}
-	l := &bypass.ListenConfig{Mark: m}
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		return marked.Dial(ctx, m, 0, network, address)
+	}
+	listen := func(ctx context.Context, network, address string) (net.PacketConn, error) {
+		return marked.ListenPacket(ctx, m, network, address)
+	}
 	mux := netflow.NewServeMux()
-	mux.Handle("tcp", "", &tcp.Handler{DialContext: d.DialContext})
-	mux.Handle("udp", "", &udp.Handler{ListenPacket: l.ListenPacket})
+	mux.Handle("tcp", "", &tcp.Handler{DialContext: dial})
+	mux.Handle("udp", "", &udp.Handler{ListenPacket: listen})
 	return mux
 }
 
@@ -380,13 +384,9 @@ func (f *familyCapture) serveRules(h netflow.Handler, timeout time.Duration) *ru
 	return &rule.Handler{Matcher: f.matcher.Load, Capture: h, Pass: f.direct, Unmatched: h, OfPort: ofPort, SniffTimeout: timeout, Source: f.source, IsLocal: f.isLocal}
 }
 
-// source returns the source of flow, the address and the port its client sends from: the backend tells it, see redirect.FlowSourcer, an invalid one when it does not know it, and the client of the flow is its source otherwise.
+// source returns the source of flow, the address and the port its client sends from, as the backend tells it, see redirect.Redirector.FlowSource: an invalid one when it does not know it.
 func (f *familyCapture) source(flow netflow.Flow) netip.AddrPort {
-	s, ok := f.rules.(redirect.FlowSourcer)
-	if !ok {
-		return flow.Client()
-	}
-	src, ok := s.FlowSource(flow.Network(), flow.Client(), flow.Target())
+	src, ok := f.rules.FlowSource(flow.Network(), flow.Client(), flow.Target())
 	if !ok {
 		return netip.AddrPort{}
 	}

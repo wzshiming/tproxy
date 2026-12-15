@@ -9,7 +9,7 @@ import (
 const DefaultBackend = "pf"
 
 func init() {
-	Register(DefaultBackend, func(family Family, m mark.Mark) (Redirector, error) {
+	Register(DefaultBackend, func(family Family, m mark.Mark) (Mechanism, error) {
 		return pf.New(family, m)
 	})
 }

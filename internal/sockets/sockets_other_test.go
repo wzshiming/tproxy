@@ -1,6 +1,6 @@
 //go:build !linux && !windows && !darwin
 
-package bypass
+package sockets
 
 import "testing"
 

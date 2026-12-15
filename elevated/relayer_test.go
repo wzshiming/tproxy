@@ -23,6 +23,7 @@ type fakeHelper struct {
 	openErr error
 	opened  []tproxy.Config
 	dialed  []string
+	updated []tproxy.Config
 	handler chan netflow.Handler
 }
 
@@ -41,6 +42,15 @@ func (h *fakeHelper) relayer() elevated.Relayer {
 			h.handler <- handler
 			<-ctx.Done()
 			return ctx.Err()
+		},
+		Update: func(_ context.Context, _ *tproxy.Capture, cfg tproxy.Config) error {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.updated = append(h.updated, cfg)
+			if len(cfg.Rules) == 0 {
+				return errors.New("fake: no rules to update to")
+			}
+			return nil
 		},
 		Dialer: netflow.DialFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
 			h.mu.Lock()
@@ -153,5 +163,37 @@ func TestARelayerWithAFakeOpenThatFailsFailsServe(t *testing.T) {
 	err := elevated.Serve(context.Background(), tproxy.DefaultConfig(), nil, elevated.Options{Run: helper.run, Escape: escape, Up: func(string) { t.Error("Up called for a capture that did not open") }})
 	if !errors.Is(err, failure) || escape.Relayed() {
 		t.Fatalf("Serve = %v, Escape relays %v; want the error of Open, and the Escape direct", err, escape.Relayed())
+	}
+}
+
+func TestARelayerWithAFakeUpdateIsUpdatedByStart(t *testing.T) {
+	helper := &fakeHelper{handler: make(chan netflow.Handler, 1)}
+	backend := ""
+	c, err := elevated.Start(context.Background(), tproxy.DefaultConfig(), nil, elevated.Options{Run: helper.run, Up: func(b string) { backend = b }})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer c.Close()
+	if c.Backend != "fake" || backend != "fake" {
+		t.Fatalf("Start returned the backend %q after Up(%q), want fake for both", c.Backend, backend)
+	}
+	next := tproxy.Config{Rules: tproxy.DefaultRules()[:1]}
+	if err := c.Update(context.Background(), next); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if err := c.Update(context.Background(), tproxy.Config{}); err == nil || err.Error() != "fake: no rules to update to" {
+		t.Fatalf("Update = %v, want the error of the fake", err)
+	}
+	helper.mu.Lock()
+	updated := slices.Clone(helper.updated)
+	helper.mu.Unlock()
+	if len(updated) != 2 || len(updated[0].Rules) != 1 || updated[0].Rules[0].String() != next.Rules[0].String() {
+		t.Fatalf("the fake Update got %+v, want the rules %v, then none", updated, next.Rules)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+	if err := c.Update(context.Background(), next); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Update after Close = %v, want net.ErrClosed", err)
 	}
 }

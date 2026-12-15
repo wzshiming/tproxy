@@ -56,6 +56,11 @@ func (f *fakeRules) PacketFlow(local, remote *net.UDPAddr) (client, dst netip.Ad
 	return remote.AddrPort(), netip.MustParseAddrPort(fakePacketDestination), nil
 }
 
+// FlowSource tells that the client of every flow is its source, as a backend that keeps the source of what it redirects does.
+func (f *fakeRules) FlowSource(_ string, client, _ netip.AddrPort) (netip.AddrPort, bool) {
+	return client, true
+}
+
 // dialOf returns the function d dials with, nil for no Dialer, which leaves a handler to its default.
 func dialOf(d netflow.Dialer) netflow.DialFunc {
 	if d == nil {
@@ -929,7 +934,7 @@ func (f targetFlow) Client() netip.AddrPort { return f.client }
 
 // TestRuleName checks the name of the rule a flow is told it was captured by: the first rule that matches its target, the addresses of the machine included, none for a rule without a name, and for a target the backend could not tell the first rule of its port.
 func TestRuleName(t *testing.T) {
-	f := &familyCapture{family: redirect.IPv4, isLocal: func(addr netip.Addr) bool { return addr == netip.MustParseAddr("192.168.1.5") }}
+	f := &familyCapture{family: redirect.IPv4, rules: &fakeRules{}, isLocal: func(addr netip.Addr) bool { return addr == netip.MustParseAddr("192.168.1.5") }}
 	f.setMatcher(ofFamily(mustParse(t, "mdns-dns=udp->53<-172.16.0.0/12:5353", "vpn-dns=udp->198.51.100.0/24:53", "dns=udp->53", "pass->10.0.0.0/8", "self=tcp->@local:8080", "office=tcp->192.0.2.0/24", "wifi=tcp<-172.16.0.0/12", "game=tcp<-6000..6999", "tcp"), false))
 	for _, test := range []struct {
 		network, target, want string
@@ -980,7 +985,7 @@ func (f rejectFlow) Reject() { *f.rejected = true }
 func TestServeRulesReject(t *testing.T) {
 	// The backends reject what these rules reject themselves; the capture matches them all the same once one has a name, for a flow the backend let through to it, as one it could not tell the target of.
 	rules := mustParse(t, "reject:udp->443", "reject:udp->192.0.2.0/24:53", "dns=udp->53", "reject:tcp->198.51.100.0/24", "reject:udp->853", "tcp")
-	f := &familyCapture{family: redirect.IPv4}
+	f := &familyCapture{family: redirect.IPv4, rules: &fakeRules{}}
 	f.setMatcher(ofFamily(rules, false))
 	for _, test := range []struct {
 		network, target string
@@ -1023,7 +1028,7 @@ func TestServeRulesSniff(t *testing.T) {
 			}
 		})
 	}
-	f := &familyCapture{family: redirect.IPv4, direct: handler("direct")}
+	f := &familyCapture{family: redirect.IPv4, rules: &fakeRules{}, direct: handler("direct")}
 	f.setMatcher(ofFamily(rules, false))
 	h := f.serveRules(handler("handler"), 200*time.Millisecond)
 
@@ -1081,7 +1086,7 @@ func TestServeRulesSniff(t *testing.T) {
 	}
 }
 
-// sourcer is the rules of a backend whose flows do not come from their source, see redirect.FlowSourcer: it knows the source of the flows to the targets of sources alone.
+// sourcer is the rules of a backend whose flows do not come from their source, see redirect.Redirector.FlowSource: it knows the source of the flows to the targets of sources alone.
 type sourcer struct {
 	redirect.Redirector
 	sources map[netip.AddrPort]netip.AddrPort

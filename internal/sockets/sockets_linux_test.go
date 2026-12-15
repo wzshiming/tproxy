@@ -1,4 +1,4 @@
-package bypass
+package sockets
 
 import (
 	"net"
