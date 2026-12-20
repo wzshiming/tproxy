@@ -134,7 +134,7 @@ func (s *divertSession) handlePacket(packet []byte, addr *windivert.Address, now
 	switch s.rewriteTransport(proto, src, dst, header, addr, now) {
 	case actionDrop:
 		return false
-	case actionRefuse:
+	case actionRefuse, actionReaddress:
 		// More than the ports changed, the checksums are computed from scratch.
 		return windivert.HelperCalcChecksums(packet, addr, 0) == nil
 	case actionReflect:
@@ -170,6 +170,8 @@ const (
 	actionDrop
 	// actionRefuse injects the packet, which was rewritten into the reset that refuses the connection it opens, into the inbound path.
 	actionRefuse
+	// actionReaddress injects the answer of a relay into the inbound path, readdressed to the client and the interface it sent from.
+	actionReaddress
 )
 
 // rewrite decides what happens to a captured packet. A packet of a flow a client of this machine opened is reflected: its addresses are swapped and one of its ports is replaced, so it arrives at the proxy, or back at the client, with the addresses both ends expect. Everything else the filter let through is left the way it is, see flowTable.
@@ -211,9 +213,19 @@ func (s *divertSession) rewriteTransport(proto uint8, src, dst, header []byte, a
 			// Nothing was redirected to this address, the connection was not opened by a client of the proxy.
 			return actionDrop
 		}
+		from, ifIdx, subIfIdx, known := redirected.client(proto, dst, dstPort, now)
 		reflect(src, dst, addr)
 		binary.BigEndian.PutUint16(header[0:2], port)
 		binary.BigEndian.PutUint16(header[2:4], client)
+		// The relay answers from the address the routes give it, which is not that of the client when the client's
+		// socket is bound to another interface, as one of WebRTC is to each, while the routes take the destination
+		// elsewhere, such as into a TUN: the answer goes to the address and arrives on the interface the client sent
+		// from, or the client would never get it.
+		if known && (addrOf(dst) != from || addr.Network().IfIdx != ifIdx || addr.Network().SubIfIdx != subIfIdx) && len(from.AsSlice()) == len(dst) {
+			copy(dst, from.AsSlice())
+			addr.Network().IfIdx, addr.Network().SubIfIdx = ifIdx, subIfIdx
+			return actionReaddress
+		}
 		return actionReflect
 	}
 
@@ -247,6 +259,7 @@ func (s *divertSession) rewriteTransport(proto uint8, src, dst, header []byte, a
 		seen = redirected.open(proto, dst, src, srcPort, dstPort, localPort, now)
 	}
 
+	redirected.via(proto, dst, seen, addr.Network().IfIdx, addr.Network().SubIfIdx)
 	// The destination the client asked for is kept so the proxy can read it back, only the port has to be remembered, the table does that.
 	reflect(src, dst, addr)
 	binary.BigEndian.PutUint16(header[0:2], seen)
