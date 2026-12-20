@@ -199,6 +199,49 @@ func TestRewriteUDPRelay(t *testing.T) {
 		udpPacket(testRemote, testLocal, 50002, 1081))
 }
 
+// TestRewriteUDPRelayAnswersTheBoundClient checks a client bound to the address of one interface, as WebRTC binds a
+// socket to each, while the routes take the destination through another, such as a TUN: the relay answers from the
+// address and through the interface of those routes, and the answer has to go back to the address and arrive on the
+// interface the client sent from.
+func TestRewriteUDPRelayAnswersTheBoundClient(t *testing.T) {
+	defer redirected.reset()
+
+	session := &divertSession{rules: newRuleSet(testRules(1080, 1081, 1053))}
+	tunAddr := [4]byte{198, 18, 0, 1}
+	const ethernet, tun = 7, 42
+
+	packet := udpPacket(testLocal, testRemote, 50000, 443)
+	addr := new(windivert.Address)
+	addr.SetOutbound(true)
+	addr.Network().IfIdx, addr.Network().SubIfIdx = ethernet, 1
+	if got := session.rewrite(packet, addr, time.Now()); got != actionReflect {
+		t.Fatalf("rewrite of the client's datagram = %v, want %v", got, actionReflect)
+	}
+
+	answer := udpPacket(tunAddr, testRemote, 1081, 50000)
+	addr = new(windivert.Address)
+	addr.SetOutbound(true)
+	addr.Network().IfIdx = tun
+	if got := session.rewrite(answer, addr, time.Now()); got != actionReaddress {
+		t.Fatalf("rewrite of the relay's answer = %v, want %v", got, actionReaddress)
+	}
+	if want := udpPacket(testRemote, testLocal, 443, 50000); !bytes.Equal(answer, want) {
+		t.Fatalf("the answer was not readdressed to the client:\n%v\n%v", answer, want)
+	}
+	if addr.Outbound() || addr.Network().IfIdx != ethernet || addr.Network().SubIfIdx != 1 {
+		t.Fatalf("the answer goes outbound=%v through interface %d.%d, want inbound on %d.1", addr.Outbound(), addr.Network().IfIdx, addr.Network().SubIfIdx, ethernet)
+	}
+
+	// An answer from the client's own address, through its interface, is only reflected.
+	answer = udpPacket(testLocal, testRemote, 1081, 50000)
+	addr = new(windivert.Address)
+	addr.SetOutbound(true)
+	addr.Network().IfIdx, addr.Network().SubIfIdx = ethernet, 1
+	if got := session.rewrite(answer, addr, time.Now()); got != actionReflect {
+		t.Fatalf("rewrite of an answer from the client's address = %v, want %v", got, actionReflect)
+	}
+}
+
 // TestRewriteUDPSeveralPorts checks a socket that talks to two ports of one address at once. Both flows reach the relay from the address of the destination, they have to come from different ports there, and what the relay answers has to go back to the one socket from the port it belongs to.
 func TestRewriteUDPSeveralPorts(t *testing.T) {
 	defer redirected.reset()

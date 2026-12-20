@@ -71,10 +71,13 @@ type flow struct {
 	client uint16
 	from   netip.Addr
 	// relay is the local port of the relay the flow is reflected to, see Redirector.Redirect for the flows the rules stop redirecting.
-	relay   uint16
-	state   flowState
-	fins    uint8
-	expires time.Time
+	relay uint16
+	// ifIdx and subIfIdx are the interface the client sent the flow through, the one its answers have to arrive on:
+	// Windows takes a packet for an address of the machine only on the interface that has it.
+	ifIdx, subIfIdx uint32
+	state           flowState
+	fins            uint8
+	expires         time.Time
 }
 
 // movedKey names a UDP flow the way its client sends it, for the flows that could not keep the port of the client.
@@ -251,6 +254,31 @@ func (t *flowTable) answer(proto uint8, addr []byte, port uint16, flags uint8, n
 	}
 	t.flows[k] = entry.seen(proto, flags, finRelay, now)
 	return entry.port, entry.client, true
+}
+
+// client returns the address the client of the flow the relay sees coming from port of addr sends from, and the
+// interface it sends through, see via; ok is false when the table has no such flow or does not know them.
+func (t *flowTable) client(proto uint8, addr []byte, port uint16, now time.Time) (from netip.Addr, ifIdx, subIfIdx uint32, ok bool) {
+	t.mut.Lock()
+	defer t.mut.Unlock()
+
+	entry, ok := t.live(key(proto, addr, port), now)
+	if !ok || !entry.from.IsValid() || entry.ifIdx == 0 {
+		return netip.Addr{}, 0, 0, false
+	}
+	return entry.from, entry.ifIdx, entry.subIfIdx, true
+}
+
+// via records the interface the client of the flow the relay sees coming from port of addr sends through.
+func (t *flowTable) via(proto uint8, addr []byte, port uint16, ifIdx, subIfIdx uint32) {
+	t.mut.Lock()
+	defer t.mut.Unlock()
+
+	k := key(proto, addr, port)
+	if entry, ok := t.flows[k]; ok {
+		entry.ifIdx, entry.subIfIdx = ifIdx, subIfIdx
+		t.flows[k] = entry
+	}
 }
 
 // source returns the address and the port the client of a flow sends from: of the TCP connection the relay sees coming from port of addr, of the UDP flow a client sends from port to dstPort of addr. It reports false when the table has no such flow, or does not know the address.
