@@ -30,9 +30,9 @@ const (
 // markReject marks the connection of the packet as one the rules reject and leaves the chain.
 const markReject = "ct mark set ct mark | " + rejectMark + " return"
 
-// rejectRules refuse the packet that opens a connection marked by markReject. A TCP connection is rejected with the port unreachable message of ICMP, which tells the client at once, a reset is lost on the loopback interface. A datagram is dropped: an unconnected socket, which most of them are, ignores the message anyway. The messages of ICMP the rejection sends belong to the connection too, they are not new.
+// rejectRules refuse the packet that opens a connection marked by markReject. A TCP connection is rejected with a reset, as a port no socket listens on, which tells the client at once, IPv6 alike: the port unreachable message of ICMPv6 reaches the socket while its connect still locks it, the kernel takes it as a soft error and refuses the connection only when it sends the SYN again, a second later. A datagram is dropped: an unconnected socket, which most of them are, ignores the message anyway. The reset belongs to the connection too, it is not new.
 var rejectRules = []string{
-	"meta l4proto tcp ct state new ct mark & " + rejectMark + " == " + rejectMark + " reject",
+	"meta l4proto tcp ct state new ct mark & " + rejectMark + " == " + rejectMark + " reject with tcp reset",
 	"meta l4proto udp ct state new ct mark & " + rejectMark + " == " + rejectMark + " drop",
 }
 

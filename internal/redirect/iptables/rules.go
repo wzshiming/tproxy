@@ -77,9 +77,9 @@ func jumpRules(rules spec.Rules) [][]string {
 // rejectMark is the bit of the mark of the connection tracking that the chain of this package sets on a flow the rules reject, for rejectRules to refuse it: the nat table cannot reject a packet, the filter table, which sees it after, can. The other bits of the mark are left alone.
 const rejectMark = "0x20000000/0x20000000"
 
-// rejectRules refuse in the filter OUTPUT chain what the chain of this package marked with rejectMark, the packet that opens a flow. A TCP connection is rejected as a port no socket listens on, with an ICMP port unreachable message: the client is refused at once, a reset is lost on the loopback interface. A datagram is dropped: an unconnected socket, which most of them are, ignores the message anyway. The packet is dropped before its flow is tracked, so the next packet of the flow goes through the nat table again. The messages of ICMP the rejection sends belong to the flow, they are not new.
+// rejectRules refuse in the filter OUTPUT chain what the chain of this package marked with rejectMark, the packet that opens a flow. A TCP connection is rejected with a reset, as a port no socket listens on: the client is refused at once, IPv6 alike. The port unreachable message of ICMPv6 would not do: the kernel handles it while the socket that sends the SYN is still locked by its connect, takes it as a soft error and refuses the connection only when it sends the SYN again, a second later; a reset waits in the backlog of the socket instead. A datagram is dropped: an unconnected socket, which most of them are, ignores the message anyway. The packet is dropped before its flow is tracked, so the next packet of the flow goes through the nat table again. The reset belongs to the flow, it is not new, and is not refused again on its way back to an address of the machine.
 var rejectRules = [][]string{
-	{"-p", "tcp", "-m", "conntrack", "--ctstate", "NEW", "-m", "connmark", "--mark", rejectMark, "-j", "REJECT"},
+	{"-p", "tcp", "-m", "conntrack", "--ctstate", "NEW", "-m", "connmark", "--mark", rejectMark, "-j", "REJECT", "--reject-with", "tcp-reset"},
 	{"-p", "udp", "-m", "conntrack", "--ctstate", "NEW", "-m", "connmark", "--mark", rejectMark, "-j", "DROP"},
 }
 

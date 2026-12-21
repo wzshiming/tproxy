@@ -1096,7 +1096,7 @@ func TestIPTablesReject(t *testing.T) {
 		}
 		log := readTestLog(t, iptablesLog)
 		want := []string{
-			"-t filter -A OUTPUT -p tcp -m conntrack --ctstate NEW -m connmark --mark 0x20000000/0x20000000 -j REJECT -m comment --comment tproxy",
+			"-t filter -A OUTPUT -p tcp -m conntrack --ctstate NEW -m connmark --mark 0x20000000/0x20000000 -j REJECT --reject-with tcp-reset -m comment --comment tproxy",
 			"-t filter -A OUTPUT -p udp -m conntrack --ctstate NEW -m connmark --mark 0x20000000/0x20000000 -j DROP -m comment --comment tproxy",
 			"-t nat -A TPROXY_OUTPUT -p udp --dport 443 -j CONNMARK --set-xmark 0x20000000/0x20000000 -m comment --comment tproxy",
 			"-t nat -A TPROXY_OUTPUT -p udp --dport 443 -j RETURN -m comment --comment tproxy",
@@ -1105,7 +1105,7 @@ func TestIPTablesReject(t *testing.T) {
 			"-t nat -A TPROXY_OUTPUT -p tcp --syn -j REDIRECT --to-ports 1080 -m comment --comment tproxy",
 			// The UDP traffic is rejected, and never redirected: it enters the chain all the same.
 			"-t nat -A OUTPUT -p udp -j TPROXY_OUTPUT -m comment --comment tproxy",
-			"-t filter -D OUTPUT -p tcp -m conntrack --ctstate NEW -m connmark --mark 0x20000000/0x20000000 -j REJECT -m comment --comment tproxy",
+			"-t filter -D OUTPUT -p tcp -m conntrack --ctstate NEW -m connmark --mark 0x20000000/0x20000000 -j REJECT --reject-with tcp-reset -m comment --comment tproxy",
 			"-t filter -D OUTPUT -p udp -m conntrack --ctstate NEW -m connmark --mark 0x20000000/0x20000000 -j DROP -m comment --comment tproxy",
 		}
 		// Each comes after the one before it.

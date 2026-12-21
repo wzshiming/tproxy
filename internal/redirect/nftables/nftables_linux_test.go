@@ -446,7 +446,7 @@ func TestReject(t *testing.T) {
 		}
 	}
 	table := replaceTable(ipv4, mark.Mark{}, rules, true)
-	if !strings.Contains(table, "chain rejects {\n\t\ttype filter hook output priority 0; policy accept;\n\t\tmeta l4proto tcp ct state new ct mark & 0x20000000 == 0x20000000 reject\n\t\tmeta l4proto udp ct state new ct mark & 0x20000000 == 0x20000000 drop\n\t}\n") {
+	if !strings.Contains(table, "chain rejects {\n\t\ttype filter hook output priority 0; policy accept;\n\t\tmeta l4proto tcp ct state new ct mark & 0x20000000 == 0x20000000 reject with tcp reset\n\t\tmeta l4proto udp ct state new ct mark & 0x20000000 == 0x20000000 drop\n\t}\n") {
 		t.Errorf("the table of rules that reject has no reject chain:\n%s", table)
 	}
 	if table := replaceTable(ipv4, mark.Mark{}, rules[2:], true); strings.Contains(table, "chain rejects") {
