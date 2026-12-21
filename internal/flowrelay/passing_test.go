@@ -2,11 +2,15 @@ package flowrelay
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -222,6 +226,245 @@ func TestEscapeRelaysADialOfNoSocketOfItsOwnOverLoopback(t *testing.T) {
 				t.Fatalf("read %d bytes, %v after a half-close the echo passes on, want io.EOF", n, err)
 			}
 		})
+	}
+}
+
+func TestEscapeHandsOverTheUDPSocketsTheHelperOpened(t *testing.T) {
+	if !canPassSockets {
+		t.Skip("sockets do not pass here")
+	}
+	echo := testUDPEcho(t)
+	escape := &Escape{}
+	capture := newTestCapture()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	up := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, tproxy.DefaultConfig(), nil, Options{Run: capture.run, Escape: escape, Up: func(string) { close(up) }})
+	}()
+	testWithin(t, up, "the capture up")
+	connected, err := escape.DialContext(context.Background(), "udp4", echo.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connected.Close()
+	if _, ok := connected.(*net.UDPConn); !ok || connected.RemoteAddr().String() != echo.String() {
+		t.Fatalf("the escaped connected UDP is a %T to %v, want the *net.UDPConn the helper dialed to %s", connected, connected.RemoteAddr(), echo)
+	}
+	listened, err := escape.ListenPacket(context.Background(), "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listened.Close()
+	named, ok := listened.(*namedPacketConn)
+	if !ok {
+		t.Fatalf("the escaped UDP socket is a %T, want a *namedPacketConn", listened)
+	}
+	_, _, opened := capture.recorded()
+	if named.LocalAddr().(*net.UDPAddr).Port == 0 || !slices.Equal(opened, []string{"udp4 127.0.0.1:0"}) {
+		t.Fatalf("the escaped UDP socket is on %v after the helper listened on %q, want the socket the helper opened", named.LocalAddr(), opened)
+	}
+	// The sockets are this process's: they outlive the helper.
+	cancel()
+	testWithin(t, done, "the return of Serve")
+	buf := make([]byte, 16)
+	connected.SetDeadline(time.Now().Add(testWait))
+	connected.Write([]byte("dialed"))
+	if n, err := connected.Read(buf); err != nil || string(buf[:n]) != "dialed" {
+		t.Fatalf("echo over the passed connected UDP after the helper stopped = %q, %v", buf[:n], err)
+	}
+	listened.SetDeadline(time.Now().Add(testWait))
+	if _, err := listened.WriteTo([]byte("listened"), net.UDPAddrFromAddrPort(echo)); err != nil {
+		t.Fatal(err)
+	}
+	if n, from, err := listened.ReadFrom(buf); err != nil || string(buf[:n]) != "listened" || from.String() != echo.String() {
+		t.Fatalf("echo over the passed UDP socket after the helper stopped = %q from %v, %v; want listened from %s", buf[:n], from, err, echo)
+	}
+}
+
+func TestEscapeRelaysUDPOfNoSocketOfItsOwnOverLoopback(t *testing.T) {
+	for _, passing := range []bool{true, false} {
+		t.Run(map[bool]string{true: "passed", false: "over loopback"}[passing], func(t *testing.T) {
+			if !passing {
+				testWithoutPassing(t)
+			}
+			echo := testUDPEcho(t)
+			escape := &Escape{}
+			capture := newTestCapture()
+			relayer := capture.relayer()
+			relayer.Dialer = netflow.DialFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
+				var d net.Dialer
+				conn, err := d.DialContext(ctx, network, address)
+				if err != nil {
+					return nil, err
+				}
+				return testWrappedUDP{conn.(*net.UDPConn)}, nil
+			})
+			relayer.PacketListener = netflow.ListenPacketFunc(func(ctx context.Context, network, address string) (net.PacketConn, error) {
+				var lc net.ListenConfig
+				conn, err := lc.ListenPacket(ctx, network, address)
+				if err != nil {
+					return nil, err
+				}
+				return testWrappedUDP{conn.(*net.UDPConn)}, nil
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			up := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				done <- Serve(ctx, tproxy.DefaultConfig(), nil, Options{Run: relayer.Run, Escape: escape, Up: func(string) { close(up) }})
+			}()
+			defer func() {
+				cancel()
+				testWithin(t, done, "the return of Serve")
+			}()
+			testWithin(t, up, "the capture up")
+			buf := make([]byte, 16)
+			connected, err := escape.DialContext(context.Background(), "udp4", echo.String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer connected.Close()
+			if _, ok := connected.(*frameConn); !ok || connected.RemoteAddr().String() != echo.String() {
+				t.Fatalf("the escaped connected UDP is a %T to %v, want a *frameConn to %s", connected, connected.RemoteAddr(), echo)
+			}
+			connected.SetDeadline(time.Now().Add(testWait))
+			connected.Write([]byte("dialed"))
+			if n, err := connected.Read(buf); err != nil || string(buf[:n]) != "dialed" {
+				t.Fatalf("echo over the escaped connected UDP = %q, %v", buf[:n], err)
+			}
+			listened, err := escape.ListenPacket(context.Background(), "udp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listened.Close()
+			if _, ok := listened.(*frameConn); !ok {
+				t.Fatalf("the escaped UDP socket is a %T, want a *frameConn", listened)
+			}
+			listened.SetDeadline(time.Now().Add(testWait))
+			listened.WriteTo([]byte("listened"), net.UDPAddrFromAddrPort(echo))
+			if n, from, err := listened.ReadFrom(buf); err != nil || string(buf[:n]) != "listened" || from.String() != echo.String() {
+				t.Fatalf("echo over the escaped UDP socket = %q from %v, %v; want listened from %s", buf[:n], from, err, echo)
+			}
+		})
+	}
+}
+
+// testListenerTo is a PacketListenerTo that says the destination each socket was opened for.
+type testListenerTo struct {
+	mu         sync.Mutex
+	listened   []string
+	listenedTo []string
+}
+
+func (l *testListenerTo) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	l.mu.Lock()
+	l.listened = append(l.listened, network+" "+address)
+	l.mu.Unlock()
+	var lc net.ListenConfig
+	return lc.ListenPacket(ctx, network, address)
+}
+
+func (l *testListenerTo) ListenPacketTo(ctx context.Context, network, address, destination string) (net.PacketConn, error) {
+	l.mu.Lock()
+	l.listenedTo = append(l.listenedTo, network+" "+address+" to "+destination)
+	l.mu.Unlock()
+	var lc net.ListenConfig
+	return lc.ListenPacket(ctx, network, address)
+}
+
+func TestEscapeListensForADestinationWithAPacketListenerTo(t *testing.T) {
+	t.Run("passed", testEscapeListensForADestinationWithAPacketListenerTo)
+	t.Run("over loopback", func(t *testing.T) {
+		testWithoutPassing(t)
+		testEscapeListensForADestinationWithAPacketListenerTo(t)
+	})
+}
+
+func testEscapeListensForADestinationWithAPacketListenerTo(t *testing.T) {
+	echo := testUDPEcho(t)
+	escape := &Escape{}
+	listener := &testListenerTo{}
+	relayer := newTestCapture().relayer()
+	relayer.PacketListener = listener
+	ctx, cancel := context.WithCancel(context.Background())
+	up := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, tproxy.DefaultConfig(), nil, Options{Run: relayer.Run, Escape: escape, Up: func(string) { close(up) }})
+	}()
+	defer func() {
+		cancel()
+		testWithin(t, done, "the return of Serve")
+	}()
+	testWithin(t, up, "the capture up")
+	to, err := escape.ListenPacketTo(context.Background(), "udp4", "127.0.0.1:0", echo.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer to.Close()
+	plain, err := escape.ListenPacket(context.Background(), "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Close()
+	buf := make([]byte, 16)
+	for _, conn := range []net.PacketConn{to, plain} {
+		conn.SetDeadline(time.Now().Add(testWait))
+		if _, err := conn.WriteTo([]byte("udp"), net.UDPAddrFromAddrPort(echo)); err != nil {
+			t.Fatal(err)
+		}
+		if n, from, err := conn.ReadFrom(buf); err != nil || string(buf[:n]) != "udp" || from.String() != echo.String() {
+			t.Fatalf("echo over the escaped UDP = %q from %v, %v; want udp from %s", buf[:n], from, err, echo)
+		}
+	}
+	listener.mu.Lock()
+	defer listener.mu.Unlock()
+	wantTo := []string{"udp4 127.0.0.1:0 to " + echo.String()}
+	if !slices.Equal(listener.listenedTo, wantTo) || !slices.Equal(listener.listened, []string{"udp4 127.0.0.1:0"}) {
+		t.Fatalf("the helper listened %q and for destinations %q, want [udp4 127.0.0.1:0] and %q", listener.listened, listener.listenedTo, wantTo)
+	}
+}
+
+// testWrappedUDP is a UDP socket that is no *net.UDPConn: the helper cannot pass its socket.
+type testWrappedUDP struct{ *net.UDPConn }
+
+func TestNamedPacketConnResolvesANameOverTheEscape(t *testing.T) {
+	echo := testUDPEcho(t)
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		mu       sync.Mutex
+		resolved []string
+	)
+	named := &namedPacketConn{UDPConn: conn, network: "udp4", resolver: &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		resolved = append(resolved, network+" "+address)
+		return nil, errors.New("no resolver in the test")
+	}}}
+	defer named.Close()
+	named.SetDeadline(time.Now().Add(testWait))
+	buf := make([]byte, 16)
+	// localhost resolves from the hosts file, an address needs no resolver at all.
+	for _, to := range []net.Addr{relayAddr{"udp", fmt.Sprintf("localhost:%d", echo.Port())}, relayAddr{"udp", echo.String()}} {
+		if _, err := named.WriteTo([]byte("udp"), to); err != nil {
+			t.Fatal(err)
+		}
+		if n, from, err := named.ReadFrom(buf); err != nil || string(buf[:n]) != "udp" || from.String() != echo.String() {
+			t.Fatalf("echo to %s = %q from %v, %v; want udp from %s", to, buf[:n], from, err, echo)
+		}
+	}
+	// A name the hosts file does not know is asked over the dial of the resolver, the escape.
+	_, err = named.WriteTo([]byte("udp"), relayAddr{"udp", "unknown.invalid:53"})
+	mu.Lock()
+	defer mu.Unlock()
+	if err == nil || len(resolved) == 0 {
+		t.Fatalf("a send to an unknown name = %v after the resolver dialed %q, want an error after a dial", err, resolved)
 	}
 }
 

@@ -22,11 +22,11 @@ import (
 //
 // A connection starts with a header: the secret, an op, then strings of a byte of length each.
 //   - opFlow, from the helper to the process: a captured flow, with its network, target and client; the process answers it with a status byte, statusOK to accept, or how the flow is refused, see writeRefusal.
-//   - opDial and opListen, from the process to the helper: a socket out of the capture, with its network and address; the helper answers with a status byte, then the local and remote address of the socket, or the error.
+//   - opDial and opListen, from the process to the helper: a socket out of the capture, with its network and address, and for opListen the destination of its first datagram, "" when the process does not say; the helper answers with a status byte, then the local and remote address of the socket, or the error.
 //   - opUpdate, from the process to the helper, with no fields: the Config of Capture.Update follows as the flags of configArgs, see writeUpdate; the helper answers with a status byte, and the error after statusFailed, see writeResult.
 //
 // After an accepted answer a TCP connection carries the bytes of the flow or socket, and a reset of either end resets the other; a UDP one carries frames: a uint16 length, then a string of the address and the datagram.
-// Over the Unix sockets of passing.go, where sockets pass, a TCP flow and a TCP opDial carry the socket itself after an accepted answer in place of its bytes.
+// Over the Unix sockets of passing.go, where sockets pass, a TCP flow, an opDial and an opListen carry the socket itself after an accepted answer in place of its bytes or frames.
 
 const (
 	opFlow   byte = 'f'
