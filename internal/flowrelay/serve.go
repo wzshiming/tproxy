@@ -235,8 +235,7 @@ func (c *Capture) Update(ctx context.Context, cfg tproxy.Config) error {
 		return fmt.Errorf("tproxy: the capture stopped: %w", net.ErrClosed)
 	default:
 	}
-	var d net.Dialer
-	stream, err := d.DialContext(ctx, "tcp", c.addr)
+	stream, err := dialLoopback(ctx, c.addr)
 	if err != nil {
 		return fmt.Errorf("tproxy: reach the helper with administrator privileges: %w", err)
 	}
@@ -692,8 +691,7 @@ func (r *flowRelay) dial(ctx context.Context, network string) (conn net.Conn, re
 			return conn, sync.OnceFunc(func() { far.Close() }), nil
 		}
 	}
-	var d net.Dialer
-	conn, err = d.DialContext(ctx, "tcp", r.addr)
+	conn, err = dialLoopback(ctx, r.addr)
 	return conn, func() {}, err
 }
 
