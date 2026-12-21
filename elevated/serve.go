@@ -130,6 +130,7 @@ type Relayer struct {
 	// Update changes the rules of the Capture of Open to those of the Config of Capture.Update, less the UDP of more than one port as for Open; nil means tproxy.Capture.Update.
 	Update func(context.Context, *tproxy.Capture, tproxy.Config) error
 	// Dialer and PacketListener open the sockets of Escape, which the capture has to leave alone; nil means a bypass.Dialer and a bypass.ListenConfig of the Mark of the Config.
+	// A PacketListener that is a PacketListenerTo as well opens the sockets of Escape.ListenPacketTo, and ListenPacket those of Escape.ListenPacket.
 	Dialer         netflow.Dialer
 	PacketListener netflow.PacketListener
 }
@@ -139,8 +140,13 @@ func (r Relayer) Run(ctx context.Context, args []string, out io.Writer) error {
 	return flowrelay.Relayer(r).Run(ctx, args, out)
 }
 
+// PacketListenerTo is a netflow.PacketListener whose socket depends on the destination of its first datagram, as one bound to the interface that reaches it, see Relayer.
+type PacketListenerTo = flowrelay.PacketListenerTo
+
 // Escape opens the sockets of the process that calls Serve out of its capture: through the helper, whose sockets are those of package bypass, which the capture leaves alone, while the capture is up, and directly otherwise, when nothing is captured.
-// The handler of Serve reaches the targets of its flows with it, a netflow.Dialer and a netflow.PacketListener, and so does anything else of the process whose traffic the rules would capture. A socket stays with the helper it was opened through, and fails once that helper stops.
+// The handler of Serve reaches the targets of its flows with it, a netflow.Dialer and a netflow.PacketListener, and so does anything else of the process whose traffic the rules would capture.
+// Where sockets pass from one process to another, Linux and macOS, a socket is the very socket the helper opened, handed over to this process, which outlives the helper, and whose bytes and datagrams no other process copies.
+// Elsewhere, Windows, the socket stays with the helper it was opened through, which relays it over loopback, and fails once that helper stops.
 // Its zero value dials directly. It is safe for concurrent use.
 type Escape struct {
 	e flowrelay.Escape
@@ -152,12 +158,19 @@ func (e *Escape) Relayed() bool {
 }
 
 // DialContext dials address on network, "tcp" or "udp" with or without a family, out of the capture.
-// The conn of a TCP connection through the helper half-closes with CloseWrite and resets the connection with Reset, both passed on to the target; that of UDP carries a datagram in each Write and Read.
+// Through the helper, the conn is the *net.TCPConn or the *net.UDPConn of the socket the helper dialed where sockets pass, see Escape; otherwise that of TCP half-closes with CloseWrite and resets the connection with Reset, both passed on to the target, and that of UDP carries a datagram in each Write and Read.
 func (e *Escape) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	return e.e.DialContext(ctx, network, address)
 }
 
-// ListenPacket opens a UDP socket on network and address out of the capture. Through the helper, a datagram may be sent to a name, which the helper resolves, and one is at most 65535 bytes with its address.
+// ListenPacket opens a UDP socket on network and address out of the capture.
+// Through the helper, a datagram may be sent to a name, an address of another type than *net.UDPAddr, which the resolver of Go resolves over sockets of the escape.
+// Where sockets pass, see Escape, the conn holds the *net.UDPConn of the socket the helper opened, and otherwise a datagram is at most 65535 bytes with its address.
 func (e *Escape) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
 	return e.e.ListenPacket(ctx, network, address)
+}
+
+// ListenPacketTo is ListenPacket for datagrams to destination, an address or a name and its port, which the helper opens the socket for with the ListenPacketTo of its PacketListener when that is a PacketListenerTo, see Relayer; "" is ListenPacket.
+func (e *Escape) ListenPacketTo(ctx context.Context, network, address, destination string) (net.PacketConn, error) {
+	return e.e.ListenPacketTo(ctx, network, address, destination)
 }

@@ -562,8 +562,16 @@ type Relayer struct {
 	// Update changes the rules of the Capture of Open to those of the Config of Capture.Update, less the UDP of more than one port as for Open; nil means tproxy.Capture.Update.
 	Update func(context.Context, *tproxy.Capture, tproxy.Config) error
 	// Dialer and PacketListener open the sockets of Escape, which the capture has to leave alone; nil means a bypass.Dialer and a bypass.ListenConfig of the Mark of the Config.
+	// A PacketListener that is a PacketListenerTo as well opens the sockets of Escape.ListenPacketTo, and ListenPacket those of Escape.ListenPacket.
 	Dialer         netflow.Dialer
 	PacketListener netflow.PacketListener
+}
+
+// PacketListenerTo is a netflow.PacketListener whose socket depends on the destination of its first datagram, as one bound to the interface that reaches it, see Relayer.
+type PacketListenerTo interface {
+	netflow.PacketListener
+	// ListenPacketTo opens a UDP socket on network and address for datagrams to destination, an address or a name and its port.
+	ListenPacketTo(ctx context.Context, network, address, destination string) (net.PacketConn, error)
 }
 
 // Run is the helper of Serve with the parts of r: it opens the capture its args describe, relays each of its flows to the process that called Serve, opens the sockets of Escape out of the capture, and updates the capture as Capture.Update asks, until ctx ends.
@@ -837,7 +845,11 @@ func (s *socketService) serveConn(ctx context.Context, conn net.Conn) {
 		conn.Close()
 		return
 	}
-	fields, err := readFields(conn, 2)
+	n := 2
+	if op == opListen {
+		n = 3
+	}
+	fields, err := readFields(conn, n)
 	if err != nil {
 		conn.Close()
 		return
@@ -865,7 +877,12 @@ func (s *socketService) serveConn(ctx context.Context, conn net.Conn) {
 				return
 			}
 			// A connected socket sends to its peer whatever the address.
-			pumpPackets(newFrameConn(conn, nil, nil), connectedPacketConn{connected, out}, sameAddr)
+			packets := connectedPacketConn{connected, out}
+			if uc, ok := conn.(*net.UnixConn); ok {
+				handOffPackets(ctx, uc, out, packets, sameAddr)
+				return
+			}
+			pumpPackets(newFrameConn(conn, nil, nil), packets, sameAddr)
 			return
 		}
 		if uc, ok := conn.(*net.UnixConn); ok {
@@ -874,7 +891,12 @@ func (s *socketService) serveConn(ctx context.Context, conn net.Conn) {
 		}
 		pipe(conn, out)
 	case opListen:
-		out, err := s.listen.ListenPacket(ctx, network, address)
+		var out net.PacketConn
+		if to, ok := s.listen.(PacketListenerTo); ok && fields[2] != "" {
+			out, err = to.ListenPacketTo(ctx, network, address, fields[2])
+		} else {
+			out, err = s.listen.ListenPacket(ctx, network, address)
+		}
 		if err != nil {
 			writeAnswer(conn, nil, nil, err)
 			conn.Close()
@@ -883,6 +905,10 @@ func (s *socketService) serveConn(ctx context.Context, conn net.Conn) {
 		if err := writeAnswer(conn, out.LocalAddr(), nil, nil); err != nil {
 			out.Close()
 			conn.Close()
+			return
+		}
+		if uc, ok := conn.(*net.UnixConn); ok {
+			handOffPackets(ctx, uc, out, out, s.resolveUDP(ctx, network))
 			return
 		}
 		pumpPackets(newFrameConn(conn, nil, nil), out, s.resolveUDP(ctx, network))
@@ -904,8 +930,25 @@ func (c connectedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	return n, c.conn.RemoteAddr(), err
 }
 
-// resolveUDP returns a func that returns an address as a *net.UDPAddr a socket of network can send to, resolving a name with the resolver of Go over the sockets of the dialer, which the capture leaves alone: a query of the resolver of the system could be captured.
+// resolveUDP returns a func that returns an address as a *net.UDPAddr a socket of network can send to, see lookupUDP, resolving a name over the sockets of the dialer, which the capture leaves alone; an address it cannot resolve stays as it is.
 func (s *socketService) resolveUDP(ctx context.Context, network string) func(net.Addr) net.Addr {
+	resolver := &net.Resolver{PreferGo: true, Dial: s.dialer.DialContext}
+	return func(addr net.Addr) net.Addr {
+		if resolved, err := lookupUDP(ctx, resolver, network, addr); err == nil {
+			return resolved
+		}
+		return addr
+	}
+}
+
+// lookupUDP returns addr as a *net.UDPAddr a socket of network can send to, resolving the name of an address of another type with resolver, which is the resolver of Go over sockets the capture leaves alone: a query of the resolver of the system could be captured.
+func lookupUDP(ctx context.Context, resolver *net.Resolver, network string, addr net.Addr) (*net.UDPAddr, error) {
+	if a, ok := addr.(*net.UDPAddr); ok {
+		return a, nil
+	}
+	if addr == nil {
+		return nil, errors.New("tproxy: no address to send the datagram to")
+	}
 	family := "ip"
 	switch network {
 	case "udp4":
@@ -913,25 +956,22 @@ func (s *socketService) resolveUDP(ctx context.Context, network string) func(net
 	case "udp6":
 		family = "ip6"
 	}
-	resolver := &net.Resolver{PreferGo: true, Dial: s.dialer.DialContext}
-	return func(addr net.Addr) net.Addr {
-		if _, ok := addr.(*net.UDPAddr); ok || addr == nil {
-			return addr
-		}
-		host, port, err := net.SplitHostPort(addr.String())
-		if err != nil {
-			return addr
-		}
-		ctx, cancel := context.WithTimeout(ctx, headerTimeout)
-		defer cancel()
-		ips, err := resolver.LookupNetIP(ctx, family, host)
-		if err != nil || len(ips) == 0 {
-			return addr
-		}
-		n, err := resolver.LookupPort(ctx, "udp", port)
-		if err != nil {
-			return addr
-		}
-		return net.UDPAddrFromAddrPort(netip.AddrPortFrom(ips[0].Unmap(), uint16(n)))
+	host, port, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, headerTimeout)
+	defer cancel()
+	ips, err := resolver.LookupNetIP(ctx, family, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	}
+	n, err := resolver.LookupPort(ctx, "udp", port)
+	if err != nil {
+		return nil, err
+	}
+	return net.UDPAddrFromAddrPort(netip.AddrPortFrom(ips[0].Unmap(), uint16(n))), nil
 }

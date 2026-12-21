@@ -12,13 +12,13 @@ import (
 	"time"
 )
 
-// Where sockets can pass, see canPassSockets, the helper listens on a Unix socket as well, in a directory of its own, and the TCP of the relay goes over Unix sockets: a TCP flow and a TCP socket of Escape are passed as the socket itself, so that neither the process nor the helper copies their bytes.
+// Where sockets can pass, see canPassSockets, the helper listens on a Unix socket as well, in a directory of its own, and the TCP flows and the sockets of Escape go over Unix sockets: a TCP flow and a socket of Escape are passed as the socket itself, so that neither the process nor the helper copies their bytes or datagrams.
 //
 // The process opens the Unix socket of the helper, the path of which the hello of the helper says after its secret:
-//   - for each TCP socket of Escape, with opDial as over loopback;
+//   - for each socket of Escape, with opDial or opListen as over loopback;
 //   - once, with opFlows and no fields, for the flows: over this channel the helper passes it one end of a fresh socket pair for each TCP flow, with passedFlow, which then starts as a connection of opFlow over loopback does.
 //
-// After an accepted answer of a TCP flow or of an opDial comes, in place of the bytes, a single byte with the socket, which the process acknowledges with passAck, see handOff.
+// After an accepted answer of a TCP flow, of an opDial or of an opListen comes, in place of the bytes or the frames, a single byte with the socket, which the process acknowledges with passAck, see handOff and handOffPackets.
 //
 // The end that passes a socket keeps it open until the other end has it, the process answering the flow over the socket pair or acknowledging the socket:
 // a socket that only a message in flight refers to may be taken for garbage by the BSD kernel of macOS, which collects the sockets in flight, and flushes what it received.
@@ -31,8 +31,8 @@ const (
 	passedFlow byte = 'n'
 	// passedSocket comes with the very socket of the flow or of the dial.
 	passedSocket byte = 'p'
-	// passedRelay comes with one end of a loopback TCP connection whose other end the helper relays the flow or the dial over, for a conn that is no TCP socket of its own: a flow whose first bytes the capture sniffed.
-	// A half-close and a reset pass on over it as they do over loopback.
+	// passedRelay comes with one end of a loopback TCP connection whose other end the helper relays the flow or the socket over, for one that is no socket of its own: a flow whose first bytes the capture sniffed, or a socket of a dialer or a listener of a test.
+	// A half-close and a reset of TCP pass on over it as they do over loopback, the datagrams of UDP in frames.
 	passedRelay byte = 'r'
 	// passAck acknowledges a socket passed with passedSocket or passedRelay.
 	passAck byte = 'a'
@@ -44,8 +44,8 @@ const (
 	channelWait = time.Second
 )
 
-// errMalformedPass is the error of a pass of something else than a TCP connection.
-var errMalformedPass = errors.New("tproxy: the helper passed something else than a TCP connection")
+// errMalformedPass is the error of a pass of something else than the socket asked for.
+var errMalformedPass = errors.New("tproxy: the helper passed something else than the socket asked for")
 
 // passSockets is canPassSockets, which a test turns off to relay over loopback where sockets could pass.
 var passSockets = canPassSockets
@@ -220,23 +220,87 @@ func pass(uc *net.UnixConn, kind byte, conn syscall.Conn) error {
 	return nil
 }
 
-// receiveTCP receives the socket handOff passed over uc, acknowledges it, and closes uc: it returns the byte it came with, and its TCP connection.
-func receiveTCP(uc *net.UnixConn) (byte, *net.TCPConn, error) {
+// handOffPackets passes the UDP socket of Escape over uc, which it closes, to the process, which uses it from then on: the socket of conn, a *net.UDPConn, which conn holds no more, and otherwise one end of a loopback connection, whose other end it relays the datagrams of pc over in frames, sending them to the address toPC returns, until either ends or ctx ends.
+// pc is conn as a net.PacketConn, the socket of a dial sending to its peer whatever the address.
+func handOffPackets(ctx context.Context, uc *net.UnixConn, conn io.Closer, pc net.PacketConn, toPC func(net.Addr) net.Addr) {
+	if c, ok := conn.(*net.UDPConn); ok {
+		pass(uc, passedSocket, c)
+		uc.Close()
+		c.Close()
+		return
+	}
+	near, far, err := loopbackPair()
+	if err != nil {
+		uc.Close()
+		conn.Close()
+		return
+	}
+	err = pass(uc, passedRelay, far)
+	uc.Close()
+	far.Close()
+	if err != nil {
+		near.Close()
+		conn.Close()
+		return
+	}
+	stop := context.AfterFunc(ctx, func() {
+		near.Close()
+		conn.Close()
+	})
+	defer stop()
+	pumpPackets(newFrameConn(near, nil, nil), pc, toPC)
+}
+
+// receivePassed receives the socket handOff or handOffPackets passed over uc, acknowledges it, and closes uc: it returns the byte it came with, and its conn.
+func receivePassed(uc *net.UnixConn) (byte, net.Conn, error) {
 	defer uc.Close()
 	kind, conn, err := receiveSocket(uc)
 	if err != nil {
 		return 0, nil, err
 	}
-	tc, ok := conn.(*net.TCPConn)
-	if !ok || (kind != passedSocket && kind != passedRelay) {
+	if kind != passedSocket && kind != passedRelay {
 		conn.Close()
 		return 0, nil, errMalformedPass
 	}
 	if _, err := uc.Write([]byte{passAck}); err != nil {
-		tc.Close()
+		conn.Close()
 		return 0, nil, err
 	}
+	return kind, conn, nil
+}
+
+// receiveTCP is receivePassed of a TCP connection, which a relay is as well.
+func receiveTCP(uc *net.UnixConn) (byte, *net.TCPConn, error) {
+	kind, conn, err := receivePassed(uc)
+	if err != nil {
+		return 0, nil, err
+	}
+	tc, ok := conn.(*net.TCPConn)
+	if !ok {
+		conn.Close()
+		return 0, nil, errMalformedPass
+	}
 	return kind, tc, nil
+}
+
+// receivePackets is receivePassed of a UDP socket: the *net.UDPConn of the socket itself, or else a frameConn over the relay, with local and remote as its addresses.
+func receivePackets(uc *net.UnixConn, local, remote net.Addr) (net.Conn, error) {
+	kind, conn, err := receivePassed(uc)
+	if err != nil {
+		return nil, err
+	}
+	switch c := conn.(type) {
+	case *net.UDPConn:
+		if kind == passedSocket {
+			return c, nil
+		}
+	case *net.TCPConn:
+		if kind == passedRelay {
+			return newFrameConn(c, local, remote), nil
+		}
+	}
+	conn.Close()
+	return nil, errMalformedPass
 }
 
 // loopbackPair returns both ends of a fresh TCP connection over loopback.
