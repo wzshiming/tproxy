@@ -2,7 +2,6 @@ package flowrelay
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +16,7 @@ import (
 	"github.com/wzshiming/netflow"
 	"github.com/wzshiming/netflow/flowtest"
 	"github.com/wzshiming/tproxy"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 // testWithoutPassing relays the TCP over loopback for the rest of the test, as where sockets cannot pass.
@@ -431,27 +431,76 @@ func testEscapeListensForADestinationWithAPacketListenerTo(t *testing.T) {
 // testWrappedUDP is a UDP socket that is no *net.UDPConn: the helper cannot pass its socket.
 type testWrappedUDP struct{ *net.UDPConn }
 
+// testDNS is a DNS server on loopback that answers echo.test with 127.0.0.1, and any other name with NXDOMAIN.
+func testDNS(t *testing.T) string {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, from, err := conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var p dnsmessage.Parser
+			header, err := p.Start(buf[:n])
+			if err != nil {
+				continue
+			}
+			question, err := p.Question()
+			if err != nil {
+				continue
+			}
+			header.Response, header.Authoritative = true, true
+			b := dnsmessage.NewBuilder(nil, header)
+			b.EnableCompression()
+			b.StartQuestions()
+			b.Question(question)
+			b.StartAnswers()
+			switch {
+			case question.Name.String() != "echo.test.":
+				header.RCode = dnsmessage.RCodeNameError
+				b = dnsmessage.NewBuilder(nil, header)
+				b.StartQuestions()
+				b.Question(question)
+			case question.Type == dnsmessage.TypeA:
+				b.AResource(dnsmessage.ResourceHeader{Name: question.Name, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: [4]byte{127, 0, 0, 1}})
+			}
+			if msg, err := b.Finish(); err == nil {
+				conn.WriteTo(msg, from)
+			}
+		}
+	}()
+	return conn.LocalAddr().String()
+}
+
 func TestNamedPacketConnResolvesANameOverTheEscape(t *testing.T) {
 	echo := testUDPEcho(t)
+	dns := testDNS(t)
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var (
 		mu       sync.Mutex
-		resolved []string
+		resolved int
 	)
-	named := &namedPacketConn{UDPConn: conn, network: "udp4", resolver: &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+	// The dial of the resolver is that of the escape, here one that reaches the DNS server of the test.
+	named := &namedPacketConn{UDPConn: conn, network: "udp4", resolver: &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 		mu.Lock()
-		defer mu.Unlock()
-		resolved = append(resolved, network+" "+address)
-		return nil, errors.New("no resolver in the test")
+		resolved++
+		mu.Unlock()
+		var d net.Dialer
+		return d.DialContext(ctx, network, dns)
 	}}}
 	defer named.Close()
 	named.SetDeadline(time.Now().Add(testWait))
 	buf := make([]byte, 16)
-	// localhost resolves from the hosts file, an address needs no resolver at all.
-	for _, to := range []net.Addr{relayAddr{"udp", fmt.Sprintf("localhost:%d", echo.Port())}, relayAddr{"udp", echo.String()}} {
+	for _, to := range []net.Addr{relayAddr{"udp", fmt.Sprintf("echo.test:%d", echo.Port())}, relayAddr{"udp", echo.String()}, net.UDPAddrFromAddrPort(echo)} {
 		if _, err := named.WriteTo([]byte("udp"), to); err != nil {
 			t.Fatal(err)
 		}
@@ -459,12 +508,13 @@ func TestNamedPacketConnResolvesANameOverTheEscape(t *testing.T) {
 			t.Fatalf("echo to %s = %q from %v, %v; want udp from %s", to, buf[:n], from, err, echo)
 		}
 	}
-	// A name the hosts file does not know is asked over the dial of the resolver, the escape.
-	_, err = named.WriteTo([]byte("udp"), relayAddr{"udp", "unknown.invalid:53"})
 	mu.Lock()
-	defer mu.Unlock()
-	if err == nil || len(resolved) == 0 {
-		t.Fatalf("a send to an unknown name = %v after the resolver dialed %q, want an error after a dial", err, resolved)
+	if resolved == 0 {
+		t.Error("echo.test was resolved without the dial of the resolver, want over it")
+	}
+	mu.Unlock()
+	if _, err := named.WriteTo([]byte("udp"), relayAddr{"udp", "unknown.test:53"}); err == nil {
+		t.Fatal("a send to an unknown name succeeded, want the error of its lookup")
 	}
 }
 
