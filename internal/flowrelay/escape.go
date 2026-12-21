@@ -110,7 +110,7 @@ func (e *Escape) open(ctx context.Context, h helper, op byte, network, address s
 		stream, err = d.DialContext(ctx, "unix", h.unix)
 	}
 	if stream == nil {
-		stream, err = dialLoopback(ctx, h.addr)
+		stream, err = d.DialContext(ctx, "tcp", h.addr)
 	}
 	if err != nil {
 		return nil, "", "", fmt.Errorf("tproxy: reach the helper with administrator privileges: %w", err)
