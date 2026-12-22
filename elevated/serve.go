@@ -16,8 +16,12 @@ import (
 type Options struct {
 	// Serve tunes the tproxy.Serve of the helper, and its AnswerTimeout and Logger those of the flows here as well: AnswerTimeout bounds how long the handler may leave a flow unanswered, and Logger reports such a flow and, without Log, what the helper logs.
 	Serve tproxy.Options
-	// Escape, unless nil, opens the sockets of this process through the helper while it is up, see Escape. The handler reaches the targets of its flows with it.
+	// Escape, unless nil, opens the sockets of this process out of the capture while the helper is up, see Escape. The handler reaches the targets of its flows with it.
 	Escape *Escape
+	// Dialer and PacketListener open the sockets of Escape in this process on Windows, which needs no administrator privileges for them, in place of those of the helper; nil means a bypass.Dialer and a bypass.ListenConfig of the Mark of the Config. They are not used elsewhere.
+	// The capture has to leave their sockets alone. A PacketListener that is a PacketListenerTo as well opens the sockets of Escape.ListenPacketTo.
+	Dialer         netflow.Dialer
+	PacketListener netflow.PacketListener
 	// Up, unless nil, is called once with the backend of the capture once it is open.
 	Up func(backend string)
 	// Log, unless nil, is called with each line the helper logs, those of its tproxy.Serve among them; nil logs them with Serve.Logger.
@@ -41,6 +45,8 @@ func (opts Options) relay() flowrelay.Options {
 	}
 	o := flowrelay.Options{
 		Serve:              opts.Serve,
+		Dialer:             opts.Dialer,
+		PacketListener:     opts.PacketListener,
 		Up:                 opts.Up,
 		Log:                opts.Log,
 		DropUnsupportedUDP: opts.DropUnsupportedUDP,
@@ -57,7 +63,7 @@ func (opts Options) relay() flowrelay.Options {
 // Serve captures the traffic cfg describes in a helper with administrator privileges, see Run, and serves each of its flows with handler in this process, until ctx ends or the capture stops.
 // The helper opens the capture with tproxy.Open and serves it with tproxy.Serve, relaying each flow to this process over loopback, so handler is that of this process, with its state, whether the helper runs in a child or in this very process:
 // a TCP flow is a stream, half-closes and resets passed on both ways, and a UDP flow carries its datagrams with the addresses they were sent to and from; a flow refused with Reject, Drop or RejectICMP is refused so in the helper.
-// The sockets handler and the rest of this process open while the traffic is captured have to stay out of the capture: opts.Escape opens them through the helper, whose sockets are those of package bypass of cfg.Mark.
+// The sockets handler and the rest of this process open while the traffic is captured have to stay out of the capture: opts.Escape opens them through the helper, or in this process on Windows, as those of package bypass of cfg.Mark.
 // The program has to dispatch Command to Helper with RunRelay, see the package documentation. Serve is Start, then Capture.Wait; Start returns a Capture whose rules can be changed while it is served.
 //
 // It returns ctx.Err() once ctx ends, and otherwise why the capture stopped: ErrDenied when the user declined the administrator prompt, and an error with what the helper said last when it failed and said why.
@@ -129,7 +135,7 @@ type Relayer struct {
 	Serve func(context.Context, *tproxy.Capture, netflow.Handler, tproxy.Options) error
 	// Update changes the rules of the Capture of Open to those of the Config of Capture.Update, less the UDP of more than one port as for Open; nil means tproxy.Capture.Update.
 	Update func(context.Context, *tproxy.Capture, tproxy.Config) error
-	// Dialer and PacketListener open the sockets of Escape, which the capture has to leave alone; nil means a bypass.Dialer and a bypass.ListenConfig of the Mark of the Config.
+	// Dialer and PacketListener open the sockets of Escape, but on Windows, see Options.Dialer, which the capture has to leave alone; nil means a bypass.Dialer and a bypass.ListenConfig of the Mark of the Config.
 	// A PacketListener that is a PacketListenerTo as well opens the sockets of Escape.ListenPacketTo, and ListenPacket those of Escape.ListenPacket.
 	Dialer         netflow.Dialer
 	PacketListener netflow.PacketListener
@@ -145,14 +151,15 @@ type PacketListenerTo = flowrelay.PacketListenerTo
 
 // Escape opens the sockets of the process that calls Serve out of its capture: through the helper, whose sockets are those of package bypass, which the capture leaves alone, while the capture is up, and directly otherwise, when nothing is captured.
 // The handler of Serve reaches the targets of its flows with it, a netflow.Dialer and a netflow.PacketListener, and so does anything else of the process whose traffic the rules would capture.
-// Where sockets pass from one process to another, Linux and macOS, a socket is the very socket the helper opened, handed over to this process, which outlives the helper, and whose bytes and datagrams no other process copies.
-// Elsewhere, Windows, the socket stays with the helper it was opened through, which relays it over loopback, and fails once that helper stops.
+// A socket is one of this process, which outlives the helper, and whose bytes and datagrams no other process copies: on Linux and macOS the very socket the helper opened, handed over to this process,
+// and on Windows, where a socket stays out of the capture by its port alone, which takes no administrator privileges, one this process opens itself with Options.Dialer and Options.PacketListener.
+// Only where the Unix socket of the helper cannot be reached does the socket stay with the helper, which relays it over loopback, and fails once that helper stops.
 // Its zero value dials directly. It is safe for concurrent use.
 type Escape struct {
 	e flowrelay.Escape
 }
 
-// Relayed reports whether the sockets go through a helper, as they do from the hello of the helper of a Serve until that Serve returns.
+// Relayed reports whether the sockets are opened out of the capture of a helper, as they are from the hello of the helper of a Serve until that Serve returns.
 func (e *Escape) Relayed() bool {
 	return e.e.Relayed()
 }

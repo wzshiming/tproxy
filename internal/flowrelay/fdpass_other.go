@@ -9,7 +9,7 @@ import (
 	"syscall"
 )
 
-// canPassSockets reports whether a socket passes from one process to another over a Unix socket here: Windows has no SCM_RIGHTS, its flows and sockets are relayed over loopback.
+// canPassSockets reports whether a socket passes from one process to another over a Unix socket here: Windows has no SCM_RIGHTS, its flows are relayed over loopback, and the process opens the sockets of Escape itself, see opensSockets.
 const canPassSockets = false
 
 func sendSocket(*net.UnixConn, byte, syscall.Conn) error { return errors.ErrUnsupported }

@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -46,6 +47,9 @@ const (
 
 // errMalformedPass is the error of a pass of something else than the socket asked for.
 var errMalformedPass = errors.New("tproxy: the helper passed something else than the socket asked for")
+
+// opensSockets reports whether this process opens the sockets of Escape itself, see Options.Dialer: on Windows a socket stays out of the capture by its port alone, which any process may bind, and could not pass from the helper. A test turns it off to relay them.
+var opensSockets = runtime.GOOS == "windows"
 
 // passSockets is canPassSockets, which a test turns off to relay over loopback where sockets could pass.
 var passSockets = canPassSockets

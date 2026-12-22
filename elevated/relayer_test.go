@@ -97,7 +97,7 @@ func TestARelayerWithFakesOfAnotherPackageDrivesServe(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- elevated.Serve(ctx, tproxy.DefaultConfig(), handler, elevated.Options{Run: helper.run, Escape: escape, Up: func(backend string) { up <- backend }})
+		done <- elevated.Serve(ctx, tproxy.DefaultConfig(), handler, elevated.Options{Run: helper.run, Escape: escape, Dialer: helper.relayer().Dialer, Up: func(backend string) { up <- backend }})
 	}()
 	defer func() {
 		cancel()
@@ -142,7 +142,7 @@ func TestARelayerWithFakesOfAnotherPackageDrivesServe(t *testing.T) {
 		t.Fatalf("the handler served a flow to %s, rejected %v; want %s rejected", got, flow.Rejected(), target)
 	}
 
-	// A socket of the Escape is opened by the Dialer of the fake.
+	// A socket of the Escape is opened by the Dialer of the fake, that of the Options on Windows.
 	conn, err := escape.DialContext(context.Background(), "tcp", echo.Addr().String())
 	if err != nil {
 		t.Fatal(err)

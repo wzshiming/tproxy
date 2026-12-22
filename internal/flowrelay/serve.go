@@ -35,8 +35,12 @@ import (
 type Options struct {
 	// Serve tunes the tproxy.Serve of the helper, and its AnswerTimeout and Logger those of the flows here as well: AnswerTimeout bounds how long the handler may leave a flow unanswered, and Logger reports such a flow and, without Log, what the helper logs.
 	Serve tproxy.Options
-	// Escape, unless nil, opens the sockets of this process through the helper while it is up, see Escape. The handler reaches the targets of its flows with it.
+	// Escape, unless nil, opens the sockets of this process out of the capture while the helper is up, see Escape. The handler reaches the targets of its flows with it.
 	Escape *Escape
+	// Dialer and PacketListener open the sockets of Escape in this process on Windows, which needs no administrator privileges for them, in place of those of the helper; nil means a bypass.Dialer and a bypass.ListenConfig of the Mark of the Config. They are not used elsewhere.
+	// The capture has to leave their sockets alone. A PacketListener that is a PacketListenerTo as well opens the sockets of Escape.ListenPacketTo.
+	Dialer         netflow.Dialer
+	PacketListener netflow.PacketListener
 	// Up, unless nil, is called once with the backend of the capture once it is open.
 	Up func(backend string)
 	// Log, unless nil, is called with each line the helper logs, those of its tproxy.Serve among them; nil logs them with Serve.Logger.
@@ -46,6 +50,18 @@ type Options struct {
 	DropUnsupportedUDP bool
 	// Run runs the helper: the Run of a Relayer with the arguments it is given and the writer of what the helper logs, in this process or in another one. It is required.
 	Run func(ctx context.Context, args []string, out io.Writer) error
+}
+
+// sockets returns what opens the sockets of Escape in this process, out of the capture of m.
+func (opts Options) sockets(m bypass.Mark) (netflow.Dialer, netflow.PacketListener) {
+	dialer, listen := opts.Dialer, opts.PacketListener
+	if dialer == nil {
+		dialer = &bypass.Dialer{Mark: m}
+	}
+	if listen == nil {
+		listen = &bypass.ListenConfig{Mark: m}
+	}
+	return dialer, listen
 }
 
 // The lines the helper of Serve says to it among those it logs.
@@ -63,7 +79,7 @@ const defaultAnswerTimeout = 30 * time.Second
 // The helper opens the capture with tproxy.Open and serves it with tproxy.Serve, relaying each flow to this process over loopback, so handler is that of this process, with its state, whether the helper runs in a child or in this very process;
 // on Linux and macOS it passes the socket of a TCP flow to this process instead, over a Unix socket in a directory only this user may enter, which neither process then copies the bytes of:
 // a TCP flow is a stream, half-closes and resets passed on both ways, and a UDP flow carries its datagrams with the addresses they were sent to and from; a flow refused with Reject, Drop or RejectICMP is refused so in the helper.
-// The sockets handler and the rest of this process open while the traffic is captured have to stay out of the capture: opts.Escape opens them through the helper, whose sockets are those of package bypass of cfg.Mark.
+// The sockets handler and the rest of this process open while the traffic is captured have to stay out of the capture: opts.Escape opens them through the helper, or in this process on Windows, as those of package bypass of cfg.Mark.
 //
 // It returns ctx.Err() once ctx ends, and otherwise why the capture stopped, with what the helper said last when it failed and said why.
 func Serve(ctx context.Context, cfg tproxy.Config, handler netflow.Handler, opts Options) error {
@@ -143,7 +159,11 @@ func Start(ctx context.Context, cfg tproxy.Config, handler netflow.Handler, opts
 				})
 			}
 			c.addr, c.secret = fields[1], secret
-			gen = escape.set(fields[1], unix, secret)
+			h := helper{addr: fields[1], unix: unix, secret: secret}
+			if opensSockets {
+				h.dialer, h.listen = opts.sockets(cfg.Mark)
+			}
+			gen = escape.set(h)
 		case len(fields) == 2 && fields[0] == upLine && c.addr != "":
 			select {
 			case <-c.up:
@@ -561,7 +581,7 @@ type Relayer struct {
 	Serve func(context.Context, *tproxy.Capture, netflow.Handler, tproxy.Options) error
 	// Update changes the rules of the Capture of Open to those of the Config of Capture.Update, less the UDP of more than one port as for Open; nil means tproxy.Capture.Update.
 	Update func(context.Context, *tproxy.Capture, tproxy.Config) error
-	// Dialer and PacketListener open the sockets of Escape, which the capture has to leave alone; nil means a bypass.Dialer and a bypass.ListenConfig of the Mark of the Config.
+	// Dialer and PacketListener open the sockets of Escape, but on Windows, see Options.Dialer, which the capture has to leave alone; nil means a bypass.Dialer and a bypass.ListenConfig of the Mark of the Config.
 	// A PacketListener that is a PacketListenerTo as well opens the sockets of Escape.ListenPacketTo, and ListenPacket those of Escape.ListenPacket.
 	Dialer         netflow.Dialer
 	PacketListener netflow.PacketListener
@@ -892,11 +912,7 @@ func (s *socketService) serveConn(ctx context.Context, conn net.Conn) {
 		pipe(conn, out)
 	case opListen:
 		var out net.PacketConn
-		if to, ok := s.listen.(PacketListenerTo); ok && fields[2] != "" {
-			out, err = to.ListenPacketTo(ctx, network, address, fields[2])
-		} else {
-			out, err = s.listen.ListenPacket(ctx, network, address)
-		}
+		out, err = listenPacketTo(ctx, s.listen, network, address, fields[2])
 		if err != nil {
 			writeAnswer(conn, nil, nil, err)
 			conn.Close()

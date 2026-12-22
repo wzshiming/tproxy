@@ -19,6 +19,9 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
+// The tests have the helper open the sockets of Escape on every system, but for TestEscapeOpensItsSocketsInThisProcess.
+func init() { opensSockets = false }
+
 // testWithoutPassing relays the TCP over loopback for the rest of the test, as where sockets cannot pass.
 func testWithoutPassing(t *testing.T) {
 	saved := passSockets
