@@ -6,27 +6,28 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"github.com/wzshiming/netflow"
 )
 
 // Escape opens the sockets of the process that calls Serve out of its capture: through the helper, whose sockets are those of package bypass, which the capture leaves alone, while the capture is up, and directly otherwise, when nothing is captured.
 // The handler of Serve reaches the targets of its flows with it, a netflow.Dialer and a netflow.PacketListener, and so does anything else of the process whose traffic the rules would capture.
-// Where sockets pass from one process to another, Linux and macOS, a socket is the very socket the helper opened, handed over to this process, which outlives the helper, and whose bytes and datagrams no other process copies.
-// Elsewhere, Windows, the socket stays with the helper it was opened through, which relays it over loopback, and fails once that helper stops.
+// A socket is one of this process, which outlives the helper, and whose bytes and datagrams no other process copies: on Linux and macOS the very socket the helper opened, handed over to this process,
+// and on Windows, where a socket stays out of the capture by its port alone, which takes no administrator privileges, one this process opens itself with Options.Dialer and Options.PacketListener.
+// Only where the Unix socket of the helper cannot be reached does the socket stay with the helper, which relays it over loopback, and fails once that helper stops.
 // Its zero value dials directly. It is safe for concurrent use.
 type Escape struct {
-	mu     sync.Mutex
-	gen    uint64
-	addr   string
-	unix   string
-	secret []byte
+	mu  sync.Mutex
+	gen uint64
+	h   helper
 }
 
-// set routes the sockets through the helper at addr, and the TCP connections over its Unix socket at unix, see passing.go, unless it is ""; it returns what to clear with.
-func (e *Escape) set(addr, unix string, secret []byte) uint64 {
+// set opens the sockets as h says; it returns what to clear with.
+func (e *Escape) set(h helper) uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.gen++
-	e.addr, e.unix, e.secret = addr, unix, secret
+	e.h = h
 	return e.gen
 }
 
@@ -35,24 +36,28 @@ func (e *Escape) clear(gen uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.gen == gen {
-		e.addr, e.unix, e.secret = "", "", nil
+		e.h = helper{}
 	}
 }
 
-// helper is where Escape reaches the helper.
+// helper is how Escape opens the sockets while a helper is up.
 type helper struct {
+	// addr is where the helper is reached, and unix its Unix socket, over which sockets pass, see passing.go, unless it is "".
 	addr   string
 	unix   string
 	secret []byte
+	// dialer and listen, unless nil, open the sockets in this process, out of the capture as those of the helper are, see opensSockets.
+	dialer netflow.Dialer
+	listen netflow.PacketListener
 }
 
 func (e *Escape) current() helper {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return helper{addr: e.addr, unix: e.unix, secret: e.secret}
+	return e.h
 }
 
-// Relayed reports whether the sockets go through a helper, as they do from the hello of the helper of a Serve or Start until its capture stops.
+// Relayed reports whether the sockets are opened out of the capture of a helper, as they are from the hello of the helper of a Serve or Start until its capture stops.
 func (e *Escape) Relayed() bool {
 	return e.current().addr != ""
 }
@@ -64,6 +69,9 @@ func (e *Escape) DialContext(ctx context.Context, network, address string) (net.
 	if h.addr == "" {
 		var d net.Dialer
 		return d.DialContext(ctx, network, address)
+	}
+	if h.dialer != nil {
+		return h.dialer.DialContext(ctx, network, address)
 	}
 	stream, local, remote, err := e.open(ctx, h, opDial, network, address)
 	if err != nil {
@@ -108,6 +116,16 @@ func (e *Escape) ListenPacketTo(ctx context.Context, network, address, destinati
 		var lc net.ListenConfig
 		return lc.ListenPacket(ctx, network, address)
 	}
+	if h.listen != nil {
+		conn, err := listenPacketTo(ctx, h.listen, network, address, destination)
+		if err != nil {
+			return nil, err
+		}
+		if c, ok := conn.(*net.UDPConn); ok {
+			return e.named(c, network), nil
+		}
+		return conn, nil
+	}
 	stream, local, _, err := e.open(ctx, h, opListen, network, address, destination)
 	if err != nil {
 		return nil, err
@@ -122,9 +140,22 @@ func (e *Escape) ListenPacketTo(ctx context.Context, network, address, destinati
 		return nil, fmt.Errorf("%s %s: %w", network, address, err)
 	}
 	if c, ok := conn.(*net.UDPConn); ok {
-		return &namedPacketConn{UDPConn: c, network: network, resolver: &net.Resolver{PreferGo: true, Dial: e.DialContext}}, nil
+		return e.named(c, network), nil
 	}
 	return conn.(net.PacketConn), nil
+}
+
+// listenPacketTo opens a UDP socket with listen for datagrams to destination, "" for none, when listen can tell them apart, see PacketListenerTo.
+func listenPacketTo(ctx context.Context, listen netflow.PacketListener, network, address, destination string) (net.PacketConn, error) {
+	if to, ok := listen.(PacketListenerTo); ok && destination != "" {
+		return to.ListenPacketTo(ctx, network, address, destination)
+	}
+	return listen.ListenPacket(ctx, network, address)
+}
+
+// named returns c, a socket of network out of the capture, as one that sends to names too.
+func (e *Escape) named(c *net.UDPConn, network string) net.PacketConn {
+	return &namedPacketConn{UDPConn: c, network: network, resolver: &net.Resolver{PreferGo: true, Dial: e.DialContext}}
 }
 
 // namedPacketConn is a UDP socket that sends a datagram to a name as well, as the helper does with the one it relays, see socketService.resolveUDP.

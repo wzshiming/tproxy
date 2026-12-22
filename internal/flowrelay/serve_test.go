@@ -651,13 +651,77 @@ func testEscapeOpensSocketsThroughTheHelperWhileItIsUp(t *testing.T) {
 	}
 }
 
+// TestEscapeOpensItsSocketsInThisProcess checks the sockets of Escape where this process opens them itself, as on Windows: with the parts of the Options, those for a destination with a PacketListenerTo, never through the helper, and they outlive it.
+func TestEscapeOpensItsSocketsInThisProcess(t *testing.T) {
+	opensSockets = true
+	t.Cleanup(func() { opensSockets = false })
+	tcpEcho, udpEcho := testTCPEcho(t), testUDPEcho(t)
+	own, helper := newTestCapture(), newTestCapture()
+	parts := own.relayer()
+	listener := &testListenerTo{}
+	escape := &Escape{}
+	ctx, cancel := context.WithCancel(context.Background())
+	up := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, tproxy.DefaultConfig(), nil, Options{Run: helper.run, Escape: escape, Dialer: parts.Dialer, PacketListener: listener, Up: func(string) { close(up) }})
+	}()
+	testWithin(t, up, "the capture up")
+	if !escape.Relayed() {
+		t.Error("Escape does not stay out of the capture that is up")
+	}
+	conn, err := escape.DialContext(context.Background(), "tcp", tcpEcho.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, ok := conn.(*net.TCPConn); !ok {
+		t.Errorf("the conn is a %T, want the *net.TCPConn of the Dialer", conn)
+	}
+	packet, err := escape.ListenPacketTo(context.Background(), "udp4", "127.0.0.1:0", udpEcho.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer packet.Close()
+
+	cancel()
+	testWithin(t, done, "the return of Serve")
+	if escape.Relayed() {
+		t.Error("Escape stays out of a capture that stopped")
+	}
+	conn.SetDeadline(time.Now().Add(testWait))
+	io.WriteString(conn, "tcp")
+	got := make([]byte, 3)
+	if _, err := io.ReadFull(conn, got); err != nil || string(got) != "tcp" {
+		t.Errorf("echo over the TCP after the helper stopped = %q, %v", got, err)
+	}
+	packet.SetDeadline(time.Now().Add(testWait))
+	if _, err := packet.WriteTo([]byte("udp"), relayAddr{"udp", udpEcho.String()}); err != nil {
+		t.Error(err)
+	}
+	if n, _, err := packet.ReadFrom(got); err != nil || string(got[:n]) != "udp" {
+		t.Errorf("echo over the UDP after the helper stopped = %q, %v", got[:n], err)
+	}
+
+	if _, dialed, _ := own.recorded(); !slices.Equal(dialed, []string{"tcp " + tcpEcho.String()}) {
+		t.Errorf("the Dialer of the Options dialed %q", dialed)
+	}
+	if want := []string{"udp4 127.0.0.1:0 to " + udpEcho.String()}; !slices.Equal(listener.listenedTo, want) {
+		t.Errorf("the PacketListener of the Options opened %q, want %q", listener.listenedTo, want)
+	}
+	if _, dialed, listened := helper.recorded(); len(dialed)+len(listened) != 0 {
+		t.Errorf("the helper dialed %q and listened %q, want nothing", dialed, listened)
+	}
+}
+
 func TestEscapeRefusesAWrongSecret(t *testing.T) {
 	escape := &Escape{}
 	capture := newTestCapture()
 	testServe(t, capture, nil, escape, tproxy.DefaultConfig())
 	h := escape.current()
 	forged := &Escape{}
-	forged.set(h.addr, h.unix, newSecret())
+	h.secret = newSecret()
+	forged.set(h)
 	if conn, err := forged.DialContext(context.Background(), "tcp", testTCPEcho(t).String()); err == nil {
 		conn.Close()
 		t.Fatal("the helper opened a socket for a wrong secret")
