@@ -1,5 +1,5 @@
 // Command tproxy captures the system's traffic with its packet filter, forwards every flow directly and logs it, and puts the system back the way it was when it stops. Flags configure both sides: what is captured, with which redirect backend, and the handlers the flows are dispatched to by network and destination.
-// Without administrator privileges, which changing the rules of the system needs, it asks for them with the prompt of the system and runs itself with them, see elevated.Run.
+// It needs administrator privileges, as root or an elevated process of Windows, to change the rules of the system.
 // It serves a page saying ready over HTTP at port 80, or that of -ready-port, of the addresses of readyAddrs that are captured, by default http://192.0.0.8/ and http://[2001:2::8]/, which answers once the traffic is captured and the flows are served.
 package main
 
@@ -23,7 +23,6 @@ import (
 	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/tproxy"
 	"github.com/wzshiming/tproxy/bypass"
-	"github.com/wzshiming/tproxy/elevated"
 )
 
 // newRuleList returns the flag of the rules, which are defaults until a flag sets them.
@@ -45,52 +44,24 @@ type settings struct {
 	explain bool
 }
 
-// stderr is where main reports why it failed, the connection to its parent in a child with administrator privileges.
-var stderr io.Writer = os.Stderr
-
 func main() {
 	// SIGHUP is sent when the terminal goes away; a process that died of it would leave its rules behind, redirecting every connection of the machine to a proxy that is gone.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
-	if len(os.Args) > 1 && os.Args[1] == elevated.Command {
-		// A child with administrator privileges, see elevated.Run: it says to its parent what it would say on its standard error.
-		code := elevated.Helper(ctx, os.Args[2:], func(ctx context.Context, args []string, out io.Writer) error {
-			stderr = out
-			log.SetOutput(out)
-			flag.CommandLine.SetOutput(out)
-			return run(ctx, parseFlags(args))
-		})
-		stop()
-		os.Exit(code)
-	}
-
-	args := os.Args[1:]
-	// The flags are checked here, before any prompt; the child parses them again.
-	s := parseFlags(args)
+	s := parseFlags(os.Args[1:])
 	if s.explain {
 		// Nothing is installed, the privileges are not needed.
 		if err := explain(os.Stdout, s.tproxy); err != nil {
-			fmt.Fprintf(stderr, "%v\n", err)
+			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		return
 	}
-	err := elevated.Run(ctx, nil, args, os.Stderr, func(ctx context.Context, _ []string, _ io.Writer) error {
-		return run(ctx, s)
-	})
-	if err != nil {
-		code := 1
-		if exit, ok := errors.AsType[*elevated.ExitError](err); ok {
-			// The child said why already.
-			code = exit.Code
-		} else if errors.Is(err, elevated.ErrDenied) {
-			fmt.Fprintln(stderr, "tproxy: the privilege prompt was refused; accept it or run as root/administrator")
-		} else {
-			fmt.Fprintln(stderr, err)
-		}
+	if err := run(ctx, s); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		stop()
-		os.Exit(code)
+		os.Exit(1)
 	}
 }
 
@@ -142,17 +113,17 @@ func parseFlags(args []string) settings {
 	// The flag set exits on an argument that is no flag of it, and on -h.
 	flag.CommandLine.Parse(args)
 	if flag.NArg() != 0 {
-		fmt.Fprintf(stderr, "tproxy: unexpected argument %q\n", flag.Arg(0))
+		fmt.Fprintf(os.Stderr, "tproxy: unexpected argument %q\n", flag.Arg(0))
 		flag.Usage()
 		os.Exit(2)
 	}
 	cfg.Rules = rules.Values()
 	if err := checkSets(*cfg); err != nil {
-		fmt.Fprintf(stderr, "tproxy: %v\n", err)
+		fmt.Fprintf(os.Stderr, "tproxy: %v\n", err)
 		os.Exit(2)
 	}
 	if err := flags.CheckDNS(flag.CommandLine, cfg.Rules, "-rule 'udp->53' -rule default"); err != nil {
-		fmt.Fprintf(stderr, "tproxy: %v\n", err)
+		fmt.Fprintf(os.Stderr, "tproxy: %v\n", err)
 		os.Exit(2)
 	}
 	s.relay.ReadyAddrs = readyAddrs(*cfg, s.relay.ReadyPort)
