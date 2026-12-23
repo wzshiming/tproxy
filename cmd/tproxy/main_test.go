@@ -6,23 +6,18 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net/netip"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/wzshiming/elevate"
 	"github.com/wzshiming/netflow/flags"
 	"github.com/wzshiming/netflow/relay"
 	"github.com/wzshiming/netflow/rule"
 	"github.com/wzshiming/tproxy"
-	"github.com/wzshiming/tproxy/elevated"
-	"github.com/wzshiming/tproxy/internal/elevation"
 )
 
 // testRunMainEnv set to 1 makes the test binary run main instead of the tests.
@@ -36,17 +31,8 @@ const (
 
 func TestMain(m *testing.M) {
 	if os.Getenv(testRunMainEnv) == "1" {
-		// A main that got past its flags must neither capture nor prompt for the privileges to.
-		elevation.IsElevated = func() bool { return false }
-		elevation.Launch = func(context.Context, string, []string) (elevate.Proc, error) {
-			return nil, errors.New("a test child does not ask for privileges")
-		}
 		flag.BoolFunc(testStopFlag[1:], "exits the test child before main gets past flag parsing", func(string) error {
-			fmt.Fprintf(stderr, "main parsed up to %s; every argument before it was accepted\n", testStopFlag)
-			// In a child of elevated.Run, stderr is the connection to the parent: an exit with what it holds unsent may reset it on Windows, and the parent would never read it.
-			if c, ok := stderr.(io.Closer); ok && stderr != io.Writer(os.Stderr) {
-				c.Close()
-			}
+			fmt.Fprintf(os.Stderr, "main parsed up to %s; every argument before it was accepted\n", testStopFlag)
 			os.Exit(testStopExitCode)
 			return nil
 		})
@@ -54,24 +40,6 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
-}
-
-// syncBuffer is a bytes.Buffer safe to read while another goroutine writes it.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }
 
 // testRunMainTimeout bounds a child of testRunMain, which exits within flag parsing.
@@ -310,62 +278,6 @@ func TestReadyAddrs(t *testing.T) {
 	if got := readyAddrs(cfg, 443); !slices.Equal(got, defaultReadyAddrs) {
 		t.Errorf("readyAddrs of rules that capture TCP to port 443 = %v, want %v for port 443", got, defaultReadyAddrs)
 	}
-}
-
-// TestMainAsTheChildReportsToItsParentAndExitsWithItsCode runs main for real as the child elevated.Run launches, in a process of the test binary:
-// what main refuses, here a flag, reaches the parent over the connection, and its exit code is elevated.Run's.
-func TestMainAsTheChildReportsToItsParentAndExitsWithItsCode(t *testing.T) {
-	prev, prevElevated := elevation.Launch, elevation.IsElevated
-	t.Cleanup(func() { elevation.Launch, elevation.IsElevated = prev, prevElevated })
-	elevation.IsElevated = func() bool { return false }
-	elevation.Launch = func(ctx context.Context, _ string, args []string) (elevate.Proc, error) {
-		cmd := exec.CommandContext(ctx, os.Args[0], args...)
-		cmd.Env = append(os.Environ(), testRunMainEnv+"=1")
-		if err := cmd.Start(); err != nil {
-			return nil, err
-		}
-		proc := &testProc{done: make(chan struct{})}
-		go func() {
-			defer close(proc.done)
-			if ee, ok := errors.AsType[*exec.ExitError](cmd.Wait()); ok {
-				proc.err = &elevate.ExitError{Code: ee.ExitCode()}
-			}
-		}()
-		return proc, nil
-	}
-	out := &syncBuffer{}
-	local := func(context.Context, []string, io.Writer) error {
-		t.Error("Run ran its function in a process without administrator privileges")
-		return nil
-	}
-	err := elevated.Run(t.Context(), nil, []string{"-ready-port=70000"}, out, local)
-	if exit, ok := errors.AsType[*elevated.ExitError](err); !ok || exit.Code != 2 {
-		t.Errorf("elevated.Run = %v for a child main refusing -ready-port=70000, want *elevated.ExitError (2)", err)
-	}
-	if want := `invalid value "70000" for flag -ready-port`; !strings.HasPrefix(out.String(), want) {
-		t.Errorf("the parent was told %q, want it to begin with %q", out.String(), want)
-	}
-
-	// Past its flags, here at the flag that stops a test child, main as the child says to its parent what it would say on its standard error.
-	out = &syncBuffer{}
-	err = elevated.Run(t.Context(), nil, []string{"-rule=", testStopFlag}, out, local)
-	if exit, ok := errors.AsType[*elevated.ExitError](err); !ok || exit.Code != testStopExitCode {
-		t.Errorf("elevated.Run = %v for a child main stopped after its flags, want *elevated.ExitError (%d)", err, testStopExitCode)
-	}
-	if want := "main parsed up to " + testStopFlag; !strings.Contains(out.String(), want) {
-		t.Errorf("the parent was told %q, want %q", out.String(), want)
-	}
-}
-
-// testProc is a launched child that exits with err once done closes.
-type testProc struct {
-	done chan struct{}
-	err  error
-}
-
-func (p *testProc) Wait() error {
-	<-p.done
-	return p.err
 }
 
 // TestCheckDNSFlags checks that a -dns flag is refused while no rule captures the DNS queries over UDP, and only then.

@@ -77,7 +77,7 @@ type Capture struct {
 // Open redirects the traffic of the machine that cfg describes to a listener and sockets of its own, which wait for Serve to serve their flows.
 // A machine has one set of rules, so Open fails while another Capture is open.
 // Close, or Serve, removes the rules; those of a process that died without either are removed by Clean, or by the next Open.
-// It needs administrator privileges and does not prompt for them: package github.com/wzshiming/tproxy/elevated runs what needs them with them.
+// It needs administrator privileges and never prompts for them: a program without them runs what needs them, the Open, Serve and Clean of this package and the sockets of package bypass, in a process of its own that has them.
 func Open(ctx context.Context, cfg Config) (*Capture, error) {
 	c, err := engine.Open(ctx, cfg.engine())
 	if err != nil {

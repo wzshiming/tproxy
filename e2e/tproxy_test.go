@@ -1252,14 +1252,8 @@ func requirePrivileges(t *testing.T) {
 // runTProxy opens a Capture, serves it and returns once the redirection is installed. Unless the test brings rules of its own, every address but the test destination is let through, the traffic of the machine keeps flowing while the test runs. Stopping shuts the proxy down and fails the test when Run errors or leaves rules behind, it runs at the end of the test at the latest.
 func runTProxy(t *testing.T, opts testOptions) (stop func()) {
 	t.Helper()
-	return startTProxy(t, opts, runOptions)
-}
 
-// startTProxy is runTProxy for any way of running the proxy, run is runOptions or one of its own.
-func startTProxy(t *testing.T, opts testOptions, run func(context.Context, testOptions) error) (stop func()) {
-	t.Helper()
-
-	c := launchCall(t, opts, run)
+	c := launchCall(t, opts, runOptions)
 	c.waitReady()
 
 	var once sync.Once
