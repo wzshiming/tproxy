@@ -135,7 +135,7 @@ func (p *Packet) receive(ctx context.Context, g *sync.WaitGroup, pc net.PacketCo
 	}
 	ts.record(dst, remote, known)
 	// The handler of an evicted session finds its conn closed and returns, which ends the flow.
-	s.Deliver(capture.Datagram{Payload: append([]byte(nil), payload...), Target: dst})
+	s.Deliver(capture.NewDatagram(payload, dst))
 }
 
 // placement is what Flow told about the datagrams from one address, and when.
