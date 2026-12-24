@@ -5,6 +5,23 @@ import (
 	"syscall"
 )
 
+const (
+	// batchSize is how many packets the loop receives at once: every receive is a trip into the driver. The driver hands over what is queued, a packet never waits for the batch to fill. The more there are, the more segments of a stream can be joined, see batch.fill.
+	batchSize = 128
+
+	// bufferSize is the room for the packets of a batch, enough for batchSize of them on an Ethernet and for the longest packet there is. The driver keeps a packet that does not fit in after others for the next batch, and it maps all of the buffer for every receive, a larger one costs more than it brings.
+	bufferSize = 256 << 10
+)
+
+// The flags of a TCP header the reflection looks at.
+const (
+	tcpFIN = 0x01
+	tcpSYN = 0x02
+	tcpRST = 0x04
+	tcpPSH = 0x08
+	tcpACK = 0x10
+)
+
 // ipv6HeaderLen is the length of the fixed IPv6 header.
 const ipv6HeaderLen = 40
 
