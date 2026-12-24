@@ -57,32 +57,60 @@ func (s *divertSession) closeHandle() {
 	_ = s.handle.Close()
 }
 
-// batchSize is how many packets the loop receives at once: every receive is a trip into the driver. The driver hands over what is queued, a packet never waits for the batch to fill.
-const batchSize = 32
-
 // addressSize is the size of the address of a packet, in which RecvEx tells how many it received.
 const addressSize = uint32(unsafe.Sizeof(windivert.Address{}))
 
+const (
+	// sendBatches is how many batches the loop has to fill: while one is being sent it gets the next ready.
+	sendBatches = 2
+
+	// directPackets is how many packets the loop still sends itself when nothing is being sent, to hand them over would only delay them.
+	directPackets = 2
+)
+
+// serve receives, rewrites and sends until the handle is shut down. To receive and to send are both trips into the driver that take most of the time of the loop, so the batches are sent by a goroutine of their own, in order, while the next one is received.
 func (s *divertSession) serve() {
 	defer s.wg.Done()
 
-	packets := make([]byte, batchSize*windivert.MTUMax)
+	free := make(chan *batch, sendBatches)
+	for range sendBatches {
+		free <- newBatch()
+	}
+	ready := make(chan *batch, sendBatches)
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		for b := range ready {
+			s.send(b.packets, b.addrs)
+			free <- b
+		}
+	}()
+
+	s.receive(free, ready)
+	close(ready)
+	<-sent
+	// The handle was shut down, or it broke down, either way it has to be closed so the traffic flows again.
+	s.closeHandle()
+}
+
+// receive fills the batches of free with the packets to send on and passes them to ready, until the handle does not receive any more.
+func (s *divertSession) receive(free, ready chan *batch) {
+	packets := make([]byte, bufferSize)
 	addrs := make([]windivert.Address, batchSize)
+	captures := make([]capture, 0, batchSize)
 	for {
 		var recvLen, addrLen uint32
 		if err := s.handle.RecvEx(packets, &recvLen, 0, addrs, &addrLen, nil); err != nil {
 			if errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) {
 				continue
 			}
-			// The handle was shut down, or it broke down, either way it has to be closed so the traffic flows again.
-			s.closeHandle()
 			return
 		}
 
-		// The packets of a batch follow each other, where one ends its header tells. Those that are sent on are moved up over the dropped ones as the batch is walked, a packet only ever moves to where packets before it were, and they go out together.
+		// The packets of a batch follow each other, where one ends its header tells.
 		now := time.Now()
 		rest := packets[:min(int(recvLen), len(packets))]
-		sendLen, sendCount := 0, 0
+		captures = captures[:0]
 		for i := range min(int(addrLen/addressSize), len(addrs)) {
 			n := packetLen(rest)
 			if n == 0 {
@@ -90,15 +118,23 @@ func (s *divertSession) serve() {
 			}
 			packet := rest[:n]
 			rest = rest[n:]
-			if !s.handlePacket(packet, &addrs[i], now) {
-				continue
+			if s.handlePacket(packet, &addrs[i], now) {
+				captures = append(captures, capture{packet: packet, addr: addrs[i]})
 			}
-			copy(packets[sendLen:], packet)
-			addrs[sendCount] = addrs[i]
-			sendLen += n
-			sendCount++
 		}
-		s.send(packets[:sendLen], addrs[:sendCount])
+		if len(captures) == 0 {
+			continue
+		}
+
+		b := <-free
+		b.fill(captures, s.ipv6)
+		// With every other batch back nothing is being sent, what is sent here cannot overtake anything.
+		if len(b.addrs) <= directPackets && len(free) == sendBatches-1 {
+			s.send(b.packets, b.addrs)
+			free <- b
+			continue
+		}
+		ready <- b
 	}
 }
 
@@ -135,8 +171,8 @@ func (s *divertSession) handlePacket(packet []byte, addr *windivert.Address, now
 	case actionDrop:
 		return false
 	case actionRefuse, actionReaddress:
-		// More than the ports changed, the checksums are computed from scratch.
-		return windivert.HelperCalcChecksums(packet, addr, 0) == nil
+		// More than the ports changed.
+		leaveChecksums(addr)
 	case actionReflect:
 		// The checksum of a TCP or UDP header may be left to the network adapter, the address tells whether it was computed. Only one that was can be adjusted for the new ports.
 		valid := addr.TCPChecksum()
@@ -144,9 +180,7 @@ func (s *divertSession) handlePacket(packet []byte, addr *windivert.Address, now
 			valid = addr.UDPChecksum()
 		}
 		if !valid {
-			if err := windivert.HelperCalcChecksums(packet, addr, 0); err != nil {
-				return false
-			}
+			leaveChecksums(addr)
 			return true
 		}
 		adjustPorts(proto, header, ports)

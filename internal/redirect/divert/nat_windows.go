@@ -27,14 +27,6 @@ const (
 	maxReceived = 1 << 16
 )
 
-// The flags of a TCP header the table looks at.
-const (
-	tcpFIN = 0x01
-	tcpSYN = 0x02
-	tcpRST = 0x04
-	tcpACK = 0x10
-)
-
 // redirected is the table of the flows the reflection knows about. It is shared with OriginalDestination, the reflected packets only keep the address of the destination and the port is read back from here.
 var redirected = newFlowTable()
 
